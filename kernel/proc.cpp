@@ -557,6 +557,12 @@ bool is_protected_daemon(const char* path) {
 
 namespace {
 
+bool is_webkit_helper(std::string_view gp) {
+  return gp.find("com.apple.WebKit.WebContent") != std::string_view::npos ||
+         gp.find("com.apple.WebKit.Networking") != std::string_view::npos ||
+         gp.find("com.apple.WebKit.GPU") != std::string_view::npos;
+}
+
 void shed_under_pressure() {
   static std::atomic<int64_t> last_ns{0};
   const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -600,9 +606,14 @@ void shed_under_pressure() {
       if (!p.used || p.exited || p.host_pid <= 0 || p.pid == 1) continue;
       const std::string_view gp(p.path);
       int tier;
-      if (gp.find(".appex/") != std::string_view::npos)
-        tier = 0;  // on-demand extension: shed first, restarted when asked again
-      else if (severe && !is_protected_daemon(p.path) &&
+      if (gp.find(".appex/") != std::string_view::npos) {
+        if (is_webkit_helper(gp)) {
+          if (!severe) continue;
+          tier = 1;  // active WebKit helper: only shed under severe memory pressure
+        } else {
+          tier = 0;  // on-demand extension: shed first, restarted when asked again
+        }
+      } else if (severe && !is_protected_daemon(p.path) &&
                gp.find(".app/") == std::string_view::npos &&
                (gp.starts_with("/usr/libexec/") || gp.starts_with("/System/Library/")))
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
