@@ -54,6 +54,10 @@
             android:theme="@style/Theme.Idroid"
             android:taskAffinity="dev.idroid.panel.settings"
             android:screenOrientation="portrait" />
+        <activity android:name=".BackupActivity" android:exported="false"
+            android:theme="@android:style/Theme.Material.NoActionBar"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".SetupActivity"
             android:exported="false"

@@ -254,8 +254,9 @@ public final class SetupActivity extends Activity {
      * a firmware is downloaded or installed: that is the current device's.
      */
     private void choose(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+        if (DownloadService.running() || BackupActivity.busy) {
+            android.widget.Toast.makeText(this, BackupActivity.busy ? R.string.backup_busy
+                    : R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (switching) return;
@@ -323,7 +324,10 @@ public final class SetupActivity extends Activity {
 
         if (!ok) {
             boolean onlySpace = missing == null && kernel;
-            if (onlySpace) button(body, getString(R.string.retry), v -> render());
+            if (onlySpace) {
+                button(body, getString(R.string.retry), v -> render());
+                restoreButton();
+            }
             else text(body, getString(R.string.device_unsupported), 16, RED);
             // A download given up on may be what takes the room: it can go from here, as the
             // firmware's step, which this one keeps the user from, would let it.
@@ -542,6 +546,12 @@ public final class SetupActivity extends Activity {
         }
     }
 
+    private void restoreButton() {
+        if (Device.current(this) == Device.PHONE && !DownloadService.running() && !Kernel.hasFirmware(this))
+            button(body, getString(R.string.restore_full),
+                    v -> startActivityForResult(new Intent(this, BackupActivity.class), 43));
+    }
+
     private void firmware() {
         title.setText(words(getText(R.string.firmware_title)));
         firmwareShape = firmwareShape();
@@ -550,6 +560,7 @@ public final class SetupActivity extends Activity {
             return;
         }
         next.setEnabled(false);
+        restoreButton();
         String total = Setup.bytes(FirmwareDownload.total(this));
         Device device = Device.current(this);
         text(body, getString(R.string.firmware_body, device.version, device.build, device.name, total, device.system), 16, WHITE);
@@ -648,6 +659,10 @@ public final class SetupActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == 43 && result == RESULT_OK && Kernel.hasFirmware(this)) {
+            go(step == Step.FIRMWARE ? Step.FIRST_BOOT : Step.GPU);
+            return;
+        }
         if (request == 42 && result == RESULT_OK && data != null && data.getData() != null
                 && !DownloadService.running() && !Kernel.hasFirmware(this)
                 && !FirmwareDownload.downloaded(this) && FirmwareDownload.have(this) == 0

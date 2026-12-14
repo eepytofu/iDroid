@@ -1,0 +1,29 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="backup_title">备份与数据环境</string>
+    <string name="backup_detail">备份应用及用户数据、恢复或切换环境</string>
+    <string name="backup_info">固件 %1$s · 可用 %2$s\n卸载前请将完整备份保存到应用以外的目录，首次设置时可直接恢复。完整备份仅含固件和当前环境。其他环境请分别备份数据，恢复时需同版固件。请保管好密码，仅恢复自己可信的文件。</string>
+    <string name="backup_active">当前环境 · %s</string>
+    <string name="backup_data">备份应用和用户数据</string>
+    <string name="backup_full">完整备份（含固件）</string>
+    <string name="backup_verify">校验备份</string>
+    <string name="backup_verify_info">将读取整个备份以校验完整性。校验期间 iOS 可继续运行，不会恢复任何文件。请保持此页面打开。</string>
+    <string name="backup_verified_full">完整备份校验通过。\n%1$s · %2$s\n解压后文件数据量 · %3$s\n仅包含固件和备份时使用的数据环境。</string>
+    <string name="backup_verified_data">应用和用户数据备份校验通过。\n%1$s · %2$s\n解压后文件数据量 · %3$s\n恢复时需要相同版本的固件。</string>
+    <string name="backup_verify_auth">无法验证备份。请检查密码和 iPhone 固件版本（%1$s），文件也可能已损坏。</string>
+    <string name="backup_verify_invalid">备份格式无效、文件不完整或已损坏，请检查文件是否已完整复制。</string>
+    <string name="backup_verify_read">无法完整读取备份，请检查文件访问权限后重试。</string>
+    <string name="restore_full">从完整备份恢复系统</string>
+    <string name="restore_data">恢复数据到新环境</string>
+    <string name="backup_clone">复制当前数据环境</string>
+    <string name="backup_switch">切换到 %s</string>
+    <string name="backup_name">新名称（1–32 个汉字、字母、数字、_ 或 -，不可重复）</string>
+    <string name="backup_password">备份密码（8–256 位）</string>
+    <string name="backup_repeat">再次输入相同密码</string>
+    <string name="backup_confirm">请先保存工作。操作会停止 iOS，请保持此页面打开。复制环境会保留当前应用数据和账号。</string>
+    <string name="backup_wait">处理中，请保持此页面打开…</string>
+    <string name="backup_done">操作完成。可在列表中切换环境，或重新打开 iOS。</string>
+    <string name="backup_error">操作失败，请勿使用未完成的备份。\n%s</string>
+    <string name="backup_open">打开 iDroid</string>
+    <string name="backup_busy">请先完成当前操作，再重新打开 iPhone 的设置。</string>
+</resources>

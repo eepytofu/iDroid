@@ -1,0 +1,29 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="backup_title">Backup &amp; environments</string>
+    <string name="backup_detail">Save apps and data, restore or switch environments</string>
+    <string name="backup_info">Firmware %1$s · %2$s free\nSave a full backup outside the app before uninstalling. It contains iOS and the active environment only. Restore it during setup. Data backups require the same firmware. Back up each environment separately. Keep your password safe. Only restore your own trusted files.</string>
+    <string name="backup_active">Active · %s</string>
+    <string name="backup_data">Back up apps and data</string>
+    <string name="backup_full">Full backup including firmware</string>
+    <string name="backup_verify">Verify a backup</string>
+    <string name="backup_verify_info">Read the whole backup to check its integrity. iOS can keep running. No files will be restored. Keep this screen open until the check finishes.</string>
+    <string name="backup_verified_full">Integrity check passed for a full backup.\n%1$s · %2$s\nUncompressed file data · %3$s\nIncludes firmware and the active environment only.</string>
+    <string name="backup_verified_data">Integrity check passed for an apps and data backup.\n%1$s · %2$s\nUncompressed file data · %3$s\nRestoring requires the same firmware.</string>
+    <string name="backup_verify_auth">Could not authenticate the backup. Check the password and iPhone firmware build (%1$s). The file may also be damaged.</string>
+    <string name="backup_verify_invalid">The backup is invalid, incomplete or damaged. Check that the entire file was copied.</string>
+    <string name="backup_verify_read">Could not read the entire backup. Check file access and try again.</string>
+    <string name="restore_full">Restore full backup</string>
+    <string name="restore_data">Restore data as a new environment</string>
+    <string name="backup_clone">Duplicate current environment</string>
+    <string name="backup_switch">Switch to %s</string>
+    <string name="backup_name">Unique name (1–32 letters, digits, _ or -)</string>
+    <string name="backup_password">Password (8–256 characters)</string>
+    <string name="backup_repeat">Repeat the same password</string>
+    <string name="backup_confirm">Save your work first. This will stop iOS. Keep this screen open until finished. A copy starts with all current app data and accounts.</string>
+    <string name="backup_wait">Processing… Keep this screen open.</string>
+    <string name="backup_done">Done. Select an environment to switch to it or open iOS.</string>
+    <string name="backup_error">Operation failed. Do not use an incomplete export.\n%s</string>
+    <string name="backup_open">Open iDroid</string>
+    <string name="backup_busy">Finish the current operation and open the iPhone settings again.</string>
+</resources>

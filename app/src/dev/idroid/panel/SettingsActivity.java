@@ -239,6 +239,9 @@ public final class SettingsActivity extends Activity {
             LinearLayout desktop = group(null);
             desktopDetail = row(desktop, getString(R.string.mac_desktop_title), desktopSummary(), v -> go(Page.MAC_DESKTOP));
         }
+        if (current == Device.PHONE)
+            row(g, getString(R.string.backup_title), getString(R.string.backup_detail), v ->
+                    startActivity(new android.content.Intent(this, BackupActivity.class)));
         boolean installed = false;
         for (Device d : Device.listed()) installed |= d.installed(this);
         if (installed)
@@ -417,8 +420,9 @@ public final class SettingsActivity extends Activity {
      * firmware is downloaded or installed: that is the current device's.
      */
     private void switchTo(Device d) {
-        if (DownloadService.running()) {
-            android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
+        if (DownloadService.running() || BackupActivity.busy) {
+            android.widget.Toast.makeText(this, BackupActivity.busy ? R.string.backup_busy
+                    : R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         new android.app.AlertDialog.Builder(this)

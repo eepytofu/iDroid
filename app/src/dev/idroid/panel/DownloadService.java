@@ -85,6 +85,7 @@ public final class DownloadService extends Service {
             // service, so best with iDroid open.
             Log.w("iDroid", "firmware download: not let into the foreground", e);
         }
+        if (BackupActivity.busy) { stopSelf(); return START_NOT_STICKY; }
         if (running != null) return START_NOT_STICKY;
         final FirmwareDownload d = new FirmwareDownload(this);
         running = d;

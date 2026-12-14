@@ -122,6 +122,25 @@ final class InstallJobs {
         return s.substring(0, Math.min(s.length(), 300)).replaceAll("\\p{Cntrl}", " ");
     }
 
+    interface ClipCopy { int copy(File stage) throws IOException; }
+
+    // 首次恢复要求 root 不存在。没有固件时不能让 Clip 的复制操作提前创建收件箱。
+    boolean stageClip(boolean installed, ClipCopy assets) throws IOException {
+        if (!installed) return false;
+        // Same staging names as IPA jobs so recovery can reclaim interrupted copies.
+        // Clip has no history record and keeps the guest's error alerts.
+        File entry = new File(inbox, newId());
+        File stage = new File(entry + ".part");
+        try {
+            if (assets.copy(stage) < 2 || !stage.renameTo(entry))
+                throw new IOException("Could not stage Clip");
+        } catch (IOException e) {
+            deletePart(stage);
+            throw e;
+        }
+        return true;
+    }
+
     void save(Job job, String stage, String detail) throws IOException {
         Files.createDirectories(jobs.toPath());
         job.stage = stage;

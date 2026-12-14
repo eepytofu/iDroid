@@ -97,6 +97,33 @@ public final class InstallJobsTest {
         }
     }
 
+    static void clipBeforeRestore(File home) throws IOException {
+        InstallJobs store = new InstallJobs(home);
+        File root = new File(home, "root");
+        InstallJobs.ClipCopy assets = stage -> {
+            write(new File(stage, "Payload/Clip.app/Clip"), "helper");
+            write(new File(stage, "Payload/Clip.app/Info.plist"), "info");
+            return 2;
+        };
+        File launchd = new File(root, "sbin/launchd");
+        check(!store.stageClip(launchd.exists(), assets) && !root.exists());
+        // A full restore publishes its prepared root only if the destination is absent.
+        File restored = new File(home, "backup.stage");
+        write(new File(restored, "sbin/launchd"), "test");
+        Files.move(restored.toPath(), root.toPath());
+        try {
+            store.stageClip(launchd.exists(), stage -> {
+                write(new File(stage, "Payload/Clip.app/Clip"), "partial");
+                return 0;
+            });
+            throw new AssertionError("accepted partial Clip");
+        } catch (IOException expected) { }
+        check(store.stageClip(launchd.exists(), assets));
+        File[] entries = store.inbox.listFiles();
+        check(entries != null && entries.length == 1 && !entries[0].getName().endsWith(".part"));
+        check(new File(entries[0], "Payload/Clip.app/Clip").isFile());
+    }
+
     public static void main(String[] args) throws Exception {
         File home = Files.createTempDirectory("ipa-job-test").toFile();
         try {
@@ -104,6 +131,7 @@ public final class InstallJobsTest {
             helper(home);
             metadata(new File(home, "metadata"));
             shares(new File(home, "shares"));
+            clipBeforeRestore(new File(home, "fresh"));
             InstallJobs store = new InstallJobs(home);
             File staged = new File(store.inbox, "malformed.part");
             check(InstallJobs.payloadFile(staged, "iTunesMetadata.plist") == null);

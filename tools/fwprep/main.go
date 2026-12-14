@@ -36,6 +36,13 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "backup":
+		err = backup(os.Args[2:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	case "install":
 		err = install(os.Args[2:])
 	case "ls":
