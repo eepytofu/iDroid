@@ -96,6 +96,7 @@
 
 #include "display_out.hpp"
 #include "frame_hint.hpp"
+#include "peer_watch.hpp"
 
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
@@ -570,6 +571,7 @@ class Host {
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
+    peers_.start([this](uint64_t watch_id) { on_peer_gone(watch_id); });
     service_ = std::thread([this] { service_loop(); });
     RgfxDeviceInfo info;
     memcpy(&info, const_cast<uint8_t*>(region_) + RGFX_DEVICE_INFO_OFFSET, sizeof info);
@@ -590,6 +592,7 @@ class Host {
   // One connection, to its end.
   void serve(int fd) {
     Client* client = nullptr;
+    auto peer = peers_.add(fd);
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
     for (;;) {
@@ -630,12 +633,21 @@ class Host {
             break;
           }
           client = new_client(fd);
+          if (peer && client) {
+            std::lock_guard<std::mutex> hold(lock_);
+            conn_clients_[peer->id] = client;
+          }
           rp.client = client->id;
           rp.key = client->key;
           pass_fd = region_fd_;
           break;
         case gpulink::kAttach:
-          if (client || !(client = attach(rq.client, rq.key))) rp.result = kIOReturnNotOpen;
+          if (client || !(client = attach(rq.client, rq.key))) {
+            rp.result = kIOReturnNotOpen;
+          } else if (peer) {
+            std::lock_guard<std::mutex> hold(lock_);
+            conn_clients_[peer->id] = client;
+          }
           break;
         case gpulink::kEventPort: {
           std::lock_guard<std::mutex> hold(lock_);
@@ -653,7 +665,7 @@ class Host {
           break;
         case gpulink::kEventWait:
           rp.scalars_out = 1;
-          rp.result = display_wait(fd, rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
+          rp.result = display_wait(fd, peer.get(), rq.in[0], rq.in[1], rq.in[2], &rp.out[0]);
           break;
         case gpulink::kEventSignal:
           rp.result = display_signal(rq.in[0], rq.in[1]);
@@ -686,7 +698,7 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, peer.get(), rq, packet.data() + sizeof rq, rp, struct_out);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -696,6 +708,13 @@ class Host {
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
       if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+    }
+    if (peer) {
+      {
+        std::lock_guard<std::mutex> hold(lock_);
+        conn_clients_.erase(peer->id);
+      }
+      peers_.remove(peer->id, fd);
     }
     if (client) detach(client);
     close(fd);
@@ -1404,15 +1423,15 @@ class Host {
     return true;
   }
 
-  int32_t call(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
-               gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+  int32_t call(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
+               const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
     {
       std::lock_guard<std::mutex> hold(lock_);
       if (c.closed) return kIOReturnNotOpen;
       c.calls++;
     }
     const auto began = g_verbose ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    int32_t r = dispatch(c, fd, rq, struct_in, rp, struct_out);
+    int32_t r = dispatch(c, fd, peer, rq, struct_in, rp, struct_out);
     const uint64_t took =
         g_verbose
             ? std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count()
@@ -1462,8 +1481,8 @@ class Host {
     c.calls_noted.clear();
   }
 
-  int32_t dispatch(Client& c, int fd, const gpulink::Request& rq, const uint8_t* struct_in,
-                   gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
+  int32_t dispatch(Client& c, int fd, const PeerWatcher::Watch* peer, const gpulink::Request& rq,
+                   const uint8_t* struct_in, gpulink::Reply& rp, std::vector<uint8_t>& struct_out) {
     const uint64_t* in = rq.in;
     uint64_t* out = rp.out;
     const uint32_t n_in = rq.scalars_in, n_out = rq.scalars_out;
@@ -1471,6 +1490,8 @@ class Host {
     // and from bit 3 those the driver took.
     const uint64_t word = (features_ & 7) | (taken_ & ~uint64_t{7});
     auto gone = [&] {
+      if (peer && !peer->fallback.load(std::memory_order_acquire))
+        return peer->gone.load(std::memory_order_acquire) || c.closed.load();
       if (peer_gone(fd)) return true;
       return c.closed.load();
     };
@@ -1954,6 +1975,11 @@ class Host {
         constexpr auto kPeerCheck = std::chrono::milliseconds(200);
         auto next_check = std::chrono::steady_clock::now() + kPeerCheck;
         while (c.wakes == in[0] && !c.closed) {
+          if (peer && !peer->fallback.load(std::memory_order_acquire)) {
+            if (peer->gone.load(std::memory_order_acquire)) break;
+            c.wakes_changed.wait(hold);
+            continue;
+          }
           c.wakes_changed.wait_until(hold, next_check);
           if (c.wakes != in[0] || c.closed) break;
           if (std::chrono::steady_clock::now() >= next_check) {
@@ -3022,7 +3048,8 @@ class Host {
     return obj;
   }
 
-  int32_t display_wait(int fd, uint64_t name, uint64_t value, uint64_t timeout_ms, uint64_t* now) {
+  int32_t display_wait(int fd, const PeerWatcher::Watch* peer, uint64_t name, uint64_t value,
+                       uint64_t timeout_ms, uint64_t* now) {
     if (!display_event(name)) return kIOReturnNotReady;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     constexpr auto kEventPeerCheck = std::chrono::milliseconds(200);
@@ -3031,16 +3058,22 @@ class Host {
     for (;;) {
       auto it = events_.find(name);
       if (it == events_.end()) return kIOReturnAborted;
+      const bool use_watch = peer && !peer->fallback.load(std::memory_order_acquire);
+      if (use_watch && peer->gone.load(std::memory_order_acquire)) return kIOReturnAborted;
       *now = it->second.value;
       if (*now >= value) return kIOReturnSuccess;
       if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
-      events_changed_.wait_until(hold, std::min(deadline, next_check));
-      if (std::chrono::steady_clock::now() >= next_check) {
-        hold.unlock();
-        const bool is_gone = peer_gone(fd);
-        hold.lock();
-        next_check = std::chrono::steady_clock::now() + kEventPeerCheck;
-        if (is_gone) return kIOReturnAborted;
+      if (use_watch) {
+        events_changed_.wait_until(hold, deadline);
+      } else {
+        events_changed_.wait_until(hold, std::min(deadline, next_check));
+        if (std::chrono::steady_clock::now() >= next_check) {
+          hold.unlock();
+          const bool is_gone = peer_gone(fd);
+          hold.lock();
+          next_check = std::chrono::steady_clock::now() + kEventPeerCheck;
+          if (is_gone) return kIOReturnAborted;
+        }
       }
     }
   }
@@ -3238,7 +3271,15 @@ class Host {
   std::mutex blocks_lock_;
   std::map<uint64_t, uint64_t> free_;  // region offset -> bytes, no two adjacent
 
+  void on_peer_gone(uint64_t watch_id) {
+    std::lock_guard<std::mutex> hold(lock_);
+    auto it = conn_clients_.find(watch_id);
+    if (it != conn_clients_.end()) it->second->wakes_changed.notify_all();
+    events_changed_.notify_all();
+  }
+
   std::mutex lock_;  // all below, and every Client
+  std::unordered_map<uint64_t, Client*> conn_clients_;  // peer watch id -> attached client
   std::condition_variable queues_changed_;   // Queue completion / teardown (surface_lock)
   std::condition_variable events_changed_;   // events_ (display_wait)
   std::map<uint64_t, Waiter> waiters_;
@@ -3298,6 +3339,7 @@ class Host {
   std::mutex size_cache_lock_;
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_;
+  PeerWatcher peers_;
 };
 
 }  // namespace
