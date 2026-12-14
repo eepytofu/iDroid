@@ -2744,11 +2744,17 @@ class Host {
     }
     SurfaceBlock& b = surfaces_[surface];
     ++surface_locks_;
+    // Retiring a command can empty the queue of writes while its pixels still need downloading.
+    // 只有没有待完成的写入、也没有要回读的像素，才可在持锁期间直接完成。
+    const bool written = b.written;
+    if (!written && b.writes.empty()) {
+      if (!read_only) store64(region_ + b.offset + kSurfaceGenAt, ++b.cpu_gen);
+      return kIOReturnSuccess;
+    }
     b.syncing = true;
     // The writes named so far, each until its buffer is complete, retired, or its queue gone.
     const std::vector<std::pair<uint64_t, uint64_t>> writes = b.writes;
     const uint64_t serial = b.serial, offset = b.offset;
-    const bool written = b.written;
     b.written = false;
     hold.unlock();
     int32_t result = kIOReturnSuccess;
