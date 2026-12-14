@@ -377,7 +377,7 @@ int main() {
                             &omore) == 0 &&
               omember == m2 && !omore,
           "receive_into reports final member and drained state");
-    ipc::clear_ready_hook(pset);
+    ipc::clear_ready_hook(pset, 0xfeedfaceULL);
   }
 
   // mk_timer_arm must still kick timer_main after CNTVCT_EL0 advances across suspend

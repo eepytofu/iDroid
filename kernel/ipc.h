@@ -172,7 +172,7 @@ using ReadyHook = void (*)(uint64_t cookie);
 using ReadyBatchHook = void (*)(const uint64_t* cookies, int n);
 void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie);
 void set_ready_batch_hook(ReadyBatchHook hook);
-void clear_ready_hook(uint32_t name);
+void clear_ready_hook(uint32_t name, uint64_t cookie);
 
 // --- mk_timer ----------------------------------------------------------------------
 uint32_t mk_timer_create();

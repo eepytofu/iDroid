@@ -2846,10 +2846,13 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
   if (ready) hook(cookie);
 }
 
-void clear_ready_hook(uint32_t name) {
+void clear_ready_hook(uint32_t name, uint64_t cookie) {
   IpcHold h;
   Entry* e = entry(name);
-  if (e && e->port != kDead) g->ports[e->port].hook_task = -1;
+  if (e && e->port != kDead) {
+    Port& p = g->ports[e->port];
+    if (p.hook_task == g_task && p.hook_cookie == cookie) p.hook_task = -1;
+  }
 }
 
 uint32_t mk_timer_create() {
