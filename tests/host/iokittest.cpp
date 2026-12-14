@@ -4,6 +4,7 @@
 // from a small tree answers the registry MIG routines as XNU's IOUserClient does.
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -17,6 +18,8 @@
 #include <utility>
 #include <vector>
 
+#include "../../kernel/acm.h"
+#include "../../kernel/aks.h"
 #include "../../kernel/battery.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
@@ -358,6 +361,235 @@ static uint64_t ask_port(uint32_t id, mig::Kobj kind, uint64_t kobj_data, const 
   return out.ports[0] - 0x4000;
 }
 
+static void put64(std::string& o, uint64_t w) { o.append(reinterpret_cast<const char*>(&w), 8); }
+static void putInband(std::string& o, const void* p, size_t n) {
+  put32(o, static_cast<uint32_t>(n));
+  if (n) o.append(reinterpret_cast<const char*>(p), n);
+  while (o.size() & 3) o.push_back(0);
+}
+
+static mig::ReplySpec call_method(uint64_t conn, uint32_t selector, const std::vector<uint64_t>& scalars,
+                                  const void* in_data, size_t in_size, uint32_t inband_out,
+                                  uint32_t scalar_out = 0, uint64_t ool_addr = 0, uint64_t ool_out = 0) {
+  std::string body;
+  put32(body, selector);
+  put32(body, static_cast<uint32_t>(scalars.size()));
+  for (uint64_t s : scalars) put64(body, s);
+  putInband(body, in_data, in_size);
+  put64(body, 0);  // ool_in
+  put64(body, 0);  // ool_in_size
+  put32(body, inband_out);
+  put32(body, scalar_out);
+  put64(body, ool_addr);
+  put64(body, ool_out);
+
+  mig::Request rq{};
+  rq.id = 2865;
+  rq.kobj_data = conn;
+  rq.body = reinterpret_cast<const uint8_t*>(body.data());
+  rq.size = static_cast<uint32_t>(24 + body.size());
+  rq.data = reinterpret_cast<const uint8_t*>(body.data());
+  rq.data_size = static_cast<uint32_t>(body.size());
+  mig::ReplySpec out;
+  if (!iokit::serve(mig::Kobj::kIoConnect, rq, out)) out.ret = 0x7fffffff;
+  return out;
+}
+
+static void test_acm_and_aks_dispatch() {
+  constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
+  constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+
+  auto find_and_open = [](const char* cls) -> uint64_t {
+    std::string match, type;
+    putCStr(match, (std::string("<dict><key>IOProviderClass</key><string>") + cls + "</string></dict>").c_str());
+    put32(type, 0);
+    const uint64_t svc = ask_port(2873, mig::Kobj::kIoObject, 0, match);  // io_service_get_matching_service
+    if (svc == ~0ull) return ~0ull;
+    return ask_port(2862, mig::Kobj::kIoObject, svc, type);  // io_service_open_extended
+  };
+
+  // 1. AppleCredentialManager auto-published under IOResources
+  const uint64_t acm_conn = find_and_open("AppleCredentialManager");
+  expect("AppleCredentialManager published and opened", acm_conn != ~0ull, 1);
+  if (acm_conn == ~0ull) return;
+
+  // Selector 2: kext log level = 0
+  auto log_rep = call_method(acm_conn, 2, {}, nullptr, 0, 0, 1);
+  expect("ACM selector 2 log level succeeds", log_rep.ret, 0);
+
+  // Command 0x24: ContextCreate (21 bytes) + undersized capacity rejection
+  const uint8_t create_cmd[8] = {'D', 'R', 'C', 'S', 0x24, 0, 0, 2};
+  expect("ACM 0x24 short output returns kIOReturnNoSpace",
+         call_method(acm_conn, 0, {}, create_cmd, sizeof create_cmd, 20).ret, kNoSpace);
+  auto ctx_rep = call_method(acm_conn, 0, {}, create_cmd, sizeof create_cmd, 64);
+  expect("ACM 0x24 succeeds", ctx_rep.ret, 0);
+  uint32_t ctx_len = 0;
+  if (ctx_rep.payload.size() >= 4) memcpy(&ctx_len, ctx_rep.payload.data(), 4);
+  expect("ACM 0x24 returns 21 bytes", static_cast<int32_t>(ctx_len), 21);
+
+  // Commands 0x12 and 0x25: CreateWithExternalForm
+  uint8_t ext_cmd[24] = {'D', 'R', 'C', 'S', 0x25, 0, 0, 2};
+  if (ctx_len == 21 && ctx_rep.payload.size() >= 25) memcpy(ext_cmd + 8, ctx_rep.payload.data() + 4, 16);
+  expect("ACM 0x25 short output returns kIOReturnNoSpace",
+         call_method(acm_conn, 0, {}, ext_cmd, sizeof ext_cmd, 8).ret, kNoSpace);
+  auto ext25 = call_method(acm_conn, 0, {}, ext_cmd, sizeof ext_cmd, 32);
+  uint32_t ext25_len = 0, ext25_valid = 0;
+  if (ext25.payload.size() >= 8) {
+    memcpy(&ext25_len, ext25.payload.data(), 4);
+    memcpy(&ext25_valid, ext25.payload.data() + 4, 4);
+  }
+  expect("ACM 0x25 returns 9 bytes with valid=1", ext25.ret == 0 && ext25_len == 9 && ext25_valid == 1, 1);
+
+  ext_cmd[4] = 0x12;
+  auto ext12 = call_method(acm_conn, 0, {}, ext_cmd, sizeof ext_cmd, 16);
+  uint32_t ext12_len = 0, ext12_valid = 0;
+  if (ext12.payload.size() >= 8) {
+    memcpy(&ext12_len, ext12.payload.data(), 4);
+    memcpy(&ext12_valid, ext12.payload.data() + 4, 4);
+  }
+  expect("ACM 0x12 returns 5 bytes with valid=1", ext12.ret == 0 && ext12_len == 5 && ext12_valid == 1, 1);
+
+  // Commands 0x19 / 0x29: undersized capacity (<4) returns kIOReturnNoSpace; >=4 returns 4 zero bytes
+  const uint8_t var_cmd[12] = {'D', 'R', 'C', 'S', 0x19, 0, 0, 2, 0, 0, 0, 0};
+  expect("ACM 0x19 with 3-byte output returns kIOReturnNoSpace",
+         call_method(acm_conn, 0, {}, var_cmd, sizeof var_cmd, 3).ret, kNoSpace);
+  auto var_ok = call_method(acm_conn, 0, {}, var_cmd, sizeof var_cmd, 4);
+  uint32_t var_len = 0;
+  if (var_ok.payload.size() >= 4) memcpy(&var_len, var_ok.payload.data(), 4);
+  expect("ACM 0x19 with 4-byte output returns 4 bytes", var_ok.ret == 0 && var_len == 4, 1);
+
+  // Command 0x20: VerifyAclConstraintForOperation (DER true -> satisfied; passcode dict -> unsatisfied)
+  auto make_acl_cmd = [](const std::vector<uint8_t>& c) {
+    std::vector<uint8_t> v = {'D', 'R', 'C', 'S', 0x20, 0, 0, 2};
+    v.resize(24, 0x11);
+    auto u32 = [&](uint32_t w) {
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(&w);
+      v.insert(v.end(), p, p + 4);
+    };
+    u32(static_cast<uint32_t>(c.size()));
+    v.insert(v.end(), c.begin(), c.end());
+    u32(2);
+    v.push_back('o');
+    v.push_back('e');
+    v.push_back(1);  // preflight
+    u32(0);          // max_age
+    u32(0);          // params
+    return v;
+  };
+  const auto acl_true_cmd = make_acl_cmd({0x01, 0x01, 0xff});
+  auto acl_sat = call_method(acm_conn, 0, {}, acl_true_cmd.data(), acl_true_cmd.size(), 64);
+  uint32_t sat_len = 0, sat_verdict = 0;
+  if (acl_sat.payload.size() >= 8) {
+    memcpy(&sat_len, acl_sat.payload.data(), 4);
+    memcpy(&sat_verdict, acl_sat.payload.data() + 4, 4);
+  }
+  expect("ACM 0x20 DER true returns 24-byte satisfied reply",
+         acl_sat.ret == 0 && sat_len == 24 && sat_verdict == 1, 1);
+
+  const auto acl_cup_cmd = make_acl_cmd({0x31, 0x0a, 0x30, 0x08, 0x0c, 0x03, 'c', 'u', 'p', 0x01, 0x01, 0xff});
+  auto acl_unsat = call_method(acm_conn, 0, {}, acl_cup_cmd.data(), acl_cup_cmd.size(), 64);
+  uint32_t unsat_len = 0, unsat_verdict = 1, unsat_type = 0;
+  if (acl_unsat.payload.size() >= 12) {
+    memcpy(&unsat_len, acl_unsat.payload.data(), 4);
+    memcpy(&unsat_verdict, acl_unsat.payload.data() + 4, 4);
+    memcpy(&unsat_type, acl_unsat.payload.data() + 8, 4);
+  }
+  expect("ACM 0x20 passcode constraint returns 24-byte unsatisfied passcode reply",
+         acl_unsat.ret == 0 && unsat_len == 24 && unsat_verdict == 0 && unsat_type == 1, 1);
+
+  // Verify credential privacy: ACM 0x05 payload must never appear in --log missing output.
+  {
+    int pfd[2] = {-1, -1};
+    if (pipe(pfd) == 0 && dup2(pfd[1], kLogFd) >= 0) {
+      close(pfd[1]);
+      const uint32_t saved_mask = g_log_mask;
+      g_log_mask = static_cast<uint32_t>(Log::kMissing);
+      std::vector<uint8_t> cred_cmd = {'D', 'R', 'C', 'S', 0x05, 0, 0, 2};
+      cred_cmd.resize(24, 0x22);
+      const char marker[] = "SECRET_CRED_MARKER";
+      cred_cmd.insert(cred_cmd.end(), marker, marker + sizeof marker - 1);
+      auto cred_rep = call_method(acm_conn, 0, {}, cred_cmd.data(), cred_cmd.size(), 0);
+      g_log_mask = saved_mask;
+      close(kLogFd);
+      char logbuf[4096] = {};
+      ssize_t n = read(pfd[0], logbuf, sizeof logbuf - 1);
+      close(pfd[0]);
+      std::string logged(logbuf, n > 0 ? static_cast<size_t>(n) : 0);
+      expect("ACM 0x05 succeeds", cred_rep.ret, 0);
+      expect("ACM 0x05 raw credential bytes excluded from --log missing",
+             logged.find("SECRET_CRED_MARKER") == std::string::npos &&
+                 logged.find("53 45 43 52 45 54") == std::string::npos &&
+                 logged.find("ACM command 0x5") != std::string::npos,
+             1);
+    }
+  }
+
+  // 2. AppleKeyStore selector 43 dispatch (inband + OOL guest buffer)
+  const uint64_t aks_conn = find_and_open("AppleKeyStore");
+  expect("AppleKeyStore opened", aks_conn != ~0ull, 1);
+  if (aks_conn == ~0ull) return;
+
+  using namespace aks;
+  auto der_s = [](const char* s) { std::vector<uint8_t> v; write_utf8(v, s); return v; };
+  auto der_i = [](int64_t n) { std::vector<uint8_t> v; write_int(v, n); return v; };
+  auto der_o = [](const uint8_t* p, size_t n) { std::vector<uint8_t> v; write_octet(v, p, n); return v; };
+  auto der_d = [](std::vector<std::pair<const char*, std::vector<uint8_t>>> kvs) {
+    std::vector<std::vector<uint8_t>> es;
+    for (const auto& kv : kvs) es.push_back(make_dict_entry(kv.first, kv.second.data(), kv.second.size()));
+    std::vector<uint8_t> out;
+    write_dict(out, std::move(es));
+    return out;
+  };
+  const auto ed = der_d({{"acl", der_d({{"dacl", {0x01, 0x01, 0xff}}})}});
+  const auto create_in = der_d({{"o", der_s("oc")}, {"bc", der_i(10)}, {"kt", der_i(0)}, {"ed", ed}});
+
+  // Undersized inband output returns kIOReturnNoSpace
+  expect("AKS selector 43 short inband returns kIOReturnNoSpace",
+         call_method(aks_conn, 43, {0}, create_in.data(), create_in.size(), 8).ret, kNoSpace);
+
+  // Inband create + OOL encrypt + OOL decrypt round-trip (libaks uses 32 KiB OOL output)
+  auto c_rep = call_method(aks_conn, 43, {0}, create_in.data(), create_in.size(), 1024);
+  expect("AKS selector 43 inband create succeeds", c_rep.ret, 0);
+  uint32_t blob_len = 0;
+  if (c_rep.payload.size() >= 4) memcpy(&blob_len, c_rep.payload.data(), 4);
+  if (c_rep.ret != 0 || 4 + blob_len > c_rep.payload.size()) {
+    expect("AKS selector 43 create payload well-formed", 0, 1);
+    return;
+  }
+  std::vector<uint8_t> blob(c_rep.payload.begin() + 4, c_rep.payload.begin() + 4 + blob_len);
+
+  void* ool = mmap(reinterpret_cast<void*>(0x200000000ull), 0x8000, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (ool != MAP_FAILED && vm::range_in_guest(reinterpret_cast<uint64_t>(ool), 0x8000)) {
+    const uint8_t secret[] = "BITWARDEN_BULK_KEY_32BYTES_TEST!";
+    const auto enc_in = der_d({{"o", der_s("oe")}, {"rk", blob}, {"d", der_o(secret, 32)}});
+    auto e_rep = call_method(aks_conn, 43, {0}, enc_in.data(), enc_in.size(), 0, 0,
+                             reinterpret_cast<uint64_t>(ool), 0x8000);
+    uint64_t e_ool_len = 0;
+    if (e_rep.payload.size() >= 16) memcpy(&e_ool_len, e_rep.payload.data() + e_rep.payload.size() - 8, 8);
+    expect("AKS selector 43 OOL encrypt succeeds", e_rep.ret == 0 && e_ool_len > 32, 1);
+
+    std::vector<uint8_t> cipher(static_cast<uint8_t*>(ool), static_cast<uint8_t*>(ool) + e_ool_len);
+    const auto dec_in = der_d({{"o", der_s("od")}, {"rk", blob}, {"d", cipher}});
+    auto d_rep = call_method(aks_conn, 43, {0}, dec_in.data(), dec_in.size(), 0, 0,
+                             reinterpret_cast<uint64_t>(ool), 0x8000);
+    uint64_t d_ool_len = 0;
+    if (d_rep.payload.size() >= 16) memcpy(&d_ool_len, d_rep.payload.data() + d_rep.payload.size() - 8, 8);
+    DerView plain;
+    expect("AKS selector 43 OOL decrypt recovers exact plaintext",
+           d_rep.ret == 0 &&
+               read_exact_tlv({static_cast<uint8_t*>(ool), static_cast<size_t>(d_ool_len)}, kTagOctet, plain) &&
+               plain.len == 32 && memcmp(plain.data, secret, 32) == 0,
+           1);
+    munmap(ool, 0x8000);
+  }
+
+  // Unknown AKS selector 43 op returns kIOReturnUnsupported
+  const auto bad_op = der_d({{"o", der_s("osgn")}});
+  expect("AKS selector 43 unknown op returns kIOReturnUnsupported",
+         call_method(aks_conn, 43, {0}, bad_op.data(), bad_op.size(), 256).ret, kUnsupported);
+}
+
 // Threads that look services up and open them all at once, from the process's first call on, which
 // loads the registry: each gets its own iterator and its own connection, to the service it asked for.
 static constexpr int kThreads = 8, kRounds = 4000;
@@ -416,6 +648,16 @@ int main() {
       {"name", Val("iDroidCamera")}, {"class", Val("AppleCamera")}, {"id", Val(5)},
       {"chain", Val::arrOf({Val("AppleCamera"), Val("IOService")})},
   });
+  Val resources = Val::dictOf({
+      {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(6)},
+      {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("IOResources"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+  });
+  Val keystore = Val::dictOf({
+      {"name", Val("AppleKeyStore")}, {"class", Val("AppleKeyStore")}, {"id", Val(7)},
+      {"planes", Val(1)},
+      {"chain", Val::arrOf({Val("AppleKeyStore"), Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -423,7 +665,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera})},
+      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), camera, resources, keystore})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -496,6 +738,7 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  test_acm_and_aks_dispatch();
 
   std::string rm = std::string("rm -rf ") + root;
   system(rm.c_str());

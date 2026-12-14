@@ -4,6 +4,7 @@
 #include "iokit.h"
 
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
 #include <ctime>
@@ -26,6 +27,8 @@
 #include <utility>
 #include <vector>
 
+#include "acm.h"
+#include "aks.h"
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
@@ -515,6 +518,37 @@ int add_node(const Value& v, int parent) {
   return idx;
 }
 
+// Publish AppleCredentialManager under IOResources so ACMKernelControl (used by coreauthd,
+// LocalAuthentication, and Security's SecItemAuthDo) can open its user client.
+void add_credential_manager() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleCredentialManager") return;
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Node n;
+  n.name = n.cls = "AppleCredentialManager";
+  n.chain = {"AppleCredentialManager", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", str("AppleCredentialManager")},
+                  {"IOProviderClass", str("IOResources")},
+                  {"IOUserClientClass", str("AppleCredentialManagerUserClient")}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
 void add_virtual_services() {
   int platform = -1;
   uint64_t top = 0;
@@ -948,6 +982,7 @@ void load() {
   sync_display_timing();
   size_disk();
   add_virtual_services();
+  add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
@@ -3183,11 +3218,19 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      // Exclude AppleCredentialManager and sensitive AppleKeyStore key/plaintext payloads from
+      // the raw 120-byte body hex dump so credentials and keychain secrets never enter logs.
+      const bool redact_body = cls == "AppleCredentialManager" ||
+                               (cls == "AppleKeyStore" &&
+                                (selector == 10 || selector == 11 || selector == 43));
+      if (log_on(Log::kMissing) && !gpu_call && !frame_call && !redact_body) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
         logf("  io_connect_method body(%u): %s", rq.size, hex);
+        logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
+             selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
+      } else if (log_on(Log::kMissing) && cls == "AppleKeyStore" && redact_body) {
         logf("IOConnectCall %s type %u selector %u (in %zu/%zu, out %u/%u/%llu)", cls.c_str(), cn.type,
              selector, scalars.size(), inband.size(), scalar_out, inband_out, (unsigned long long)ool_out);
       }
@@ -3415,6 +3458,33 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (inband_out < sizeof state) { out.ret = kIOReturnNoSpace; return true; }
         inband_out = sizeof state;
         memcpy(obytes.data(), state, sizeof state);
+      } else if (cls == "AppleKeyStore" && selector == 43) {
+        // aks_ref_key_* multiplexer: scalar[0] is the keybag handle, input struct is a DER
+        // dictionary with operation "o", output struct (often 32 KiB OOL) is DER-encoded.
+        if (scalars.size() != 1 || inband.empty() || scalar_out != 0) {
+          out.ret = kIOReturnBadArgument;
+          return true;
+        }
+        std::vector<uint8_t> resp;
+        int32_t r = aks::ref_key_method(static_cast<int32_t>(scalars[0]),
+                                        reinterpret_cast<const uint8_t*>(inband.data()), inband.size(), resp);
+        if (r) {
+          out.ret = r;
+          return true;
+        }
+        if (ool_addr && ool_out) {
+          if (resp.size() > ool_out) { out.ret = kIOReturnNoSpace; return true; }
+          if (!resp.empty()) {
+            if (!vm::range_in_guest(ool_addr, resp.size())) { out.ret = kIOReturnBadArgument; return true; }
+            memcpy(reinterpret_cast<void*>(ool_addr), resp.data(), resp.size());
+          }
+          ool_written = resp.size();
+          inband_out = 0;
+        } else {
+          if (resp.size() > inband_out) { out.ret = kIOReturnNoSpace; return true; }
+          obytes = std::move(resp);
+          inband_out = static_cast<uint32_t>(obytes.size());
+        }
       } else if (cls == "IOPMrootDomain" && selector == 17 && scalar_out >= 1) {
         // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
         // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;
@@ -3494,6 +3564,105 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
         } else if (selector > 1) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+      } else if (cls == "AppleCredentialManager") {
+        // ACMKernelControl's command transport: 'DRCS' header + command byte at +4, version at +7.
+        // Log command metadata only (raw request bytes are excluded above so credentials stay out
+        // of diagnostic logs).
+        const uint8_t cmd = inband.size() > 4 ? static_cast<uint8_t>(inband[4]) : 0;
+        ILOG(kMissing, "ACM command %#x, selector %u: %zu bytes in, %u out",
+             cmd, selector, inband.size(), inband_out);
+        if (selector == 2 && scalar_out >= 1) {
+          oscal[0] = 0;  // kext log level
+        } else if (selector == 0 && inband.size() >= acm::kHeaderSize &&
+                   !memcmp(inband.data(), "DRCS", 4)) {
+          switch (cmd) {
+            case 0x24: case 0x34: {  // ContextCreate / ContextCreateWithFlags
+              if (inband_out < 21) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 21;
+              obytes.assign(21, 0);
+              if (getrandom(obytes.data(), 16, 0) != 16) { out.ret = kIOReturnNoResources; return true; }
+              uint8_t acc = 0;
+              for (size_t i = 0; i < 16; ++i) acc |= obytes[i];
+              if (!acc) obytes[0] = 1;  // never emit an all-zero context id
+              break;
+            }
+            case 0x12: case 0x25: {  // ContextCreateWithExternalForm (5-byte / 9-byte with tracking)
+              bool non_zero = false;
+              if (!acm::external_form_request(inband.data(), inband.size(), non_zero)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              const uint32_t need = cmd == 0x25 ? 9u : 5u;
+              if (inband_out < need) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = need;
+              obytes.assign(need, 0);
+              const uint32_t valid = non_zero ? 1u : 0u;
+              memcpy(obytes.data(), &valid, 4);
+              if (cmd == 0x25 && non_zero) {
+                const uint32_t tracking = 1u;
+                memcpy(obytes.data() + 5, &tracking, 4);
+              }
+              break;
+            }
+            case 0x02: case 0x05: case 0x06: case 0x09: case 0x13:
+              // Delete, AddCredentialWithScope, RemoveCredentialsBy*, GetExternalForm.
+              inband_out = 0;
+              break;
+            case 0x19: case 0x29:  // GetEnvironmentVariable, ContextGetData
+              if (inband_out < 4) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4;
+              obytes.assign(4, 0);
+              break;
+            case 0x03: {  // ContextVerifyPolicy
+              if (!acm::device_owner_policy(inband.data(), inband.size())) {
+                out.ret = kIOReturnUnsupported;
+                return true;
+              }
+              if (inband_out < sizeof acm::kUnsatisfiedPasscode) {
+                out.ret = kIOReturnNoSpace;
+                return true;
+              }
+              inband_out = sizeof acm::kUnsatisfiedPasscode;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), acm::kUnsatisfiedPasscode, inband_out);
+              break;
+            }
+            case 0x0b: case 0x20: {  // ContextVerifyAclConstraint / ...ForOperation
+              const auto verdict = acm::verify_acl_constraint(inband.data(), inband.size(), cmd == 0x20);
+              if (verdict == acm::AclVerdict::kInvalid) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              const uint32_t* reply = acm::kUnsatisfiedPasscode;
+              if (verdict == acm::AclVerdict::kSatisfied) reply = acm::kSatisfiedEmpty;
+              else if (verdict == acm::AclVerdict::kUnsatisfiedDenied) reply = acm::kUnsatisfiedEmpty;
+              constexpr uint32_t kReplyBytes = sizeof acm::kUnsatisfiedPasscode;
+              if (inband_out < kReplyBytes) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = kReplyBytes;
+              obytes.assign(kReplyBytes, 0);
+              memcpy(obytes.data(), reply, kReplyBytes);
+              break;
+            }
+            case 0x33: {  // SEPControl
+              uint32_t length = 0;
+              if (!acm::sep_control(inband.data(), inband.size(), length)) {
+                out.ret = kIOReturnBadArgument;
+                return true;
+              }
+              if (inband_out < 4 + length) { out.ret = kIOReturnNoSpace; return true; }
+              inband_out = 4 + length;
+              obytes.assign(inband_out, 0);
+              memcpy(obytes.data(), &length, 4);
+              break;
+            }
+            default:
+              out.ret = kIOReturnUnsupported;
+              return true;
+          }
+        } else {
           out.ret = kIOReturnUnsupported;
           return true;
         }
