@@ -32,6 +32,7 @@
 #include "trap.h"
 #include "proc.h"
 #include "shm.h"
+#include "threads.h"
 #include "gen/trap_names.inc"
 
 namespace idroid { extern char g_exe_path[1024]; }
@@ -1567,7 +1568,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_getpriority: *out = Sys::ok(0); return true;
-    case B_setpriority: *out = Sys::ok(); return true;
+    case B_setpriority:
+      // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
+      // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
+      *out = Sys::ok();
+      return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
