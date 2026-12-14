@@ -1939,14 +1939,17 @@ uint32_t io_object_port(uint32_t node) {
   return insert(io_object_id(node), R_SEND);
 }
 
-// The kernel object `name` stands for is gone (a thread ended, a semaphore was destroyed):
-// its port dies, and the names tasks have for it become dead names.
+// The thread `name` stands for ended: its port dies, and the names tasks have for it become
+// dead names. Only a thread's port: bsdthread_terminate passes the name the guest gives it,
+// and once a thread's name has been let go of it can come to name something else, such as a
+// semaphore. XNU only drops a reference on it there; killing a semaphore ends its waiters
+// with KERN_TERMINATED, which libdispatch aborts on.
 void kobject_destroy(uint32_t name) {
   IpcHold h;
   Entry* e = entry(name);
   if (!e || e->dead_urefs || e->port == kDead) return;
   Port& p = g->ports[e->port];
-  if (p.kind != Kind::kKobj || p.owner_task != g_task) return;
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kThread || p.owner_task != g_task) return;
   kill_port(e->port);
 }
 

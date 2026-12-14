@@ -20,6 +20,7 @@
 #include "../../kernel/commpage.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/memobj.h"
+#include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
@@ -262,6 +263,20 @@ int main() {
           "late cleanup preserves the new task and its port");
     if (next >= 0) ipc::task_destroy(next, 102);
     check(ipc::pid_of_task(next) == -1, "current owner can retire task");
+  }
+
+  {
+    // bsdthread_terminate ends the thread whose port its name stands for, and nothing else:
+    // a semaphore under that name (the thread's own name let go of and reused) lives on.
+    uint32_t sem = ipc::semaphore_create(0);
+    ipc::kobject_destroy(sem);
+    check(ipc::kobject_of(sem) == mig::Kobj::kSemaphore, "a semaphore outlives kobject_destroy");
+    check(ipc::semaphore_signal(sem, false) == 0, "the semaphore still signals");
+    check(ipc::semaphore_wait(sem, 0) == 0, "and its count is still there to take");
+    check(ipc::semaphore_destroy(sem) == 0, "its owner can still destroy it");
+    uint32_t thread = ipc::kobject_port(mig::Kobj::kThread, 0);
+    ipc::kobject_destroy(thread);
+    check(ipc::kobject_of(thread) == mig::Kobj::kNone, "a thread's port dies with it");
   }
 
   // A signal has given the wait its answer by the time the semaphore is destroyed, whether or
