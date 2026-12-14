@@ -12,6 +12,7 @@
 #include <ctime>
 
 #include "commpage.h"
+#include "cpu_topo.h"
 #include "darwin.h"
 #include "identity.h"
 #include "loader.h"
@@ -156,11 +157,17 @@ const Entry kEntries[] = {
     {"hw.pagesize32", {0}, [] { return i64(16384); }},
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(loader::is_macos() ? "MacBookAir10,1" : identity::get().machine); }},
-    {"hw.nperflevels", {0}, [] { return i32(1); }},
-    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(ncpu()); }},
-    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
+    {"hw.nperflevels", {0}, [] { return i32(cpu_topo::info().heterogeneous ? 2 : 1); }},
+    {"hw.perflevel0.name", {0}, [] { return str("Performance"); }},
+    {"hw.perflevel0.physicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.logicalcpu", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().p_cpus); }},
+    {"hw.perflevel1.name", {0}, [] { return str("Efficiency"); }},
+    {"hw.perflevel1.physicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.logicalcpu", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.physicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
+    {"hw.perflevel1.logicalcpu_max", {0}, [] { return i32(cpu_topo::info().e_cpus); }},
     {"hw.optional.arm64", {0}, [] { return i32(1); }},
     {"hw.optional.neon", {0}, [] { return i32(1); }},
     {"hw.optional.floatingpoint", {0}, [] { return i32(1); }},
@@ -225,15 +232,22 @@ const Entry kEntries[] = {
 constexpr int kCount = sizeof kEntries / sizeof kEntries[0];
 constexpr int kSyntheticBase = 0x1000;  // OIDs {kSyntheticBase + index}
 
+bool entry_visible(const Entry& e) {
+  return cpu_topo::info().heterogeneous || strncmp(e.name, "hw.perflevel1.", 14) != 0;
+}
+
 const Entry* by_name(const char* n, size_t len) {
   for (const auto& e : kEntries)
-    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0) return &e;
+    if (strlen(e.name) == len && memcmp(e.name, n, len) == 0)
+      return entry_visible(e) ? &e : nullptr;
   return nullptr;
 }
 
 const Entry* by_oid(const int* oid, unsigned n) {
-  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount)
-    return &kEntries[oid[0] - kSyntheticBase];
+  if (n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount) {
+    const Entry& e = kEntries[oid[0] - kSyntheticBase];
+    return entry_visible(e) ? &e : nullptr;
+  }
   if (n != 2) return nullptr;
   static const struct OidTable {
     const Entry* tbl[10][128]{};
@@ -246,10 +260,13 @@ const Entry* by_oid(const int* oid, unsigned n) {
       }
     }
   } kOidTable;
-  if (oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128)
-    return kOidTable.tbl[oid[0]][oid[1]];
+  if (oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128) {
+    const Entry* e = kOidTable.tbl[oid[0]][oid[1]];
+    return (e && entry_visible(*e)) ? e : nullptr;
+  }
   for (const auto& e : kEntries)
-    if (e.oid[0] == oid[0] && e.oid[1] == oid[1]) return &e;
+    if (e.oid[0] == oid[0] && e.oid[1] == oid[1])
+      return entry_visible(e) ? &e : nullptr;
   return nullptr;
 }
 
