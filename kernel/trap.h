@@ -51,6 +51,7 @@ void reset_sync_after_fork();
 uint32_t net_ipv4_source();
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask);
 void necp_route_event();
+bool necp_has_route_watch();
 void necp_route_tick();
 void necp_duplicated(int from, int to, bool clofork = false, bool fileport = false);
 int necp_clofork(int fd, int flags = -1);

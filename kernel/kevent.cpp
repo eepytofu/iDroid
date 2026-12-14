@@ -254,6 +254,7 @@ std::atomic<int> g_nwaiting_atomic{0};
 std::atomic<uint32_t> g_timer_seq{0};
 pthread_t g_timer_thread;
 bool g_threads_started = false;
+bool g_wl_watch_armed = false;  // guarded by g_lock: run wl_watchdog() while workloops are active
 
 inline void mark_tracked_fd(int fd) {
   if (fd >= 0 && fd < kSockBits)
@@ -307,6 +308,14 @@ void timer_list_remove(int i) {
 uint64_t ns_to_abs(uint64_t ns) { return ns * commpage::kTimebaseDenom / commpage::kTimebaseNumer; }
 
 void signal_kq(int kq);
+void kick_timers();
+
+inline void arm_wl_watchdog() {
+  if (!g_wl_watch_armed) {
+    g_wl_watch_armed = true;
+    kick_timers();
+  }
+}
 
 // Called with g_lock held when a knote's condition becomes true.
 void activate(int i) {
@@ -317,6 +326,7 @@ void activate(int i) {
   if (!k.enabled) return;
   Kq& q = g_kqs[k.kq];
   if (q.wl_id) {
+    arm_wl_watchdog();
     if (!q.servicing && !q.requested && !q.owner) {
       q.requested = true;
       threads::workloop_request(q.wl_id, q.wl_qos);
@@ -592,10 +602,10 @@ uint32_t wl_lock_owner(int kq) {
 
 // Watchdog for lost workloop wakeups: a workloop with deliverable events, no thread asked
 // for and no servicer, for two passes in a row, gets a thread (and its state is logged:
-// each such case is a kernel bug to find).
+// each such case is a kernel bug to find). Called with g_lock held; returns whether any
+// workloop is still active or pending so timer_main can sleep indefinitely once idle.
 uint8_t g_wl_stall[kMaxKqs];
-void wl_watchdog() {
-  KevHold h;
+bool wl_watchdog_locked() {
   // The first deliverable knote of each kqueue, in one pass over the knotes.
   static int32_t ready[kMaxKqs];
   for (int q = 0; q < g_kq_end; ++q) ready[q] = -1;
@@ -603,9 +613,11 @@ void wl_watchdog() {
     Knote& n = g_knotes[i];
     if (n.used && n.enabled && n.active && !n.busy && n.kq >= 0 && n.kq < g_kq_end && ready[n.kq] < 0) ready[n.kq] = i;
   }
+  bool any_active = false;
   for (int q = 0; q < g_kq_end; ++q) {
     Kq& k = g_kqs[q];
     if (!k.used || !k.wl_id) { g_wl_stall[q] = 0; continue; }
+    if (ready[q] >= 0 || k.requested || k.servicing || k.owner || g_wl_stall[q] > 0) any_active = true;
     bool stalled = ready[q] >= 0 && !k.requested && !k.servicing && !k.owner && !wl_lock_owner(q);
     if (!stalled) { g_wl_stall[q] = 0; continue; }
     if (++g_wl_stall[q] < 2) continue;
@@ -616,6 +628,7 @@ void wl_watchdog() {
     k.requested = true;
     threads::workloop_request(k.wl_id, k.wl_qos);
   }
+  return any_active;
 }
 
 void* timer_main(void*) {
@@ -624,9 +637,12 @@ void* timer_main(void*) {
   while (true) {
     uint32_t seq = g_timer_seq.load(std::memory_order_acquire);
     uint64_t next = UINT64_MAX;
+    bool has_guest_timer = false;
+    bool run_necp = false;
     {
       KevHold h;
       uint64_t now = commpage::absolute_time();
+      const uint64_t sec = ns_to_abs(1000000000ull);
       for (int t = 0; t < g_ntimer_knotes; ++t) {
         int i = g_timer_knotes[t];
         Knote& k = g_knotes[i];
@@ -642,32 +658,57 @@ void* timer_main(void*) {
           }
           activate(i);
         }
-        if (k.deadline && k.deadline < next) next = k.deadline;
+        if (k.deadline) {
+          has_guest_timer = true;
+          if (k.deadline < next) next = k.deadline;
+        }
+      }
+      if (g_wl_watch_armed) {
+        if (watchdog_at == 0) {
+          watchdog_at = now + sec;
+        } else if (now >= watchdog_at) {
+          if (wl_watchdog_locked()) watchdog_at = commpage::absolute_time() + sec;
+          else {
+            g_wl_watch_armed = false;
+            watchdog_at = 0;
+          }
+        }
+        if (g_wl_watch_armed && watchdog_at < next) next = watchdog_at;
+      } else {
+        watchdog_at = 0;
+      }
+      if (trap::necp_has_route_watch()) {
+        if (network_at == 0) {
+          network_at = now + 3 * sec;
+        } else if (now >= network_at) {
+          run_necp = true;
+          network_at = now + 3 * sec;
+        }
+        if (network_at < next) next = network_at;
+      } else {
+        network_at = 0;
       }
       g_timer_next_deadline = next;
-      // Record the host CLOCK_MONOTONIC wake bound inside g_lock (capped by the 1s watchdog)
-      // so timer_set() catches suspend drift where CNTVCT_EL0 outruns CLOCK_MONOTONIC.
-      uint64_t wait_ns = next > now ? abs_to_ns(next - now) : 0;
-      if (wait_ns > 1000000000ull) wait_ns = 1000000000ull;
-      g_timer_wake_mono_ns = saturating_add(mono_now_ns(), wait_ns);
+      // Record the host CLOCK_MONOTONIC wake bound inside g_lock so timer_set()
+      // catches suspend drift where CNTVCT_EL0 outruns CLOCK_MONOTONIC. Keep the 1 s cap
+      // while a guest timer is pending so long timers fire promptly after suspend/resume.
+      if (next == UINT64_MAX) {
+        g_timer_wake_mono_ns = UINT64_MAX;
+      } else {
+        uint64_t wait_ns = next > now ? abs_to_ns(next - now) : 0;
+        if (has_guest_timer && wait_ns > 1000000000ull) wait_ns = 1000000000ull;
+        g_timer_wake_mono_ns = saturating_add(mono_now_ns(), wait_ns);
+      }
     }
-    // The watchdog runs once a second (this loop also turns whenever a timer is set).
-    {
-      uint64_t now = commpage::absolute_time(), sec = ns_to_abs(1000000000ull);
-      if (now >= network_at) {
-        trap::necp_route_tick();
-        network_at = now + 3 * sec;
-      }
-      if (now >= watchdog_at) {
-        wl_watchdog();
-        watchdog_at = commpage::absolute_time() + sec;
-      }
-      if (next == UINT64_MAX || next > watchdog_at) next = watchdog_at;
+    if (run_necp) {
+      trap::necp_route_tick();
+      continue;
     }
     struct timespec ts, *tp = nullptr;
     if (next != UINT64_MAX) {
       uint64_t now = commpage::absolute_time();
       uint64_t ns = next > now ? abs_to_ns(next - now) : 0;
+      if (has_guest_timer && ns > 1000000000ull) ns = 1000000000ull;
       ts = {static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
       tp = &ts;
     }
@@ -776,7 +817,8 @@ void timer_set(Knote& k) {
   if (k.deadline) {
     const uint64_t now_abs = commpage::absolute_time();
     const uint64_t now_mono = mono_now_ns();
-    const uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
+    uint64_t want_ns = k.deadline > now_abs ? abs_to_ns(k.deadline - now_abs) : 0;
+    if (want_ns > 1000000000ull) want_ns = 1000000000ull;
     const uint64_t want_mono = saturating_add(now_mono, want_ns);
     if (!g_threads_started || k.deadline < g_timer_next_deadline ||
         g_timer_next_deadline <= now_abs || want_mono < g_timer_wake_mono_ns ||
@@ -1330,12 +1372,16 @@ int apply_workloop(int kq, const Kev& c) {
       uint32_t owner = name | 3u;  // the low two bits are libdispatch's flags
       // XNU: if already tracked as servicer, don't also track as owner.
       q.owner = (q.servicing && q.servicer == owner) ? 0 : owner;
+      if (q.owner) arm_wl_watchdog();
     }
   }
   if (c.fflags & NOTE_WL_END_OWNERSHIP) {
     // XNU: NOTE_WL_IGNORE_ESTALE / ESTALE does not suppress NOTE_WL_END_OWNERSHIP.
     ThreadHost* th = current_thread();
-    if (th && q.owner == th->thread_port) q.owner = 0;
+    if (th && q.owner == th->thread_port) {
+      q.owner = 0;
+      arm_wl_watchdog();
+    }
   }
   if (!q.owner && !q.servicing && !q.requested && !wl_lock_owner(kq)) {
     // Ownership ended (or was never held): pending work gets a thread now.
@@ -1500,6 +1546,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
   for (int j = 0; j < nheld; ++j) g_knotes[held[j]].enabled = true;
   q.servicing = n > 0;
   q.servicer = n > 0 ? thread : 0;
+  if (q.servicing) arm_wl_watchdog();
   if (n == 0 && !q.requested && !q.owner && !wl_lock_owner(kq)) {
     // Work that arrived while it was being served gets a new thread.
     for (uint16_t cur = q.knote_head; cur; cur = g_knotes[cur - 1].kq_next) {
@@ -1727,11 +1774,15 @@ void reset_after_fork() {
   if (g_epoll >= 0) close(g_epoll);
   g_epoll = -1;
   g_threads_started = false;
+  g_wl_watch_armed = false;
 }
+
+void wake_timers() { kick_timers(); }
 
 bool watch_network(int fd) {
   KevHold h;
   start_threads();
+  kick_timers();
   if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
   ev.events = EPOLLIN;

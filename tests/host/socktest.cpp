@@ -71,6 +71,7 @@ bool watch_network(int fd) {
   route_source = fd;
   return true;
 }
+void wake_timers() {}
 void socket_waiting(int) {}
 void socket_ready(int) {}
 void socket_connecting(int) {}
