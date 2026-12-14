@@ -37,7 +37,7 @@ bool peek(uint32_t, uint32_t*, uint32_t*) { return false; }
 uint64_t receive_into(uint32_t, uint64_t, uint64_t, uint32_t, uint32_t*, uint32_t*, bool*) { return 0; }
 void set_ready_hook(uint32_t, ReadyHook, uint64_t) {}
 void set_ready_batch_hook(ReadyBatchHook) {}
-void clear_ready_hook(uint32_t) {}
+void clear_ready_hook(uint32_t, uint64_t) {}
 }  // namespace ipc
 
 namespace proc {
