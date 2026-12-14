@@ -581,6 +581,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
             if (w >= 2 * panelWidth) w = (float) Math.floor(w / panelWidth) * panelWidth;
         }
         h = w / displayAspect;
+        // A guest height rounded to an even point can leave a hairline at either
+        // edge. Use one rectangle for the layer, software frames and touch mapping.
+        if (!watch && !mac && zoomButton == null && Math.abs(width / displayAspect - height) <= width / 320f) {
+            w = width;
+            h = height;
+        }
         laidOutSize = hostSize;  // 0 where the rectangle is not made for the host's pictures
         float left = (width - w) / 2, top = (height - h) / 2;
         int l, t, r, b;
