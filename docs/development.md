@@ -150,6 +150,8 @@ and the sparse APFS image at `/dev/disk0s1` formatted by the firmware's `newfs_a
 
 By default `fwprep data` disables the lock screen via SpringBoard's `SBDontLockEver` managed
 preference. Set `IDROID_LOCKSCREEN=1` in the environment to keep the lock screen enabled.
+In both modes `SBDisallowGlassTime` keeps the clock readable in Notification Centre and on
+the lock screen by using SpringBoard's plain digits.
 
 ### Shared cache patches (`tools/fwprep/cache.go`)
 
