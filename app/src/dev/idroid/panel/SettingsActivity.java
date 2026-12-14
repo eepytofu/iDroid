@@ -369,11 +369,20 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseRefreshMode(Gpu.RefreshMode current) {
-        Gpu.RefreshMode[] modes = Gpu.RefreshMode.values();
-        String[] labels = new String[modes.length];
-        for (int i = 0; i < modes.length; i++) labels[i] = getString(modes[i].label);
-        ui.choose(getString(R.string.settings_refresh), labels, current.ordinal(), which -> {
-            modes[which].save(this);
+        // 120 Hz is offered only where the phone has it (Gpu.offers120Hz); elsewhere the list
+        // is what it was.
+        boolean fast = Gpu.offers120Hz(this);
+        java.util.List<Gpu.RefreshMode> modes = new java.util.ArrayList<>();
+        for (Gpu.RefreshMode m : Gpu.RefreshMode.values())
+            if (m != Gpu.RefreshMode.HZ120 || fast) modes.add(m);
+        String[] labels = new String[modes.size()];
+        int checked = 0;
+        for (int i = 0; i < modes.size(); i++) {
+            labels[i] = getString(modes.get(i).label);
+            if (modes.get(i) == current) checked = i;
+        }
+        ui.choose(getString(R.string.settings_refresh), labels, checked, which -> {
+            modes.get(which).save(this);
             render();
         });
     }

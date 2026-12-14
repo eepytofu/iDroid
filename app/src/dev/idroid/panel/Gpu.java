@@ -503,9 +503,17 @@ final class Gpu {
         // paces its frames at the limit and PanelView asks the panel for its reported rate.
         // Keep 60 Hz on small-floor GPUs (e.g. 2-core Mali-G57) so high-refresh panels do not saturate them.
         float allowed = allowedRate(c, small);
-        int limit = RefreshMode.current(c).hz;
+        RefreshMode mode = RefreshMode.current(c);
+        int limit = mode.hz;
         if (limit > 0 && allowed > limit) allowed = limit;
-        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(Math.round(allowed)));
+        // 120 Hz is the screen's own mode near it. The guest's `--refresh` is whole Hz (ikernel
+        // parses an integer), so it beats at the nearest whole Hz — 120 for a 119.88 Hz panel —
+        // while PanelView asks Android for the advertised fractional rate itself.
+        if (mode == RefreshMode.HZ120) {
+            float fast = rate120(c);
+            if (fast > 0) allowed = fast;
+        }
+        if (allowed >= 10) Collections.addAll(o, "--refresh", String.valueOf(RefreshRates.guestHz(allowed)));
         return o;
     }
 
@@ -516,6 +524,7 @@ final class Gpu {
      */
     enum RefreshMode {
         AUTO(R.string.settings_refresh_auto, R.string.settings_refresh_auto_detail, 0),
+        HZ120(R.string.settings_refresh_120, R.string.settings_refresh_120_detail, 120),
         HZ60(R.string.settings_refresh_60, R.string.settings_refresh_60_detail, 60),
         HZ30(R.string.settings_refresh_30, R.string.settings_refresh_30_detail, 30);
 
@@ -547,11 +556,44 @@ final class Gpu {
     }
 
     /**
+     * The screen's rate near 120 Hz at its current resolution, under the system's peak: Settings
+     * offers 120 Hz on such a screen beside the rest, and the panel asks the window for that rate.
+     * The display's own modes say so, so any phone with such a mode has it; every other screen
+     * keeps the three rates it had. 0 where there is none.
+     */
+    static float rate120(Context c) {
+        Display d = c.getSystemService(DisplayManager.class).getDisplay(Display.DEFAULT_DISPLAY);
+        if (d == null) return 0;
+        Display.Mode now = d.getMode();
+        java.util.List<Float> at = new ArrayList<>();
+        for (Display.Mode m : d.getSupportedModes())
+            if (m.getPhysicalWidth() == now.getPhysicalWidth()
+                    && m.getPhysicalHeight() == now.getPhysicalHeight())
+                at.add(m.getRefreshRate());
+        float[] rates = new float[at.size()];
+        for (int i = 0; i < rates.length; i++) rates[i] = at.get(i);
+        return RefreshRates.near120(rates, Settings.System.getFloat(c.getContentResolver(), "peak_refresh_rate", 0));
+    }
+
+    /** Whether Settings offers 120 Hz here: a mode near it, at this resolution, under the peak. */
+    static boolean offers120Hz(Context c) {
+        return rate120(c) > 0;
+    }
+
+    /**
      * ikernel's --refresh for a boot that draws on the CPU, where options() is not used: the
      * limit where it is under what the screen allows, otherwise 0, nothing to pass.
      */
     static int limitedRate(Context c) {
-        int limit = RefreshMode.current(c).hz;
+        RefreshMode mode = RefreshMode.current(c);
+        // 120 Hz is the screen's own mode near it; `--refresh` is whole Hz, so the guest beats
+        // at the nearest whole Hz (120 for 119.88 Hz) while the window asks for the advertised
+        // rate, as options() does for a GPU boot.
+        if (mode == RefreshMode.HZ120) {
+            float fast = rate120(c);
+            return RefreshRates.guestHz(fast);
+        }
+        int limit = mode.hz;
         return limit > 0 && allowedRate(c, false) > limit ? limit : 0;
     }
 
