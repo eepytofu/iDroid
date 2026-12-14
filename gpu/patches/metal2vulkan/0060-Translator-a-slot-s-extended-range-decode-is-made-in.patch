@@ -1,0 +1,721 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Date: Mon, 14 Dec 2026 23:50:34 +0700
+Subject: [PATCH] Translator: a slot's extended-range decode is made in the
+ branch its word test takes
+
+A texture slot's extended-range decode (its lanes' flags, scale and
+bounds, vectors of the site's width) was made once per binding in the
+function's first block, so every fragment computed it whatever the
+bound texture's format, and only the arithmetic that uses it sat in
+the branch on the word's test. Nearly every texture a program samples
+names no such format, so those vector instructions were wasted on
+every fragment of every draw.
+
+The site now makes only the word's test outside the branch, and the
+decode with its arithmetic inside it. The test is a push field,
+uniform over the draw, so the branch never diverges and holds no
+sample; a texture of an extended-range format gets the same value as
+before.
+
+On a Mali-G610 MC6 (Xiaomi 13T) Home Screen page swipes went from
+42.9/45.7 to 47.0/46.4 frames a second, the 90th percentile frame from
+41 to 33 ms, the device's pipelines made as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+---
+ crates/metal2vulkan-runtime/src/uniform.rs    | 201 ++++++++++++++++++
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ crates/metal2vulkan/src/lower/emit.rs         |  36 ----
+ .../src/lower/texture/extended_unorm.rs       | 134 ++++--------
+ .../src/tests/engine_uniform_slots.rs         | 193 +++++++++++++++++
+ 5 files changed, 433 insertions(+), 133 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/uniform.rs
+ create mode 100644 crates/metal2vulkan/src/tests/engine_uniform_slots.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/uniform.rs b/crates/metal2vulkan-runtime/src/uniform.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9648141bd59d89daa6b5be84a4fd9b8dddb908f5
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/uniform.rs
+@@ -0,0 +1,201 @@
++//! Experimental: a render function's small read-only buffer arguments as uniform buffers of set 4
++//! (`metal2vulkan::pipeline::UNIFORM_SLOT_SET`), on a device whose translator profile grants them
++//! (`DeviceProfile::uniform_slots`, asked for by `M2V_UNIFORM_SLOTS=1`, `crate::floor`).
++//!
++//! The translator reads a vertex or fragment function's buffer argument through a uniform buffer
++//! (`BufferForm::Uniform`) where nothing writes it and every access is at a translation-time
++//! constant offset inside a window of at most `maxUniformBufferRange` (64 KiB at most): a device
++//! that promotes uniform data at uniform addresses into registers reads it there, where a device
++//! address is a load of each thread's own. Set 4's layout ([`set_layouts`]) is
++//! [`UNIFORM_SLOT_BINDINGS`] uniform buffers of the fragment stage, then as many of the vertex
++//! stage, binding `metal2vulkan::pipeline::uniform_slot_binding(stage, index)`; every pipeline
++//! layout of such a device ends with it, sets 2 and 3 empty where it holds neither ([`with_set`]).
++//!
++//! Each draw gives each uniform slot of its pipeline its descriptor (`crate::render_encoder`):
++//!
++//! - a buffer: the `VkBuffer` shaders reach it through, from its bind offset rounded down to the
++//!   device's `minUniformBufferOffsetAlignment`, through its last byte or `maxUniformBufferRange`
++//!   bytes, whichever is first; the bytes rounded off are the slot's pushed residual where the
++//!   function reads one (`FieldValue::BindOffset`), and a slot whose function reads none, one
++//!   whose argument's alignment holds the device's, is refused a bind offset that leaves one
++//!   (`Refusal::BufferOffsetAlignment`);
++//! - a `set_bytes` copy: its bytes in the ring, which starts each at a multiple of the alignment;
++//! - nothing bound, or a bind offset at or past the buffer's end: a null descriptor (the profile's
++//!   `nullDescriptor`), which reads zero.
++//!
++//! Where a draw's descriptors are those the command buffer wrote last, and bound with the layout
++//! of the draw's pipeline in its current Vulkan command buffer, nothing is written or bound
++//! ([`Held`]); where they are those it wrote last, that set is bound again; else the command
++//! buffer takes the next set of its own from the device's pools (`crate::bound::Kind::Uniforms`),
++//! writes the draw's bindings and binds it.
++
++use crate::bound::{Descriptor, Sets};
++use crate::device::Core;
++use crate::error::Error;
++use ash::vk;
++use metal2vulkan::pipeline::{UNIFORM_SLOT_BINDINGS, UNIFORM_SLOT_SET};
++
++/// The bindings of set 4: the fragment stage's, then the vertex stage's.
++pub(crate) const BINDINGS: u32 = 2 * UNIFORM_SLOT_BINDINGS;
++
++/// Makes set 4's layout ([`BINDINGS`] uniform buffers, the first [`UNIFORM_SLOT_BINDINGS`] of the
++/// fragment stage and the rest of the vertex stage) and an empty layout, the one of sets 2 and 3 in
++/// a pipeline layout that holds neither.
++///
++/// Err: [`Error::Vulkan`] where the device makes either; [`Error::BelowFloor`] where it answers
++/// set 4's layout unsupported.
++///
++/// # Safety
++///
++/// `device` is live.
++pub(crate) unsafe fn set_layouts(
++    device: &ash::Device,
++) -> Result<[vk::DescriptorSetLayout; 2], Error> {
++    let bindings: Vec<vk::DescriptorSetLayoutBinding<'static>> = (0..BINDINGS)
++        .map(|binding| {
++            let stage = match binding < UNIFORM_SLOT_BINDINGS {
++                true => vk::ShaderStageFlags::FRAGMENT,
++                false => vk::ShaderStageFlags::VERTEX,
++            };
++            vk::DescriptorSetLayoutBinding::default()
++                .binding(binding)
++                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
++                .descriptor_count(1)
++                .stage_flags(stage)
++        })
++        .collect();
++    let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
++    // SAFETY: the caller's contract.
++    unsafe { crate::arrays::supported(device, &info, UNIFORM_SLOT_SET) }?;
++    // SAFETY: the caller's contract.
++    let uniform = unsafe { device.create_descriptor_set_layout(&info, None) }
++        .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))?;
++    let info = vk::DescriptorSetLayoutCreateInfo::default();
++    // SAFETY: the caller's contract.
++    match unsafe { device.create_descriptor_set_layout(&info, None) } {
++        Ok(empty) => Ok([uniform, empty]),
++        Err(result) => {
++            // SAFETY: nothing uses the layout.
++            unsafe { device.destroy_descriptor_set_layout(uniform, None) };
++            Err(Error::Vulkan {
++                call: "vkCreateDescriptorSetLayout",
++                result,
++            })
++        }
++    }
++}
++
++/// `sets`, a pipeline layout's set layouts from set 0, with set 4 after them where `uniform` holds
++/// its layout and the empty one ([`set_layouts`]): the sets below 4 that `sets` does not hold are
++/// the empty layout.
++pub(crate) fn with_set(
++    mut sets: Vec<vk::DescriptorSetLayout>,
++    uniform: Option<[vk::DescriptorSetLayout; 2]>,
++) -> Vec<vk::DescriptorSetLayout> {
++    if let Some([uniform, empty]) = uniform {
++        sets.resize((UNIFORM_SLOT_SET as usize).max(sets.len()), empty);
++        sets.push(uniform);
++    }
++    sets
++}
++
++/// What a command buffer bound of set 4 in its current Vulkan command buffer: the set it wrote
++/// last, the descriptor it wrote at each of that set's bindings (`None` where it wrote none since
++/// it took the set), and the pipeline layout that Vulkan command buffer has it bound with, if any.
++pub(crate) struct Held {
++    set: Option<vk::DescriptorSet>,
++    written: [Option<Descriptor>; BINDINGS as usize],
++    bound: Option<vk::PipelineLayout>,
++}
++
++impl Default for Held {
++    fn default() -> Held {
++        Held {
++            set: None,
++            written: [None; BINDINGS as usize],
++            bound: None,
++        }
++    }
++}
++
++impl Held {
++    /// A new Vulkan command buffer of the same command buffer binds nothing yet.
++    pub(crate) fn unbound(&mut self) {
++        self.bound = None;
++    }
++
++    /// Binds a set whose bindings hold `descriptors` (each a binding and its descriptor) into
++    /// `command` at set 4 of `layout`, the layout of the draw's pipeline, at the graphics bind
++    /// point: the held set where its bindings hold them already (bound again where `command` does
++    /// not hold it with `layout`, or where `rebind`), else the next of `sets`, written. Whether a
++    /// set was written.
++    ///
++    /// Err: [`Error::Vulkan`] where the device makes no pool.
++    ///
++    /// # Safety
++    ///
++    /// `command` is the current Vulkan command buffer of the command buffer whose sets `sets` are,
++    /// recording; every buffer a descriptor names lives until that command buffer retires; `layout`
++    /// is one of the device's pipeline layouts, each of which ends with set 4.
++    pub(crate) unsafe fn bind(
++        &mut self,
++        core: &Core,
++        (command, sets): (vk::CommandBuffer, &mut Sets),
++        (layout, rebind): (vk::PipelineLayout, bool),
++        descriptors: &[(u32, Descriptor)],
++    ) -> Result<bool, Error> {
++        let holds = self.set.is_some()
++            && (descriptors.iter())
++                .all(|&(binding, d)| self.written.get(binding as usize) == Some(&Some(d)));
++        let (set, written) = match (holds, self.set) {
++            (true, Some(_)) if self.bound == Some(layout) && !rebind => return Ok(false),
++            (true, Some(set)) => (set, false),
++            _ => {
++                let set = sets.take(core, &core.uniform_sets)?;
++                let infos: Vec<vk::DescriptorBufferInfo> = (descriptors.iter())
++                    .map(|&(_, (buffer, offset, range))| {
++                        vk::DescriptorBufferInfo::default()
++                            .buffer(buffer)
++                            .offset(offset)
++                            .range(range)
++                    })
++                    .collect();
++                let writes: Vec<vk::WriteDescriptorSet> = (descriptors.iter())
++                    .zip(&infos)
++                    .map(|(&(binding, _), info)| {
++                        vk::WriteDescriptorSet::default()
++                            .dst_set(set)
++                            .dst_binding(binding)
++                            .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
++                            .buffer_info(std::slice::from_ref(info))
++                    })
++                    .collect();
++                // SAFETY: the set is the command buffer's, which no pending work names: its pool
++                // came back from a retired command buffer or is new.
++                unsafe { core.device.update_descriptor_sets(&writes, &[]) };
++                self.set = Some(set);
++                self.written = [None; BINDINGS as usize];
++                for &(binding, d) in descriptors {
++                    if let Some(at) = self.written.get_mut(binding as usize) {
++                        *at = Some(d);
++                    }
++                }
++                (set, true)
++            }
++        };
++        // SAFETY: by the caller; the set is of set 4's layout, the one every layout of the device
++        // ends with.
++        unsafe {
++            core.device.cmd_bind_descriptor_sets(
++                command,
++                vk::PipelineBindPoint::GRAPHICS,
++                layout,
++                UNIFORM_SLOT_SET,
++                &[set],
++                &[],
++            );
++        }
++        self.bound = Some(layout);
++        Ok(written)
++    }
++}
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index ab62527e52d742c993ccb3b77bd18635d7ceca60..34dcec47757cc82d01d12c537268d9e3095e3e00 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2438;
++pub const SEMANTICS_VERSION: u32 = 2439;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 1b61a624f74f5fd07c00a49dd5ef46dae21b7950..fa8706daba11fec9666fb22cf845bcb970ad2122 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -258,15 +258,6 @@ enum Invariant {
+     BlockLine(u32),
+     /// A value of a buffer slot's address ([`SlotMemo`]).
+     Slot(SlotMemo),
+-    /// Value `part` of texture slot `texture`'s extended-range decode for a site of lanes `lanes`
+-    /// (`width` of them) ([`EmitCx::extended_decode`]), made from its word in the function's first
+-    /// block.
+-    Extended {
+-        texture: u32,
+-        lanes: u32,
+-        width: u8,
+-        part: u8,
+-    },
+ }
+ 
+ /// A value of a buffer slot's address under the identity domains, made once
+@@ -670,33 +661,6 @@ impl<'a> EmitCx<'a> {
+         Ok((before, limit))
+     }
+ 
+-    /// Texture slot `texture`'s extended-range decode for a site whose value is `width` lanes of
+-    /// kind `lanes` (`lower::texture::extended_unorm::Decode`, as its `count` parts): `make`'s
+-    /// values, made once in the function's first block from the slot's word, a push field
+-    /// [`EmitCx::load_push_fields`] loads there, and constants, so they dominate every site and
+-    /// each site of the binding adds its arithmetic and one select, no test of its own.
+-    pub(crate) fn extended_decode(
+-        &mut self,
+-        fb: &mut FunctionBuilder<'_>,
+-        (texture, lanes, width, count): (u32, u32, u8, u8),
+-        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<Vec<SValue>>,
+-    ) -> BResult<Vec<SValue>> {
+-        let key = |part: u8| Invariant::Extended {
+-            texture,
+-            lanes,
+-            width,
+-            part,
+-        };
+-        let recalled: Option<Vec<SValue>> = (0..count).map(|p| self.recall(fb, key(p))).collect();
+-        if let Some(parts) = recalled {
+-            return Ok(parts);
+-        }
+-        let made = fb.in_entry_block(|fb| make(self, fb))?;
+-        for (part, &v) in (0u8..).zip(&made) {
+-            self.remember_at_entry(fb, key(part), v);
+-        }
+-        Ok(made)
+-    }
+ 
+     /// Line `line` of the function's parameter block at device address `block`
+     /// (`access::table::read_line`), read once where it dominates the open block:
+diff --git a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+index 34c2bc456fa1928bdf943622edcbf32c978724b2..54d102dd873d64a6d5cd3e0d71483fd0923ba0ac 100644
+--- a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
++++ b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+@@ -12,11 +12,11 @@
+ //! and `HANDLE_WORD`; [`handle_marks`]). So each `float` or `half` sample,
+ //! gather and read of a sampled image keeps the device's value, maps each of its lanes to Metal's
+ //! value as below, and selects the mapped lane where the word names one of these formats and the
+-//! lane holds a channel's code ([`decoded`]). The word's test, the lanes' flags and each lane's
+-//! constants (the binding's decode) are made once per texture slot in the function's first block,
+-//! a heap element's at its site. A heap element's site adds no block: its arithmetic runs on every
++//! lane holds a channel's code ([`decoded`]). A slot's site makes only the word's test outside a
++//! branch; the lanes' flags and each lane's constants (the decode) are made in the branch, and a
++//! heap element's at its site. A heap element's site adds no block: its arithmetic runs on every
+ //! texture, as its handle may differ between invocations. A slot's site runs its arithmetic in a
+-//! branch taken only where the slot's word names one of these formats ([`gated`]): the word is a
++//! branch taken only where the slot's word names one of these formats ([`decoded`]): the word is a
+ //! push field, uniform over the draw or dispatch, so the branch never diverges, and a texture of
+ //! any other format, nearly every texture a program samples, skips the code space, the clamp, the
+ //! value and the selection (at a `vec4` sample seven vector instructions and a `Select`, which a
+@@ -113,9 +113,9 @@ const _: () = {
+ /// The estimated words the decode adds at a site: the code space, a filter's decorated difference
+ /// or a texel's nudge and floor, the clamp, the value's two products and decorated sum, and the
+ /// selection; a heap element's site adds its decode, with its handle's `RGB10A8_2P_XR10` test and
+-/// that format's bits ([`planes_bits`]; about 26 words), a slot's binding its decode once, and a
+-/// slot's site its branch ([`gated`]: the merge, the conditional branch, three labels, two
+-/// branches and the phi, about 24 words).
++/// that format's bits ([`planes_bits`]; about 26 words), and a slot's site its decode in its
++/// branch with the branch itself (the merge, the conditional branch, three labels, two branches
++/// and the phi, about 24 words).
+ pub(crate) const ARM_WORDS: u32 = 98;
+ 
+ /// The bound of a lane that is not alpha's: past every value of the code space (`[0, 1024)`, a
+@@ -169,14 +169,10 @@ pub(crate) enum Word {
+     Heap(SValue),
+ }
+ 
+-/// A binding's decode, which every site of its lanes and source shares: made once per texture
+-/// slot from its word, in the function's first block ([`EmitCx::extended_decode`]), and at the
+-/// site for a heap element, whose handle is the site's.
++/// A site's decode: made in the branch a texture slot's word test takes, or at the site for a heap
++/// element, whose handle is the site's.
+ #[derive(Clone, Debug)]
+ struct Decode {
+-    /// Whether the word names a format of this module (a `bool`): where it does not, no lane is
+-    /// mapped (`mapped` is false in every lane), so the site's value is the device's.
+-    named: SValue,
+     /// Each lane the decode maps (`bool`s): a channel's code (module docs) of a texture whose
+     /// word names a format of this module.
+     mapped: SValue,
+@@ -191,47 +187,6 @@ struct Decode {
+     nudge: Option<SValue>,
+ }
+ 
+-impl Decode {
+-    fn parts(self) -> Vec<SValue> {
+-        let mut parts = vec![self.named, self.mapped, self.scale, self.low, self.high];
+-        parts.extend(self.nudge);
+-        parts
+-    }
+-
+-    fn of(parts: &[SValue]) -> Option<Decode> {
+-        match *parts {
+-            [named, mapped, scale, low, high] => Some(Decode {
+-                named,
+-                mapped,
+-                scale,
+-                low,
+-                high,
+-                nudge: None,
+-            }),
+-            [named, mapped, scale, low, high, nudge] => Some(Decode {
+-                named,
+-                mapped,
+-                scale,
+-                low,
+-                high,
+-                nudge: Some(nudge),
+-            }),
+-            _ => None,
+-        }
+-    }
+-}
+-
+-impl Lanes {
+-    /// The key of a decode of these lanes for `source` among a binding's decodes: a texel's lanes
+-    /// 0, a gather's of `c` `1 + c`, doubled, and 1 more for a texel's source.
+-    fn key(self, source: Source) -> u32 {
+-        let lanes = match self {
+-            Lanes::Texel => 0,
+-            Lanes::Gather(c) => 1 + c,
+-        };
+-        2 * lanes + u32::from(source == Source::Texel)
+-    }
+-}
+ 
+ fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
+     fb.module().ty(SType::Int {
+@@ -401,9 +356,9 @@ fn heap_test(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<Tested> {
+ /// out-of-bounds texel.
+ ///
+ /// The site computes the mapped value of every lane and selects it where the binding's decode
+-/// maps the lane (`Decode::mapped`). A slot's decode is made once per binding in the function's
+-/// first block ([`EmitCx::extended_decode`]), and its site runs that arithmetic only in a branch
+-/// on the decode's word test ([`gated`]), which is uniform over the call. A heap element's decode
++/// maps the lane (`Decode::mapped`). A slot's site tests its word and makes its decode and that
++/// arithmetic only in the branch the test takes, which is uniform over the call: a texture of any
++/// other format runs none of the decode's vector instructions. A heap element's decode
+ /// is made at the site, from its handle, which may differ between invocations, and its site stays
+ /// straight-line, with no block, branch or phi.
+ pub(crate) fn decoded(
+@@ -417,17 +372,21 @@ pub(crate) fn decoded(
+     let n = width(fb, x)?;
+     let k = match word {
+         Word::Slot(index) => {
+-            let count = 5 + u8::from(source == Source::Texel);
+-            let key = (index, lanes.key(source), n, count);
+-            let parts = cx.extended_decode(fb, key, |cx, fb| {
+-                let w = super::identity_word(cx, fb, index)?;
+-                let tested = slot_test(fb, w)?;
+-                Ok(decode(fb, tested, (lanes, source), n)?.parts())
+-            })?;
+-            let Some(k) = Decode::of(&parts) else {
+-                return Err(cx.fail("an extended-range decode without its parts"));
+-            };
+-            return match gated(fb, cx, k, x, in_range)?[..] {
++            // Only the word's test runs at the site: the decode's parts, vectors of the site's
++            // width, are made in the branch the test takes, which a word that names no format of
++            // this module never does. The test is uniform over the call (a push field), so the
++            // branch never diverges and holds no sample.
++            let w = super::identity_word(cx, fb, index)?;
++            let tested = slot_test(fb, w)?;
++            let named = tested.named;
++            let then: ArmFn<'_, EmitCx<'_>> = Box::new(move |fb, _| {
++                let k = decode(fb, tested, (lanes, source), n)?;
++                let v = selected(fb, &k, x, in_range)?;
++                Ok(ArmEnd::FallThrough(vec![v]))
++            });
++            let keep: ArmFn<'_, EmitCx<'_>> =
++                Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
++            return match fb.if_(cx, named, then, Some(keep))?.0[..] {
+                 [v] => Ok(v),
+                 _ => Err(cx.fail("an extended-range decode without its merged value")),
+             };
+@@ -440,30 +399,6 @@ pub(crate) fn decoded(
+     selected(fb, &k, x, in_range)
+ }
+ 
+-/// The value of `x` under decode `k` ([`selected`]) in a branch taken where the decode's word
+-/// names a format of this module (`Decode::named`), else `x` itself, merged by one phi. Where the
+-/// word names none, the decode's word bits are 0 ([`decode`]), so no lane's border bits read as a
+-/// channel's code ([`flags`]), `k.mapped` is false in every lane and [`selected`] hands back `x`:
+-/// the branch's value is the same in every case, with the arithmetic skipped where it would be
+-/// discarded. `in_range`, where given, runs in the branch alone; it only emits instructions of
+-/// values that dominate the site. A slot's word is a push field, so `named` is uniform over the
+-/// call and the branch never diverges; the branch holds no sample, so it takes no implicit
+-/// derivative.
+-fn gated<C>(
+-    fb: &mut FunctionBuilder<'_>,
+-    ctx: &mut C,
+-    k: Decode,
+-    x: SValue,
+-    in_range: Option<InRange<'_>>,
+-) -> BResult<Vec<SValue>> {
+-    let named = k.named;
+-    let then: ArmFn<'_, C> = Box::new(move |fb, _| {
+-        let v = selected(fb, &k, x, in_range)?;
+-        Ok(ArmEnd::FallThrough(vec![v]))
+-    });
+-    let keep: ArmFn<'_, C> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![x])));
+-    Ok(fb.if_(ctx, named, then, Some(keep))?.0)
+-}
+ 
+ /// The value of `x` under decode `k`: each lane's mapped value ([`mapped`]), 0 in each lane where
+ /// `in_range` says the read is outside, selected where `k` maps the lane, else `x`'s lane.
+@@ -595,7 +530,6 @@ fn decode(
+     let low = fb.select(alpha, lo, below)?;
+     let high = fb.select(alpha, hi, above)?;
+     Ok(Decode {
+-        named: tested.named,
+         mapped,
+         scale,
+         low,
+@@ -1003,7 +937,7 @@ mod tests {
+     }
+ 
+     /// A slot's site runs the decode's arithmetic in a branch on the word's test alone: the block
+-    /// that opens the site holds none of it and ends in a selection on `Decode::named`, one arm
++    /// that opens the site holds none of it and ends in a selection on the test, one arm
+     /// computes and selects the mapped value, the other hands back the device's value, and the
+     /// merge takes one phi of the two.
+     #[test]
+@@ -1025,9 +959,17 @@ mod tests {
+         let tested = super::slot_test(&mut f, word).expect("the test");
+         let named = tested.named;
+         let lanes = (super::Lanes::Texel, super::Source::Filtered);
+-        let k = super::decode(&mut f, tested, lanes, 4).expect("the decode");
+         let x = super::splat_f32(&mut f, 4, 0.5).expect("the device's value");
+-        let merged = super::gated(&mut f, &mut (), k, x, None).expect("the site");
++        let then: super::ArmFn<'_, ()> = Box::new(move |fb, _| {
++            let k = super::decode(fb, tested, lanes, 4)?;
++            let v = super::selected(fb, &k, x, None)?;
++            Ok(super::ArmEnd::FallThrough(vec![v]))
++        });
++        let keep: super::ArmFn<'_, ()> =
++            Box::new(move |_, _| Ok(super::ArmEnd::FallThrough(vec![x])));
++        let merged = (f.if_(&mut (), named, then, Some(keep)))
++            .expect("the site")
++            .0;
+         assert_eq!(merged.len(), 1, "one merged value");
+         f.ret(None).expect("return");
+         let main = f.finish().expect("finish");
+diff --git a/crates/metal2vulkan/src/tests/engine_uniform_slots.rs b/crates/metal2vulkan/src/tests/engine_uniform_slots.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..4a35fab25be500746b283b54717c40946a3b3f1e
+--- /dev/null
++++ b/crates/metal2vulkan/src/tests/engine_uniform_slots.rs
+@@ -0,0 +1,193 @@
++//! The experimental uniform slots (`BufferForm::Uniform`, `DeviceProfile::uniform_slots`), on the
++//! owned fixture `engine/a2c_coverage`: `a2c_report` reads `constant float4 &c [[buffer(0)]]` and
++//! `constant uint &width [[buffer(1)]]`, each at the constant offset 0, and adds to
++//! `device atomic_uint *out [[buffer(2)]]`.
++//!
++//! On a description that asks for uniform slots, on a profile that grants them, the fragment
++//! function reads buffers 0 and 1 through uniform buffers of set 4 at their fragment bindings, a
++//! residual pushed for a slot whose argument's alignment is below the device's
++//! `minUniformBufferOffsetAlignment` and none for one at or above it, while the atomics' buffer 2
++//! keeps its device address; the stage is valid under L3. Without the request every slot keeps its
++//! device address and the layout has no set 4.
++
++use crate::budget::Budget;
++use crate::device::Device;
++use crate::library::Library;
++use crate::metal::PixelFormat;
++use crate::pipeline::descriptor::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
++use crate::pipeline::interface::{BufferForm, SlotInterface};
++use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
++use crate::pipeline::testing::{
++    description, engine_dir, llvm_assemble, llvm_assemble_text, AssembleError,
++};
++use crate::pipeline::{FunctionDescriptor, StageSource, UNIFORM_SLOT_SET};
++use crate::spirv::testing::check_words_valid;
++use crate::vk;
++
++/// The fixture's bitcode. An `llvm-as` older than LLVM 20 reads no `captures(none)`, which it
++/// spells `nocapture`: a rejection retries the text in the older spelling (a host whose only
++/// `llvm-as` is an Android NDK's).
++fn fixture() -> Option<Vec<u8>> {
++    let path = engine_dir().join("a2c_coverage.ll");
++    let assembled = match llvm_assemble(&path) {
++        Err(AssembleError::Rejected(_)) => {
++            let text = std::fs::read_to_string(&path).expect("fixture text");
++            llvm_assemble_text(&text.replace("captures(none)", "nocapture"))
++        }
++        assembled => assembled,
++    };
++    match assembled {
++        Ok(b) => Some(b),
++        Err(AssembleError::Missing(why)) => {
++            eprintln!("SKIPPED: {why}");
++            None
++        }
++        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected a2c_coverage.ll: {why}"),
++    }
++}
++
++fn fragment_buffer(index: u32) -> SlotRef {
++    SlotRef {
++        stage: Stage::Fragment,
++        class: SlotClass::Buffer,
++        index,
++    }
++}
++
++/// The committed profiles the test compiles on.
++const STEMS: [&str; 4] = [
++    "lavapipe",
++    "amd-780m-radv",
++    "intel-irisxe-anv",
++    "nvidia-rtx5080-laptop",
++];
++
++/// The render pipeline of `a2c_full` and `a2c_report` on `dev`.
++fn report_pipeline(dev: &Device, library: &Library) -> crate::pipeline::artifact::RenderPipeline {
++    let function = |name| {
++        StageSource::Function(FunctionDescriptor::new(
++            library.function(name).expect("entry"),
++        ))
++    };
++    let mut d = RenderPipelineDescriptor::new(function("a2c_full"));
++    d.fragment = Some(function("a2c_report"));
++    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
++    dev.compile_render_pipeline(&d, &Budget::standard())
++        .expect("render pipeline")
++}
++
++fn form(pipeline: &crate::pipeline::artifact::RenderPipeline, index: u32) -> BufferForm {
++    match pipeline.interface.slots.get(&fragment_buffer(index)) {
++        Some(SlotInterface::Buffer(b)) => b.form,
++        other => panic!("fragment buffer {index}: {other:?}"),
++    }
++}
++
++fn pushes(pipeline: &crate::pipeline::artifact::RenderPipeline, field: PushField) -> bool {
++    (pipeline.interface.push.iter())
++        .flat_map(|placement| placement.fields.iter())
++        .any(|placed| placed.field == field)
++}
++
++/// A constant-offset read-only slot of a fragment function is a uniform slot where the profile
++/// grants them; a written one keeps its device address (the module docs).
++#[test]
++fn constant_reads_of_a_fragment_function_are_uniform_slots() {
++    let Some(bc) = fixture() else { return };
++    let library = Library::from_air(&bc).expect("library");
++    let mut granted = 0;
++    for stem in STEMS {
++        let mut desc = description(stem).expect("committed description");
++        desc.uniform_slots = true;
++        let dev = Device::from_queries(desc).expect("device");
++        let profile = dev.profile();
++        if !profile.uniform_slots() {
++            eprintln!("{stem}: no uniform slots");
++            continue;
++        }
++        granted += 1;
++        let pipeline = report_pipeline(&dev, &library);
++        assert_eq!(form(&pipeline, 0), BufferForm::Uniform, "{stem}");
++        assert_eq!(form(&pipeline, 1), BufferForm::Uniform, "{stem}");
++        assert_eq!(form(&pipeline, 2), BufferForm::Psb, "{stem}");
++        // `float4` is 16-aligned and `uint` 4-aligned: each reads a residual exactly where its
++        // alignment is below the device's.
++        let align = profile.uniform_offset_alignment();
++        for (index, arg_align) in [(0, 16), (1, 4)] {
++            assert_eq!(
++                pushes(&pipeline, PushField::SlotBindOffset(fragment_buffer(index))),
++                arg_align < align,
++                "{stem}: buffer {index}'s residual"
++            );
++            assert!(
++                !pushes(&pipeline, PushField::SlotGuestBase(fragment_buffer(index))),
++                "{stem}: buffer {index} reads no address"
++            );
++        }
++        let set = (pipeline.layout.sets.iter())
++            .find(|set| set.set == UNIFORM_SLOT_SET)
++            .unwrap_or_else(|| panic!("{stem}: no set 4"));
++        let bindings: Vec<(u32, vk::DescriptorType)> =
++            (set.bindings.iter()).map(|b| (b.binding, b.ty)).collect();
++        assert_eq!(
++            bindings,
++            vec![
++                (0, vk::DescriptorType::UNIFORM_BUFFER),
++                (1, vk::DescriptorType::UNIFORM_BUFFER)
++            ],
++            "{stem}"
++        );
++        // Sets 0 to 4, those below 4 empty but set 0's.
++        assert_eq!(
++            (pipeline.layout.sets.iter())
++                .map(|set| set.set)
++                .collect::<Vec<_>>(),
++            vec![0, 1, 2, 3, 4],
++            "{stem}"
++        );
++        for stage in &pipeline.stages {
++            check_words_valid(&stage.spirv, &pipeline.requirements, profile)
++                .unwrap_or_else(|e| panic!("{stem} {:?}: {e}", stage.stage));
++        }
++    }
++    assert!(granted > 0, "no committed profile grants uniform slots");
++}
++
++/// Without the request no slot is a uniform slot and the layout has no set 4.
++#[test]
++fn uniform_slots_are_only_where_asked() {
++    let Some(bc) = fixture() else { return };
++    let library = Library::from_air(&bc).expect("library");
++    for stem in STEMS {
++        let dev = Device::from_queries(description(stem).expect("committed description"))
++            .expect("device");
++        assert!(!dev.profile().uniform_slots(), "{stem}");
++        let pipeline = report_pipeline(&dev, &library);
++        for index in 0..3 {
++            assert_eq!(
++                form(&pipeline, index),
++                BufferForm::Psb,
++                "{stem} buffer {index}"
++            );
++        }
++        assert!(
++            (pipeline.layout.sets.iter()).all(|set| set.set != UNIFORM_SLOT_SET),
++            "{stem}"
++        );
++    }
++}
++
++/// Asking for uniform slots moves the profile's fingerprint, and not asking keeps it.
++#[test]
++fn asking_for_uniform_slots_moves_the_fingerprint() {
++    let stem = "lavapipe";
++    let plain =
++        Device::from_queries(description(stem).expect("committed description")).expect("device");
++    let mut desc = description(stem).expect("committed description");
++    desc.uniform_slots = true;
++    let asked = Device::from_queries(desc).expect("device");
++    assert_ne!(plain.profile().fingerprint(), asked.profile().fingerprint());
++    let again =
++        Device::from_queries(description(stem).expect("committed description")).expect("device");
++    assert_eq!(plain.profile().fingerprint(), again.profile().fingerprint());
++}

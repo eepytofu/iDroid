@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: tqmane <nomu78@iwink.jp>
+Date: Sun, 13 Dec 2026 22:03:04 +0900
+Subject: [PATCH] bundle: do not wait for replaceRegion: blit completion when
+ commit order is active
+
+For CPU->GPU uploads via rgfxCopyRegionByBlit, the caller bytes are copied into a staging buffer retained by the command buffer before [cb commit]. When the copy queue participates in process-wide cross-queue commit ordering (RGFX_FEATURE_COMMIT_ORDER), later work committed on any queue in the process is ordered after this blit, so blocking on [cb waitUntilCompleted] stalls callers during upload bursts without adding visibility guarantees.
+
+Retain the synchronous wait for CPU readbacks (toBytes), exported shared textures, and hosts where cross-queue commit ordering is unavailable.
+
+Upstream-Status: Pending
+Signed-off-by: tqmane <nomu78@iwink.jp>
+---
+ guest/bundle/src/RgfxCommandObjects.h  |  6 ++
+ guest/bundle/src/RgfxCommandObjects.mm | 23 +++++++-
+ guest/bundle/src/RgfxTexture.mm        | 82 +++++++++++++++++---------
+ 3 files changed, 82 insertions(+), 29 deletions(-)
+
+diff --git a/guest/bundle/src/RgfxCommandObjects.h b/guest/bundle/src/RgfxCommandObjects.h
+index 4feef5e6014a3c8d877dfe904f867b640d2600e6..72f816a752a26f6023b261c6881dab1e1dcd6573 100644
+--- a/guest/bundle/src/RgfxCommandObjects.h
++++ b/guest/bundle/src/RgfxCommandObjects.h
+@@ -196,6 +196,9 @@ NS_ASSUME_NONNULL_BEGIN
+ - (void)rgfxJoinCommitOrder:(std::shared_ptr<class RgfxCommitOrder>)order;
+ #endif
+ 
++/// Whether this queue holds a slot in process-wide cross-queue commit ordering.
++- (BOOL)rgfxHasCommitOrder;
++
+ @end
+ 
+ // --- the command buffer ------------------------------------------------------
+@@ -233,6 +236,9 @@ NS_ASSUME_NONNULL_BEGIN
+ /// The error options the buffer's descriptor asked for (errorOptions answers them).
+ - (void)rgfxSetErrorOptions:(MTLCommandBufferErrorOption)options;
+ 
++/// Whether this command buffer was posted to its ring and recorded in process-wide commit order.
++- (BOOL)rgfxCommitOrderPosted;
++
+ /// Encodes the buffer's one encoder, a video encoder on the session `session`, of `codec`
+ /// (RGFX_VIDEO_CODEC_*), holding one decode (RGFX_OP_VIDEO_DECODE_H264 or _H265): the access unit
+ /// that is `bitstream`'s first `bytes` bytes, after the `size` bytes of parameter sets at
+diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
+index 0b5a85838ca541b9e77b9b4c279f003c10398933..509dc6daf25e98f43ebae93a159614724f6cf349 100644
+--- a/guest/bundle/src/RgfxCommandObjects.mm
++++ b/guest/bundle/src/RgfxCommandObjects.mm
+@@ -940,10 +940,18 @@ static void rgfxRaiseAtNilSet(BOOL adding)
+ {
+ 	if (order == nullptr || _commitOrder != nullptr)
+ 		return;
+-	_commitSlot = order->join(_objId);
++	const size_t slot = order->join(_objId);
++	if (slot == RgfxCommitOrder::kNoSlot)
++		return;
++	_commitSlot = slot;
+ 	_commitOrder = std::move(order);
+ }
+ 
++- (BOOL)rgfxHasCommitOrder
++{
++	return _commitOrder != nullptr && _commitSlot != RgfxCommitOrder::kNoSlot;
++}
++
+ - (std::vector<RgfxSurfaceOrderWait>)rgfxNameCommitOrder
+ {
+ 	std::vector<RgfxSurfaceOrderWait> waits;
+@@ -1865,6 +1873,9 @@ enum RgfxStage : unsigned {
+ 	// post once every buffer before it is.
+ 	BOOL _enqueued;
+ 	std::atomic<bool> _readyToPost;
++	// Set once rgfxPost has put this buffer on its ring and recorded it in process-wide commit
++	// order while not held behind an unmet event wait.
++	std::atomic<bool> _commitOrderPosted;
+ 	// The drawables it presents (rgfxPresentWaits), counted before the commit.
+ 	std::atomic<uint32_t> _presentWaits;
+ 	uint64_t _seqno;
+@@ -2642,8 +2653,11 @@ enum RgfxStage : unsigned {
+ 			_reader->forget(expectedAt);
+ 	}
+ 	// On its ring: the posts of other queues from here name it (RgfxCommitOrder::posted).
+-	if (posted)
++	if (posted) {
+ 		[queue rgfxNotePosted:_seqno];
++		if (!held && [queue rgfxHasCommitOrder])
++			_commitOrderPosted.store(true, std::memory_order_release);
++	}
+ 	if (posted) {
+ 		{
+ 			std::lock_guard<std::mutex> g(_namedLock);
+@@ -3472,6 +3486,11 @@ static NSError *rgfxInvalidInputError()
+ {
+ 	_errorOptions = options;
+ }
++
++- (BOOL)rgfxCommitOrderPosted
++{
++	return _commitOrderPosted.load(std::memory_order_acquire);
++}
+ // What setLogs: gave, else an empty container.
+ - (id<MTLLogContainer>)logs
+ {
+diff --git a/guest/bundle/src/RgfxTexture.mm b/guest/bundle/src/RgfxTexture.mm
+index 8ce13030eb29cf44b9f30b0afeb98a812baf6f0b..d9f79047052953de703fec9ec6bc053640e2a7af 100644
+--- a/guest/bundle/src/RgfxTexture.mm
++++ b/guest/bundle/src/RgfxTexture.mm
+@@ -7,6 +7,7 @@
+ #import <IOSurface/IOSurfaceRef.h>
+ 
+ #import "RgfxBuffer.h"
++#import "RgfxCommandObjects.h"
+ #import "RgfxHeap.h"
+ #import "RgfxMetalError.h"
+ #import "RgfxMetalPrivate.h"
+@@ -2661,38 +2662,65 @@ IOSurfaceRef rgfxNewShareToken(id<MTLDevice> device)
+ 	id<MTLBuffer> stage = [device newBufferWithLength:stageImage * shape.images
+ 	                                          options:MTLResourceStorageModeShared];
+ 	uint8_t *staged = static_cast<uint8_t *>([stage contents]);
+-	id<MTLCommandBuffer> cb = [queue commandBuffer];
+-	id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+-	if (staged == nullptr || blit == nil) {
++	if (staged == nullptr) {
+ 		static std::atomic<bool> logged{false};
+ 		rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
+-		[blit endEncoding];
+ 		return NO;
+ 	}
+-	if (toBytes) {
+-		[blit copyFromTexture:self
+-		                 sourceSlice:slice
+-		                 sourceLevel:level
+-		                sourceOrigin:region.origin
+-		                  sourceSize:region.size
+-		                    toBuffer:stage
+-		           destinationOffset:0
+-		      destinationBytesPerRow:shape.rowBytes
+-		    destinationBytesPerImage:stageImage];
+-	} else {
++	if (!toBytes) {
+ 		copyRows(staged, shape.rowBytes, stageImage, caller, bytesPerRow, imageBytes);
+-		[blit copyFromBuffer:stage
+-		           sourceOffset:0
+-		      sourceBytesPerRow:shape.rowBytes
+-		    sourceBytesPerImage:stageImage
+-		             sourceSize:region.size
+-		              toTexture:self
+-		       destinationSlice:slice
+-		       destinationLevel:level
+-		      destinationOrigin:region.origin];
+-	}
+-	[blit endEncoding];
+-	[cb commit];
++	}
++	// Serialize command-buffer allocation, blit encoding and commit on the shared copy queue
++	// so concurrent replaceRegion: callers never enqueue behind an uncommitted sibling buffer
++	// and return before their blit is posted to the process-wide commit-order table.
++	// Staging allocation and CPU row copies remain outside this lock.
++	id<MTLCommandBuffer> cb = nil;
++	{
++		static std::mutex &copyCommitLock = *new std::mutex();
++		std::lock_guard<std::mutex> hold(copyCommitLock);
++		cb = [queue commandBuffer];
++		id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++		if (blit == nil) {
++			static std::atomic<bool> logged{false};
++			rgfxNoteCopyRefused(logged, @"no staging buffer or command buffer for a CPU copy", self);
++			return NO;
++		}
++		if (toBytes) {
++			[blit copyFromTexture:self
++			                 sourceSlice:slice
++			                 sourceLevel:level
++			                sourceOrigin:region.origin
++			                  sourceSize:region.size
++			                    toBuffer:stage
++			           destinationOffset:0
++			      destinationBytesPerRow:shape.rowBytes
++			    destinationBytesPerImage:stageImage];
++		} else {
++			[blit copyFromBuffer:stage
++			           sourceOffset:0
++			      sourceBytesPerRow:shape.rowBytes
++			    sourceBytesPerImage:stageImage
++			             sourceSize:region.size
++			              toTexture:self
++			       destinationSlice:slice
++			       destinationLevel:level
++			      destinationOrigin:region.origin];
++		}
++		[blit endEncoding];
++		[cb commit];
++	}
++	// For CPU->GPU uploads (replaceRegion:), the caller's bytes are already copied into
++	// `stage`, which `cb` retains until completion. Once `cb` has actually been posted to its
++	// ring and recorded in process-wide commit order (RGFX_FEATURE_COMMIT_ORDER), work
++	// committed later on any queue of this process is ordered after this blit, so waiting
++	// synchronously for host completion only stalls callers during bursts of small uploads.
++	// Retain the synchronous wait for readbacks (`toBytes`), shared textures, and any buffer
++	// whose commit-order publication did not complete synchronously.
++	if (!toBytes && _share == nullptr &&
++	    [cb isKindOfClass:[RgfxCmdBuffer class]] &&
++	    [(RgfxCmdBuffer *)cb rgfxCommitOrderPosted]) {
++		return YES;
++	}
+ 	[cb waitUntilCompleted];
+ 	if (cb.status != MTLCommandBufferStatusCompleted) {
+ 		static std::atomic<bool> logged{false};

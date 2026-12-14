@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Date: Mon, 14 Dec 2026 08:55:12 +0700
+Subject: [PATCH] Translator: a two-plane sample takes Metal's nearest texel
+ only where its sampler is nearest
+
+A sample of a texture held as its planes through a sampler whose word
+the function reads computed both forms of Metal's value, the nearest
+texel (a luma fetch, four chroma fetches, integer addressing with
+divides and remainders, and the integer conversion) and the linear
+planes' samples, and selected one by the word's filter. The linear
+samples keep their place, their implicit derivatives in uniform control
+flow; the nearest texel, which takes no derivative, is computed in a
+branch taken only where the word says nearest, which the whole draw
+takes alike. Results are unchanged.
+
+Measured on a Mali-G610 MC6 (driver r54p1): the Home Screen wallpaper
+pass, one draw of a YCBCR8_420_2P IOSurface through a linear sampler,
+went from 8.14 to 4.99 ms of GPU time; texture messages per fragment
+warp fell from 3.72 to 2.75.
+
+SEMANTICS_VERSION 2435 -> 2436: module words change.
+
+Upstream-Status: Pending
+Signed-off-by: Watcharapong Namsaeng <kongwatcharapongemail@gmail.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/metal2vulkan/src/cache/mod.rs            |  2 +-
+ crates/metal2vulkan/src/lower/texture/planes.rs | 17 ++++++++++++++++-
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9a7914d7a72cb535c1def0239ad380a1b80d175c..5dc6062fb52282b3385d6a45d54ae0652eae86d7 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -60,7 +60,7 @@ mod tests;
+ /// unchanged version, and its bless records the version. Independent of the crate's version and of
+ /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
+ /// history.
+-pub const SEMANTICS_VERSION: u32 = 2435;
++pub const SEMANTICS_VERSION: u32 = 2436;
+ 
+ /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
+ /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
+diff --git a/crates/metal2vulkan/src/lower/texture/planes.rs b/crates/metal2vulkan/src/lower/texture/planes.rs
+index 5df31be8b56c5b7939ee07825c519ac6ee8a8e10..a966526ceee125e2434b191682249f4232f9f1ab 100644
+--- a/crates/metal2vulkan/src/lower/texture/planes.rs
++++ b/crates/metal2vulkan/src/lower/texture/planes.rs
+@@ -1361,7 +1361,22 @@ pub(crate) fn sampled(
+             },
+         )
+     };
+-    either(fb, flags.nearest, 4, nearest, linear)
++    match flags.nearest {
++        // A sampler read in the function: the linear sample is taken where it always was, its
++        // implicit derivatives in uniform control flow, and Metal's nearest texel (fetches, which
++        // take none) only in a branch taken where the word says nearest, which the whole draw
++        // takes alike: a linear sampler runs none of the nearest texel's fetches and integer
++        // addressing, whose value the select discarded.
++        Flag::Read(test) => {
++            let l = linear(fb)?;
++            let near: ArmFn<'_, ()> =
++                Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![nearest(fb)?])));
++            let keep: ArmFn<'_, ()> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![l])));
++            let Merged(merged) = fb.if_(&mut (), test, near, Some(keep))?;
++            Ok(merged.first().copied().unwrap_or(l))
++        }
++        Flag::Known(_) => either(fb, flags.nearest, 4, nearest, linear),
++    }
+ }
+ 
+ /// The codes (`u32`s, or a `uvecN` of `n` lanes) of the device's values `v` (`f32`s or a `vecN`):

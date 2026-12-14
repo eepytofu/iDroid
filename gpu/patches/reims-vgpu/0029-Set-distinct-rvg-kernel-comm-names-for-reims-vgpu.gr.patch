@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: citrine <111177829+ci-r@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:28:18 +0530
+Subject: [PATCH] Set distinct rvg-* kernel comm names for reims-vgpu.graphics
+ threads
+
+Linux truncates /proc/self/task/<tid>/comm to 15 bytes, collapsing all reims-vgpu.graphics-* threads (control, refresh, ring0, queue, lane, compile, surfaces, views-age, pool/private takers) to "reims-vgpu.grap". Because of that collision, gpu-host thread placement and ADPF FrameHint could not boost decoder/queue/lane/control/surface threads without also pulling in shader compiler threads or exhausting the thread hint cap.
+
+Call pthread_setname_np with "rvg-" replacing "reims-vgpu.graphics-" once per thread inside keep_name(), and call name_this_thread() from the remaining reims-vgpu.graphics-* worker spawns (views-age, private-take, pool-take, pool-zero, pool-zero-hand), while preserving the full Rust thread name in NAMES and std::thread::Thread::name().
+
+Upstream-Status: Pending
+Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
+---
+ .../src/os/linux/thread_times.rs              | 25 ++++++++++++++++++-
+ crates/reims-vgpu/src/graphics/decode/mod.rs  |  1 +
+ crates/reims-vgpu/src/pool/private_blocks.rs  |  5 +++-
+ crates/reims-vgpu/src/pool/takes.rs           | 15 ++++++++---
+ 4 files changed, 41 insertions(+), 5 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
+index 8886e0c817516ce438843766e98f3595641787fd..732ef61ddc0a91e007aba30c9a491e0486139b20 100644
+--- a/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
++++ b/crates/reims-vgpu-vulkan/src/os/linux/thread_times.rs
+@@ -76,10 +76,33 @@ pub(crate) fn keep_thread_name() {
+     }
+ }
+ 
++/// Sets Linux's 15-byte thread `comm` for `reims-vgpu.graphics-*` threads to a compact `rvg-*`
++/// identifier so schedulers and Android performance hints (ADPF / Perfetto) can tell decode,
++/// queue, lane, control, and compile threads apart while `NAMES` keeps the full name.
++fn set_os_comm(name: &str) {
++    let Some(rest) = name.strip_prefix("reims-vgpu.graphics-") else {
++        return;
++    };
++    let mut buf = [0u8; COMM_BYTES + 1];
++    let prefix = b"rvg-";
++    buf[..prefix.len()].copy_from_slice(prefix);
++    let mut end = rest.len().min(COMM_BYTES - prefix.len());
++    while !rest.is_char_boundary(end) {
++        end -= 1;
++    }
++    buf[prefix.len()..prefix.len() + end].copy_from_slice(&rest.as_bytes()[..end]);
++    // SAFETY: `buf` is a NUL-terminated UTF-8 byte buffer of at most 16 bytes for `pthread_setname_np`.
++    unsafe { libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr().cast()) };
++}
++
+ /// The calling thread keeps `name`, its whole name, where Linux cuts it, until it ends: for a
+ /// thread whose `std` name is already cut (`super::threads`).
+ pub(crate) fn keep_name(name: &str) {
+-    if name.len() <= COMM_BYTES || KEPT.with(|k| k.0.get()) != 0 {
++    if KEPT.with(|k| k.0.get()) != 0 {
++        return;
++    }
++    set_os_comm(name);
++    if name.len() <= COMM_BYTES {
+         return;
+     }
+     let mut end = name.len().min(NAME_BYTES);
+diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
+index 1ab515644b60c7838a7f5154c589490a56a33f3c..022e3816bfc875274bc4ad0eabf7639922a982ef 100644
+--- a/crates/reims-vgpu/src/graphics/decode/mod.rs
++++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
+@@ -2074,6 +2074,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+             std::thread::Builder::new()
+                 .name(VIEWS_AGE_THREAD.into())
+                 .spawn(move || {
++                    reims_vgpu_vulkan::pacing::name_this_thread();
+                     timer.run(platform.as_ref(), |now| {
+                         let shared = shared.upgrade()?;
+                         let views = &shared.surface_views;
+diff --git a/crates/reims-vgpu/src/pool/private_blocks.rs b/crates/reims-vgpu/src/pool/private_blocks.rs
+index 80cc04422cfa8165ea770feb88fde81672a2b230..df6cdc3bea3aa6217ca8d1cda8b0aaf1f7da6235 100644
+--- a/crates/reims-vgpu/src/pool/private_blocks.rs
++++ b/crates/reims-vgpu/src/pool/private_blocks.rs
+@@ -353,7 +353,10 @@ impl PrivateBlocks {
+         drop(st);
+         let spawned = std::thread::Builder::new()
+             .name("reims-vgpu.graphics-private-take".into())
+-            .spawn(move || hold.run(context));
++            .spawn(move || {
++                reims_vgpu_vulkan::pacing::name_this_thread();
++                hold.run(context)
++            });
+         if spawned.is_err() {
+             // The hold went with the thread's closure.
+             log::warn!("private blocks: no thread for context {context}'s takes: they are refused");
+diff --git a/crates/reims-vgpu/src/pool/takes.rs b/crates/reims-vgpu/src/pool/takes.rs
+index 1c9ea6db4f9d47e151454c128caf41ea5254c383..a5ec9b674382131d23692dc53d41d3d0acecb7e4 100644
+--- a/crates/reims-vgpu/src/pool/takes.rs
++++ b/crates/reims-vgpu/src/pool/takes.rs
+@@ -547,7 +547,10 @@ impl PoolLedger {
+         let hold = ThreadHold::of(&self.shared);
+         let spawned = std::thread::Builder::new()
+             .name("reims-vgpu.graphics-pool-take".into())
+-            .spawn(move || hold.work(context));
++            .spawn(move || {
++                reims_vgpu_vulkan::pacing::name_this_thread();
++                hold.work(context)
++            });
+         if spawned.is_err() {
+             log::warn!("pool: no thread for context {context}'s takes: they are refused");
+             let mut st = self.shared.state.lock();
+@@ -1402,7 +1405,10 @@ pub(super) fn spawn_zeroer(shared: &Arc<Shared>) {
+     let hold = ThreadHold::of(shared);
+     let spawned = std::thread::Builder::new()
+         .name("reims-vgpu.graphics-pool-zero".into())
+-        .spawn(move || hold.zero());
++        .spawn(move || {
++            reims_vgpu_vulkan::pacing::name_this_thread();
++            hold.zero()
++        });
+     if spawned.is_err() {
+         log::warn!("pool: no thread to zero the pool ahead of its takes: the takes zero it");
+         let mut st = shared.state.lock();
+@@ -1470,7 +1476,10 @@ pub(super) unsafe fn write_zeros(host: NonNull<u8>, zero: &[Range<u64>]) -> usiz
+         while made < hands {
+             let spawned = std::thread::Builder::new()
+                 .name("reims-vgpu.graphics-pool-zero-hand".into())
+-                .spawn_scoped(scope, write);
++                .spawn_scoped(scope, || {
++                    reims_vgpu_vulkan::pacing::name_this_thread();
++                    write()
++                });
+             if spawned.is_err() {
+                 break;
+             }

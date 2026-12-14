@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: citrine <111177829+ci-r@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 23:30:53 +0530
+Subject: [PATCH] Cache image format and feature queries on Core
+
+Texture creation calls Core::image_format_properties and
+Core::format_features repeatedly for the same formats, usages, and
+VkImageFormatListCreateInfo view lists. On Poco F5 (Perfetto
+poco-frame-fence0 vs opt2), an 18s Home Screen run issued 6,278
+GetPhysicalDeviceImageFormatProperties2 calls (70.82 ms total CPU,
+1.14 ms max) and 38 GetPhysicalDeviceFormatProperties2 calls
+(0.28 ms total); steady-state opt2 dropped both to 0 calls.
+
+Cache VkPhysicalDeviceImageFormatInfo2 queries (including single
+canonicalized VkImageFormatListCreateInfo chains, bypassing unknown
+pNext structs, caching ERROR_FORMAT_NOT_SUPPORTED as None without
+caching transient errors, and preserving test hooks) and
+VkFormatProperties3 lookups on Core.
+
+Upstream-Status: Pending
+Signed-off-by: citrine <111177829+ci-r@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/device.rs | 93 ++++++++++++++++++++++-
+ 1 file changed, 89 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 11896ca6dd878cecac5b3f10bac586974ad62144..0798eb8e5b831e88c30b49480a29f542d46eb264 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -459,6 +459,11 @@ pub(crate) struct Core {
+     pub(crate) constexprs: Mutex<HashMap<(u32, [u64; 2]), Constexpr>>,
+     /// [`Device::minimum_linear_texture_alignment`]'s answers, one per pixel format asked.
+     pub(crate) linear_alignments: Mutex<HashMap<metal2vulkan::metal::PixelFormat, u64>>,
++    /// Cached answers for [`Core::image_format_properties`], keyed by query parameters and any
++    /// chained `VkImageFormatListCreateInfo`.
++    image_format_cache: Mutex<HashMap<ImageFormatCacheKey, Option<vk::ImageFormatProperties>>>,
++    /// Cached answers for [`Core::format_features`].
++    format_features_cache: Mutex<HashMap<vk::Format, (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2)>>,
+     /// What a texture buffer's offset and width take
+     /// ([`Device::minimum_texture_buffer_alignment`]).
+     pub(crate) texels: crate::texture::TexelLimits,
+@@ -1120,6 +1125,8 @@ impl Device {
+             samplers: Mutex::new(SamplerTable::new(sampler_cap)),
+             constexprs: Mutex::new(HashMap::new()),
+             linear_alignments: Mutex::new(HashMap::new()),
++            image_format_cache: Mutex::new(HashMap::new()),
++            format_features_cache: Mutex::new(HashMap::new()),
+             texels,
+             copied_overs: AtomicUsize::new(0),
+             limits,
+@@ -2057,15 +2064,36 @@ impl Core {
+         {
+             return None;
+         }
++        if let Some(key) = image_format_cache_key(info) {
++            if let Some(&cached) = lock(&self.image_format_cache).get(&key) {
++                return cached;
++            }
++            match self.query_image_format_properties(info) {
++                Ok(answer) => {
++                    lock(&self.image_format_cache).insert(key, answer);
++                    return answer;
++                }
++                Err(_) => return None,
++            }
++        }
++        self.query_image_format_properties(info).ok().flatten()
++    }
++
++    fn query_image_format_properties(
++        &self,
++        info: &vk::PhysicalDeviceImageFormatInfo2<'_>,
++    ) -> Result<Option<vk::ImageFormatProperties>, vk::Result> {
+         let mut properties = vk::ImageFormatProperties2::default();
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+-        unsafe {
++        match unsafe {
+             self.instance
+                 .vk()
+                 .get_physical_device_image_format_properties2(self.physical, info, &mut properties)
++        } {
++            Ok(()) => Ok(Some(properties.image_format_properties)),
++            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) => Ok(None),
++            Err(err) => Err(err),
+         }
+-        .ok()
+-        .map(|()| properties.image_format_properties)
+     }
+ 
+     /// The device's features for `format`: its linear tiling's, then its optimal tiling's.
+@@ -2073,6 +2101,9 @@ impl Core {
+         &self,
+         format: vk::Format,
+     ) -> (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2) {
++        if let Some(&cached) = lock(&self.format_features_cache).get(&format) {
++            return cached;
++        }
+         let mut three = vk::FormatProperties3::default();
+         let mut properties = vk::FormatProperties2::default().push_next(&mut three);
+         // SAFETY: the physical device is the instance's, which is Vulkan 1.3.
+@@ -2083,7 +2114,9 @@ impl Core {
+                 &mut properties,
+             )
+         };
+-        (three.linear_tiling_features, three.optimal_tiling_features)
++        let features = (three.linear_tiling_features, three.optimal_tiling_features);
++        lock(&self.format_features_cache).insert(format, features);
++        features
+     }
+ 
+     pub(crate) fn memory_type(&self, class: MemoryClass) -> u32 {
+@@ -2277,3 +2310,55 @@ impl Drop for Core {
+         }
+     }
+ }
++
++#[derive(Clone, PartialEq, Eq, Hash)]
++struct ImageFormatCacheKey {
++    format: vk::Format,
++    ty: vk::ImageType,
++    tiling: vk::ImageTiling,
++    usage: vk::ImageUsageFlags,
++    flags: vk::ImageCreateFlags,
++    view_formats: Vec<vk::Format>,
++}
++
++/// Builds a cache key for [`Core::image_format_properties`] when `info` chains at most a single
++/// `VkImageFormatListCreateInfo`; returns `None` for any other `p_next` extension struct.
++fn image_format_cache_key(
++    info: &vk::PhysicalDeviceImageFormatInfo2<'_>,
++) -> Option<ImageFormatCacheKey> {
++    let view_formats = if info.p_next.is_null() {
++        Vec::new()
++    } else {
++        // SAFETY: callers chain valid Vulkan input structures on `info.p_next`.
++        let head = unsafe { &*info.p_next.cast::<vk::BaseInStructure<'_>>() };
++        if head.s_type != vk::StructureType::IMAGE_FORMAT_LIST_CREATE_INFO
++            || !head.p_next.is_null()
++        {
++            return None;
++        }
++        // SAFETY: `head.s_type` verified as `VkImageFormatListCreateInfo`.
++        let list = unsafe { &*info.p_next.cast::<vk::ImageFormatListCreateInfo<'_>>() };
++        if list.view_format_count == 0 {
++            Vec::new()
++        } else if list.p_view_formats.is_null() {
++            return None;
++        } else {
++            // SAFETY: Vulkan requires `p_view_formats` to hold `view_format_count` formats
++            // (`slice::from_raw_parts` is reserved for `crate::readback`).
++            let mut formats: Vec<vk::Format> = (0..list.view_format_count as usize)
++                .map(|i| unsafe { *list.p_view_formats.add(i) })
++                .collect();
++            formats.sort_unstable_by_key(|f| f.as_raw());
++            formats.dedup();
++            formats
++        }
++    };
++    Some(ImageFormatCacheKey {
++        format: info.format,
++        ty: info.ty,
++        tiling: info.tiling,
++        usage: info.usage,
++        flags: info.flags,
++        view_formats,
++    })
++}

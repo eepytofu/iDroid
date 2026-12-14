@@ -1,0 +1,443 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:56:16 -0600
+Subject: [PATCH] Runtime: cache VkFramebuffer objects across passes with
+ view-drop eviction
+
+On Vulkan drivers without VK_EXT_attachment_feedback_loop_layout (such as Qualcomm Adreno 830), metal2vulkan-runtime previously created a fresh VkFramebuffer on every render pass and destroyed it on m2v-reaper when the command buffer retired. At 6,000-12,000 render passes/s during macOS 27 WindowServer animations, vkCreateFramebuffer and vkDestroyFramebuffer accounted for ~28% of libgpuhost.so CPU due to per-call mmap() and kgsl_sharedmem_alloc ioctl() overhead.
+
+Assign monotonic, never-reused u64 IDs to AttachmentView and render_pass::Object, cache up to 256 VkFramebuffer instances in an O(1) HashMap LRU cache keyed inline by (pass_id, width, height, layers, view_ids), and evict referencing framebuffers outside the cache lock in evict_idle() and TextureInner::drop() strictly before queuing Free::AttachmentViews to the reaper. Update RenderPasses::clear() to drop cached framebuffers on device teardown.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ .../metal2vulkan-runtime/src/render_pass.rs   | 211 +++++++++++++++++-
+ .../src/tests/render_pass.rs                  |  23 +-
+ crates/metal2vulkan-runtime/src/texture.rs    |  18 +-
+ 3 files changed, 241 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index a8ed93887b0e24a8a45dd48c170fd6fcb930cadb..ce1dc3a8c0322b3e64a75f4b6d757b553ff05207 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -56,11 +56,22 @@ use crate::pass::{LoadAction, Pass, RenderPassDescriptor, StoreAction, Target};
+ use crate::reaper::{Free, Job};
+ use ash::vk;
+ use metal2vulkan::pipeline::IN_PLACE_COLORS;
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, Weak};
+ 
+ /// The most render pass objects the device keeps for its recent passes.
+ pub(crate) const KEPT: usize = 64;
+ 
++/// The most framebuffers the device keeps across passes, evicted LRU or when any referenced
++/// [`AttachmentView`](crate::texture::AttachmentView) is freed.
++const KEPT_FRAMEBUFFERS: usize = 256;
++
++/// Maximum attachment count cached in [`FbKey`] inline without heap allocation.
++const MAX_CACHED_FB_VIEWS: usize = 8;
++
++static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(1);
++
+ /// The attachments' formats and samples of a pass, which a render pipeline knows: what a render
+ /// pass object it is made against holds, and what Vulkan's render pass compatibility compares.
+ #[derive(Clone, PartialEq, Eq, Hash)]
+@@ -364,6 +375,7 @@ impl Shape {
+         let granularity = unsafe { core.device.get_render_area_granularity(pass) };
+         core.counters.rise(Gauge::RenderPasses);
+         Ok(Arc::new(Object {
++            id: NEXT_PASS_ID.fetch_add(1, Ordering::Relaxed),
+             core: Arc::clone(core),
+             pass,
+             subpass: active,
+@@ -376,6 +388,7 @@ impl Shape {
+ /// or the device's list holds it: after the pipelines made against it, whose frees its holder gave
+ /// the reaper first.
+ pub(crate) struct Object {
++    id: u64,
+     core: Arc<Core>,
+     pass: vk::RenderPass,
+     subpass: u32,
+@@ -486,12 +499,97 @@ struct Compat {
+     object: Weak<Object>,
+ }
+ 
++/// Key for a cached `VkFramebuffer`: compatible render pass object id, framebuffer dimensions,
++/// and the monotonic ids of its [`AttachmentView`](crate::texture::AttachmentView) attachments.
++#[derive(Clone, Copy, PartialEq, Eq, Hash)]
++struct FbKey {
++    pass_id: u64,
++    width: u32,
++    height: u32,
++    layers: u32,
++    len: u8,
++    views: [u64; MAX_CACHED_FB_VIEWS],
++}
++
++impl FbKey {
++    fn uses_any(&self, view_ids: &[u64]) -> bool {
++        let used = &self.views[..self.len as usize];
++        used.iter().any(|id| view_ids.contains(id))
++    }
++}
++
++struct FbCache<V = Arc<Framebuffer>> {
++    entries: HashMap<FbKey, (V, u64)>,
++    uses: u64,
++}
++
++impl<V> FbCache<V> {
++    fn new() -> Self {
++        Self {
++            entries: HashMap::new(),
++            uses: 0,
++        }
++    }
++}
++
++impl<V: Clone> FbCache<V> {
++    fn get(&mut self, key: &FbKey) -> Option<V> {
++        let (fb, used) = self.entries.get_mut(key)?;
++        self.uses += 1;
++        *used = self.uses;
++        Some(fb.clone())
++    }
++
++    /// Inserts `fb` under `key`, returning any displaced or LRU-evicted values so the caller drops
++    /// them outside the cache lock.
++    fn insert(&mut self, key: FbKey, fb: V, cap: usize) -> (V, Option<V>) {
++        self.uses += 1;
++        let uses = self.uses;
++        if let Some((existing, used)) = self.entries.get_mut(&key) {
++            *used = uses;
++            return (existing.clone(), Some(fb));
++        }
++        let evicted = if self.entries.len() >= cap {
++            self.entries
++                .iter()
++                .min_by_key(|(_, (_, used))| *used)
++                .map(|(k, _)| *k)
++                .and_then(|victim| self.entries.remove(&victim).map(|(v, _)| v))
++        } else {
++            None
++        };
++        self.entries.insert(key, (fb.clone(), uses));
++        (fb, evicted)
++    }
++
++    fn evict_views(&mut self, view_ids: &[u64]) -> Vec<V> {
++        if view_ids.is_empty() || self.entries.is_empty() {
++            return Vec::new();
++        }
++        let mut evicted = Vec::new();
++        self.entries.retain(|key, (fb, _)| {
++            if key.uses_any(view_ids) {
++                evicted.push(fb.clone());
++                false
++            } else {
++                true
++            }
++        });
++        evicted
++    }
++
++    fn clear(&mut self) -> Vec<V> {
++        self.entries.drain().map(|(_, (fb, _))| fb).collect()
++    }
++}
++
+ /// The render pass objects a device without the feedback loop keeps.
+ pub(crate) struct RenderPasses {
+     /// The render pass objects pipelines are made against, held by the pipeline contents made
+     /// against each.
+     compat: Mutex<Vec<Compat>>,
+     kept: Mutex<Keeps>,
++    framebuffers: Mutex<FbCache>,
+ }
+ 
+ impl RenderPasses {
+@@ -501,6 +599,7 @@ impl RenderPasses {
+             kept: Mutex::new(Keeps {
+                 passes: Kept::new(),
+             }),
++            framebuffers: Mutex::new(FbCache::new()),
+         }
+     }
+ 
+@@ -532,9 +631,18 @@ impl RenderPasses {
+         Ok(made)
+     }
+ 
+-    /// Forgets every render pass object the device keeps: at its teardown, as each holds the
+-    /// core.
++    /// Evicts any cached framebuffers referencing `view_ids`, dropping them outside the lock so
++    /// their `vkDestroyFramebuffer` jobs reach the reaper before the views' `vkDestroyImageView`.
++    pub(crate) fn evict_views(&self, view_ids: &[u64]) {
++        let evicted = lock(&self.framebuffers).evict_views(view_ids);
++        drop(evicted);
++    }
++
++    /// Forgets every render pass object and cached framebuffer the device keeps: at its teardown,
++    /// as each holds the core.
+     pub(crate) fn clear(&self) {
++        let evicted = lock(&self.framebuffers).clear();
++        drop(evicted);
+         lock(&self.kept).passes.clear();
+         lock(&self.compat).clear();
+     }
+@@ -832,6 +940,7 @@ fn stencil_clear(t: &Target) -> u32 {
+ struct Laid {
+     described: Described,
+     view: vk::ImageView,
++    view_id: Option<u64>,
+     clear: vk::ClearValue,
+ }
+ 
+@@ -848,11 +957,17 @@ fn color(t: &Target) -> Laid {
+                 vk::ImageLayout::ATTACHMENT_OPTIMAL,
+             ),
+             view: s.view,
++            view_id: None,
+             clear: t.clear,
+         },
+         None => Laid {
+             described: Described::color(a.format, a.samples, ops, t.layout),
+             view: a.view,
++            view_id: t
++                .ycbcr
++                .is_none()
++                .then(|| a.held.as_ref().map(|h| h.id))
++                .flatten(),
+             clear: t.clear,
+         },
+     }
+@@ -917,6 +1032,7 @@ pub(crate) fn begun(
+                     layout: t.layout,
+                 },
+                 view: a.view,
++                view_id: a.held.as_ref().map(|h| h.id),
+                 clear,
+             }))
+         }
+@@ -928,9 +1044,9 @@ pub(crate) fn begun(
+     );
+     let mut resolve = |r: &crate::pass::Resolve| {
+         let a = &r.attachment;
+-        let (view, layout) = match &r.stand_in {
+-            Some(s) => (s.view, vk::ImageLayout::ATTACHMENT_OPTIMAL),
+-            None => (a.view, r.layout),
++        let (view, view_id, layout) = match &r.stand_in {
++            Some(s) => (s.view, None, vk::ImageLayout::ATTACHMENT_OPTIMAL),
++            None => (a.view, a.held.as_ref().map(|h| h.id), r.layout),
+         };
+         let mut described = Described::color(a.format, a.samples, resolve_ops, layout);
+         if a.aspects != vk::ImageAspectFlags::COLOR {
+@@ -939,6 +1055,7 @@ pub(crate) fn begun(
+         push(Laid {
+             described,
+             view,
++            view_id,
+             clear: vk::ClearValue::default(),
+         })
+     };
+@@ -992,8 +1109,48 @@ pub(crate) fn begun(
+         None
+     };
+     drop(kept);
+-    let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+-    let framebuffer = framebuffer(core, &resume, &views, pass)?;
++    let fb_key = if laid.len() <= MAX_CACHED_FB_VIEWS {
++        let mut ids = [0u64; MAX_CACHED_FB_VIEWS];
++        let mut all_cached = true;
++        for (slot, item) in ids.iter_mut().zip(&laid) {
++            match item.view_id {
++                Some(id) => *slot = id,
++                None => {
++                    all_cached = false;
++                    break;
++                }
++            }
++        }
++        all_cached.then_some(FbKey {
++            pass_id: resume.id,
++            width: pass.reach[0],
++            height: pass.reach[1],
++            layers: pass.layers,
++            len: laid.len() as u8,
++            views: ids,
++        })
++    } else {
++        None
++    };
++    let framebuffer = if let Some(key) = fb_key {
++        let hit = lock(&passes.framebuffers).get(&key);
++        if let Some(hit) = hit {
++            hit
++        } else {
++            let mut views = [vk::ImageView::null(); MAX_CACHED_FB_VIEWS];
++            for (slot, item) in views.iter_mut().zip(&laid) {
++                *slot = item.view;
++            }
++            let made = framebuffer(core, &resume, &views[..laid.len()], pass)?;
++            let (kept_fb, displaced) =
++                lock(&passes.framebuffers).insert(key, made, KEPT_FRAMEBUFFERS);
++            drop(displaced);
++            kept_fb
++        }
++    } else {
++        let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
++        framebuffer(core, &resume, &views, pass)?
++    };
+     Ok(Begun {
+         held: Arc::new(BegunHeld {
+             begin,
+@@ -1035,3 +1192,43 @@ fn framebuffer(
+         _pass: Arc::clone(pass),
+     }))
+ }
++
++#[cfg(test)]
++mod fb_cache_tests {
++    use super::*;
++
++    fn key(pass_id: u64, views: &[u64]) -> FbKey {
++        let mut arr = [0u64; MAX_CACHED_FB_VIEWS];
++        arr[..views.len()].copy_from_slice(views);
++        FbKey {
++            pass_id,
++            width: 128,
++            height: 128,
++            layers: 1,
++            len: views.len() as u8,
++            views: arr,
++        }
++    }
++
++    #[test]
++    fn fb_cache_reuses_evicts_lru_and_drops_on_view_evict() {
++        let mut cache: FbCache<u32> = FbCache::new();
++        let k1 = key(1, &[10]);
++        let k2 = key(1, &[10, 20]);
++        let k3 = key(2, &[30]);
++        assert_eq!(cache.insert(k1, 100, 2), (100, None));
++        assert_eq!(cache.insert(k2, 200, 2), (200, None));
++        // Touch k1 so k2 becomes LRU.
++        assert_eq!(cache.get(&k1), Some(100));
++        // Inserting k3 past cap=2 evicts k2.
++        assert_eq!(cache.insert(k3, 300, 2), (300, Some(200)));
++        assert_eq!(cache.get(&k2), None);
++        assert_eq!(cache.get(&k1), Some(100));
++        // Duplicate insert keeps existing value and returns displaced duplicate.
++        assert_eq!(cache.insert(k1, 999, 2), (100, Some(999)));
++        // Evicting view 10 removes k1 while keeping k3.
++        assert_eq!(cache.evict_views(&[10]), vec![100]);
++        assert_eq!(cache.get(&k1), None);
++        assert_eq!(cache.get(&k3), Some(300));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 5303ee9c8155439ffb3323091c0aa82c2a0c36e6..c35f7d39824f82211d5c9faeb703af67a22354a8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -237,12 +237,31 @@ mod on_device {
+             run(name, &command_buffer);
+             assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}");
+             drop(command_buffer);
+-            // A pass's framebuffer lives while its command buffer does, and no longer.
++            // A cached framebuffer stays alive for reuse across passes until its attachment view's
++            // texture drops.
++            if !looped {
++                let second = queue.command_buffer().expect("a second command buffer");
++                let mut encoder = (second.render_command_encoder(&pass(&color, None)))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                draw(encoder.set_render_pipeline_state(&drawn));
++                draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++                draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                encoder.end_encoding();
++                assert_eq!(
++                    counters.gauges().framebuffers,
++                    encoded.framebuffers,
++                    "{name}: second pass over same view reuses cached framebuffer"
++                );
++                run(name, &second);
++                drop(second);
++            }
++            drop(color);
+             within("the framebuffer's free", || {
+                 counters.gauges().framebuffers == 0
+             });
+             // The render pass objects the device keeps go with it.
+-            drop((drawn, buffers, positions, colors, color, queue));
++            drop((drawn, buffers, positions, colors, queue));
+             drop(device);
+             let dropped = counters.gauges();
+             for (kind, value) in [
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index b4d50b13c620acf7a4e253568803265875d91ffa..8909c37e3644f5522b091c5ef2b8670ddaa6e54c 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -409,7 +409,10 @@ impl ShadowView {
+ /// rendered into it, from that pass's begin (`crate::kept::ByKind::attachment_views`). A hold is
+ /// taken only under the list's lock, so a view the lock finds with the list's count alone is idle,
+ /// and stays idle while the lock is held.
++static NEXT_ATTACHMENT_VIEW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++
+ pub(crate) struct AttachmentView {
++    pub(crate) id: u64,
+     level: u32,
+     /// Its first layer: a slice, or a 3D image's depth plane.
+     layer: u32,
+@@ -468,6 +471,7 @@ fn attachment_bound(d: &TextureDescriptor) -> usize {
+ /// idle stays so ([`AttachmentView`]).
+ fn evict_idle(core: &Core, views: &mut Vec<(Arc<AttachmentView>, u64)>, room: usize) {
+     let mut evicted = Vec::new();
++    let mut evicted_ids = Vec::new();
+     while views.len() > room {
+         let idle = (views.iter().enumerate())
+             .filter(|(_, (view, _))| Arc::strong_count(view) == 1)
+@@ -476,9 +480,12 @@ fn evict_idle(core: &Core, views: &mut Vec<(Arc<AttachmentView>, u64)>, room: us
+         let Some(at) = idle else {
+             break;
+         };
+-        evicted.push(views.swap_remove(at).0.view);
++        let (view, _) = views.swap_remove(at);
++        evicted_ids.push(view.id);
++        evicted.push(view.view);
+     }
+     if !evicted.is_empty() {
++        core.render_passes.evict_views(&evicted_ids);
+         core.reaper.give(Job::Free(Free::AttachmentViews(evicted)));
+     }
+ }
+@@ -1444,7 +1451,12 @@ impl Drop for TextureInner {
+         let attachments =
+             (self.attachments.get_mut()).unwrap_or_else(std::sync::PoisonError::into_inner);
+         if !attachments.views.is_empty() {
+-            let views = attachments.views.drain(..).map(|(a, _)| a.view).collect();
++            let (ids, views): (Vec<u64>, Vec<vk::ImageView>) = attachments
++                .views
++                .drain(..)
++                .map(|(a, _)| (a.id, a.view))
++                .unzip();
++            core.render_passes.evict_views(&ids);
+             core.reaper.give(Job::Free(Free::AttachmentViews(views)));
+         }
+         if self.view.is_none() && self.emulation == FormatEmulation::ChromaPairs {
+@@ -7652,6 +7664,7 @@ pub(crate) trait TextureObject {
+                 }?;
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
++                    id: NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
+                     level: level_in_image,
+                     layer: first,
+                     layers,
+@@ -7739,6 +7752,7 @@ pub(crate) trait TextureObject {
+                 }?;
+                 core.counters.rise(Gauge::AttachmentViews);
+                 let held = Arc::new(AttachmentView {
++                    id: NEXT_ATTACHMENT_VIEW_ID.fetch_add(1, Ordering::Relaxed),
+                     level,
+                     layer,
+                     layers,

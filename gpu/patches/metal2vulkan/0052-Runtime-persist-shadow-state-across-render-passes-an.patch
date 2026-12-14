@@ -1,0 +1,653 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Cris <114834266+crisazas@users.noreply.github.com>
+Date: Mon, 14 Dec 2026 05:30:31 -0600
+Subject: [PATCH] Runtime: persist shadow state across render passes and
+ coalesce mip barriers
+
+Multi-pass mipmap blur chains (such as macOS WindowServer Liquid Glass downsample pyramids) render mip 1, then mip 2, ..., then mip N in consecutive render passes of one command buffer while sampling the full mipmapped texture on devices without attachment feedback loops. Previously each render pass started with an empty shadow Held state, re-copying every mip level on every pass (including mip 0 up to 5x), evicting base mip 0 once a texture had more than 8 levels, and emitting one VkImageMemoryBarrier2 per mip level.
+
+Persist per-image shadow Held state on Building across consecutive render passes of the same command buffer, make Held's per-list cap per mip level, invalidate only the modified subresource on pass load/store/resolve or non-shadowed attachment writes (clearing persisted shadows on non-render encoders, events, fence waits, aliased heap writes, or non-attachment memory writes), and coalesce contiguous mip ranges with matching layer spans into single layout barriers.
+
+Upstream-Status: Pending
+Signed-off-by: Cris <114834266+crisazas@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/blit.rs       |   1 +
+ crates/metal2vulkan-runtime/src/command.rs    |  80 +++++++++
+ crates/metal2vulkan-runtime/src/encoder.rs    |   1 +
+ .../src/render_encoder.rs                     | 159 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/shadow.rs     | 104 +++++++++---
+ .../metal2vulkan-runtime/src/tests/shadow.rs  |  45 +++++
+ 6 files changed, 353 insertions(+), 37 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index c287f94a1d5bbadfa23bb9c7487e2313e0752cd8..bdd9e131e07d50e37f04db88ebe3958dd29b1d39 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -150,6 +150,7 @@ impl CommandBuffer {
+     /// buffer is open.
+     pub fn blit_command_encoder(&self) -> Result<BlitCommandEncoder, Error> {
+         let mut building = self.open_encoder()?;
++        building.clear_shadows();
+         building.count(Metric::Passes);
+         Ok(BlitCommandEncoder {
+             command_buffer: self.clone(),
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index cdbbf49c107a31b9768c350e9247b27529a2eb20..9017747cf59e9a361212cde67304bbf80f754e3c 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -304,6 +304,10 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
++    /// Per-image shadow contents that remain valid across consecutive render passes of this
++    /// command buffer (`(hazard_id, image, shadow, held)`), avoiding redundant whole-texture
++    /// copies during multi-pass mipmap blur chains.
++    shadows: Vec<(u32, vk::Image, vk::Image, crate::shadow::Held)>,
+ }
+ 
+ /// The push constant bytes a command buffer holds, from offset 0, as its pushes left them.
+@@ -570,6 +574,7 @@ impl CommandBuffer {
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
++                        shadows: Vec::new(),
+                     }),
+                     ended: None,
+                     times: Times::default(),
+@@ -645,6 +650,7 @@ impl CommandBuffer {
+     pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error> {
+         self.building(|building| {
+             building.check(event)?;
++            building.clear_shadows();
+             building.wait(event.inner(), value)
+         })
+     }
+@@ -1103,6 +1109,7 @@ impl CommandBuffer {
+             let command = building.command(Reach::Commands)?;
+             // What a test records may write anything the host reads.
+             building.wrote_host();
++            building.clear_shadows();
+             f(&building.device.core().device, command);
+             for buffer in buffers {
+                 building.keep(buffer);
+@@ -1479,6 +1486,9 @@ impl Building {
+             .aliased
+             .get_or_insert_with(Box::default);
+         let marks = self.marks.get_or_insert_with(Box::default);
++        if uses.iter().any(|(_, access)| access.writes()) {
++            self.shadows.clear();
++        }
+         Ok(marks.used(uses, segment, part))
+     }
+ 
+@@ -1511,6 +1521,7 @@ impl Building {
+         if moves.is_empty() {
+             return Ok(());
+         }
++        self.clear_shadows();
+         let command = self.ordered_command()?;
+         let device = &self.device.core().device;
+         let tally = &mut self.tally;
+@@ -1533,6 +1544,74 @@ impl Building {
+         &mut self.gpu.fences
+     }
+ 
++    /// Whether any persisted shadow state is currently held across render passes.
++    pub(crate) fn has_shadows(&self) -> bool {
++        !self.shadows.is_empty()
++    }
++
++    /// Takes the shadow state persisted for `(hazard, image, shadow)` by an earlier render pass
++    /// of this command buffer, if any.
++    pub(crate) fn take_shadow(
++        &mut self,
++        hazard: u32,
++        image: vk::Image,
++        shadow: vk::Image,
++    ) -> Option<crate::shadow::Held> {
++        let pos = self
++            .shadows
++            .iter()
++            .position(|(h, img, sh, _)| *h == hazard && *img == image && *sh == shadow)?;
++        Some(self.shadows.swap_remove(pos).3)
++    }
++
++    /// Saves a shadow's held state across render passes of this command buffer.
++    pub(crate) fn put_shadow(
++        &mut self,
++        hazard: u32,
++        image: vk::Image,
++        shadow: vk::Image,
++        held: crate::shadow::Held,
++    ) {
++        if held.is_empty() {
++            return;
++        }
++        if let Some(entry) = self
++            .shadows
++            .iter_mut()
++            .find(|(h, img, sh, _)| *h == hazard && *img == image && *sh == shadow)
++        {
++            entry.3 = held;
++        } else {
++            self.shadows.push((hazard, image, shadow, held));
++        }
++    }
++
++    /// Invalidates a single `(level, layers)` subresource of any persisted shadow for `image`.
++    pub(crate) fn invalidate_shadow_subresource(
++        &mut self,
++        image: vk::Image,
++        level: u32,
++        layers: [u32; 2],
++    ) {
++        self.shadows.retain_mut(|(_, img, _, held)| {
++            if *img == image {
++                held.invalidate_subresource(level, layers);
++            }
++            !held.is_empty()
++        });
++    }
++
++    /// Drops any persisted shadow matching `hazard`.
++    pub(crate) fn drop_shadow_hazard(&mut self, hazard: u32) {
++        self.shadows.retain(|(h, _, _, _)| *h != hazard);
++    }
++
++    /// Drops all persisted shadow state (e.g. around non-render encoders, events, or arbitrary
++    /// memory writes).
++    pub(crate) fn clear_shadows(&mut self) {
++        self.shadows.clear();
++    }
++
+     /// A dispatch wrote memory the host may read: the segment's end barrier reaches the host.
+     pub(crate) fn wrote_host(&mut self) {
+         self.host_written = true;
+@@ -2051,6 +2130,7 @@ impl Building {
+         if copies.is_empty() {
+             return Ok(());
+         }
++        self.clear_shadows();
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         // SAFETY: the command buffer records outside any render pass and keeps each texture,
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 01eed5864dcbc8fe440f0200fc5409153217a87d..c08781a001b798db0f9b3bf4b2d24f712cf82734 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -524,6 +524,7 @@ impl CommandBuffer {
+         dispatch_type: DispatchType,
+     ) -> Result<ComputeCommandEncoder, Error> {
+         let mut building = self.open_encoder()?;
++        building.clear_shadows();
+         // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
+         // nothing uses the borrow after that.
+         let core = unsafe { Uncounted::of(building.device.core()) };
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index a814d2e154c2bd10072deb9acd6bc21ce7c33396..0ff6f9f7910d670303b145f731cdc4fe38c4d382 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -973,6 +973,9 @@ pub struct RenderCommandEncoder {
+     moved: Vec<Moved>,
+     /// The images the pass's draws read through their shadows, without the feedback loop.
+     shadowed: Vec<Shadowed>,
++    /// A draw or pass-level write in this encoder may have modified memory outside attachments,
++    /// invalidating shadows persisted across passes of this command buffer.
++    pass_shadows_invalidated: bool,
+     /// The texture slots of the draw being recorded that read a shadow: function and slot.
+     shadow_slots: Vec<(usize, u32)>,
+     /// What the draw being recorded reads in place, without the feedback loop
+@@ -1094,6 +1097,7 @@ impl CommandBuffer {
+                     owed: false,
+                     moved: Vec::new(),
+                     shadowed: Vec::new(),
++                    pass_shadows_invalidated: false,
+                     shadow_slots: Vec::new(),
+                     in_place: InPlace::default(),
+                     in_place_owed: false,
+@@ -2932,6 +2936,7 @@ impl RenderCommandEncoder {
+     /// (`crate::alias`), which may reach an image a draw reads through its shadow: every shadow
+     /// holds nothing from the next memory barrier (`crate::shadow`).
+     fn shadows_written(&mut self) {
++        self.pass_shadows_invalidated = true;
+         for shadowed in &mut self.shadowed {
+             shadowed.held.written();
+         }
+@@ -3007,13 +3012,17 @@ impl RenderCommandEncoder {
+     /// record; [`Error::Quiesced`].
+     fn shadow_copies(&mut self, reads: &[ShadowRead]) -> Result<(), Error> {
+         // Every shadow first: a failure leaves what each holds as it was.
+-        let mut places = Vec::with_capacity(reads.len());
++        let mut shadows = Vec::with_capacity(reads.len());
+         for ShadowRead { texture, .. } in reads {
+             let Some(shadow) = texture.shadow()? else {
+                 return Err(Error::Unsupported(Gap::Draw {
+                     kind: DrawKind::AttachmentRead,
+                 }));
+             };
++            shadows.push(shadow);
++        }
++        let mut places = Vec::with_capacity(reads.len());
++        for (ShadowRead { texture, .. }, shadow) in reads.iter().zip(shadows) {
+             let hazard = texture.hazard_id();
+             let known = (self.shadowed.iter()).position(|s| s.hazard == hazard);
+             let place = match known {
+@@ -3026,6 +3035,34 @@ impl RenderCommandEncoder {
+                     let same = texture.shadow_format() == Some(a.format);
+                     let resolved = self.pass.resolving
+                         && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
++                    let mut held = if !self.pass_shadows_invalidated && !resolved {
++                        (self.building.as_mut())
++                            .expect("an encoder holds its command buffer's recording until it ends")
++                            .take_shadow(hazard, a.image, shadow)
++                            .unwrap_or_default()
++                    } else {
++                        Held::default()
++                    };
++                    if !held.is_empty() {
++                        let stencil = self
++                            .pass
++                            .stencil
++                            .as_ref()
++                            .filter(|_| self.pass.depth.is_some());
++                        for t in self.pass.targets().chain(stencil) {
++                            if t.attachment.image == a.image
++                                && (self.pass_drew || t.load != vk::AttachmentLoadOp::LOAD)
++                            {
++                                held.invalidate_subresource(
++                                    t.attachment.level,
++                                    [
++                                        t.attachment.layer,
++                                        t.attachment.layer + t.attachment.layers,
++                                    ],
++                                );
++                            }
++                        }
++                    }
+                     self.shadowed.push(Shadowed {
+                         hazard,
+                         image: a.image,
+@@ -3035,7 +3072,7 @@ impl RenderCommandEncoder {
+                         layout: target.layout,
+                         home: a.home,
+                         texel: target.texture.texel_bytes(),
+-                        held: Held::default(),
++                        held,
+                         cleared: target.clear_color().filter(|_| same),
+                         resolved,
+                     });
+@@ -3075,12 +3112,14 @@ impl RenderCommandEncoder {
+                 continue;
+             }
+             let areas: Vec<Area> = plan.iter().map(|copy| copy.area).collect();
+-            let range = |(level, [first, end]): (u32, [u32; 2])| vk::ImageSubresourceRange {
+-                aspect_mask: s.aspects,
+-                base_mip_level: level,
+-                level_count: 1,
+-                base_array_layer: first,
+-                layer_count: end - first,
++            let range = |([first_level, end_level], [first, end]): ([u32; 2], [u32; 2])| {
++                vk::ImageSubresourceRange {
++                    aspect_mask: s.aspects,
++                    base_mip_level: first_level,
++                    level_count: end_level - first_level,
++                    base_array_layer: first,
++                    layer_count: end - first,
++                }
+             };
+             let (level, layer) = s.rendered;
+             // At the pass's first draw, the level and layer it cleared holds only its clear
+@@ -3088,7 +3127,11 @@ impl RenderCommandEncoder {
+             let clear = (s.cleared)
+                 .filter(|_| untouched && shadow::clears(&areas, s.rendered, render_area));
+             if let Some(color) = clear {
+-                clears.push((s.shadow, color, range((level, [layer, layer + 1]))));
++                clears.push((
++                    s.shadow,
++                    color,
++                    range(([level, level + 1], [layer, layer + 1])),
++                ));
+             }
+             // What is copied: what reaches no level and layer the clear writes.
+             let left = |copy: &&Planned| clear.is_none() || !copy.area.reaches(s.rendered);
+@@ -3105,15 +3148,18 @@ impl RenderCommandEncoder {
+                     // cleared requires the pass to open and clear it first.
+                     needs_pass_clear = true;
+                 }
+-                let at = range((level, [layer, layer + 1]));
++                let at = range(([level, level + 1], [layer, layer + 1]));
+                 away.push(layout_barrier(s.image, at, s.layout, source));
+                 back.push(layout_barrier(s.image, at, source, s.layout));
+             }
+-            for at in rest.into_iter().map(range) {
++            for at in shadow::coalesce_ranges(&rest).into_iter().map(range) {
+                 away.push(layout_barrier(s.image, at, s.home, source));
+                 back.push(layout_barrier(s.image, at, source, s.home));
+             }
+-            for at in shadow::ranges(&areas).into_iter().map(range) {
++            for at in shadow::coalesce_ranges(&shadow::ranges(&areas))
++                .into_iter()
++                .map(range)
++            {
+                 away.push(layout_barrier(s.shadow, at, read_only, destination));
+                 back.push(layout_barrier(s.shadow, at, destination, read_only));
+             }
+@@ -3328,7 +3374,10 @@ impl RenderCommandEncoder {
+     /// Err: as [`update_fence`](Self::update_fence).
+     pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+         fence.check(&self.core)?;
+-        self.building().fences().wait(fence);
++        self.shadows_written();
++        let building = self.building();
++        building.clear_shadows();
++        building.fences().wait(fence);
+         Ok(())
+     }
+ 
+@@ -4247,6 +4296,9 @@ impl RenderCommandEncoder {
+         // bounds of the scissors it records (none where it hides its points), and whether it may
+         // write the image other than as its attachment (`crate::shadow`). A pass whose draws read
+         // no attachment so keeps nothing.
++        if writes_memory || commands {
++            self.pass_shadows_invalidated = true;
++        }
+         if !self.shadowed.is_empty() {
+             let [x, y] = match hidden {
+                 true => [[0, 0], [0, 0]],
+@@ -5901,6 +5953,87 @@ impl RenderCommandEncoder {
+                 building.owe_pass();
+             }
+         }
++        if !self.shadowed.is_empty() || building.has_shadows() {
++            if self.pass_shadows_invalidated {
++                building.clear_shadows();
++                self.shadowed.clear();
++            } else {
++                let stencil = self
++                    .pass
++                    .stencil
++                    .as_ref()
++                    .filter(|_| self.pass.depth.is_some());
++                // First invalidate shadows persisted from earlier passes that this pass did not
++                // take into `self.shadowed`, then re-save the ones this pass actively tracked.
++                for t in self.pass.targets().chain(stencil) {
++                    let a = &t.attachment;
++                    if t.stand_in.is_some() || t.ycbcr.is_some() {
++                        building.drop_shadow_hazard(t.texture.hazard_id());
++                    } else {
++                        building.invalidate_shadow_subresource(
++                            a.image,
++                            a.level,
++                            [a.layer, a.layer + a.layers],
++                        );
++                    }
++                }
++                if self.pass.resolving {
++                    for r in self.pass.resolves() {
++                        let a = &r.attachment;
++                        building.invalidate_shadow_subresource(
++                            a.image,
++                            a.level,
++                            [a.layer, a.layer + a.layers],
++                        );
++                    }
++                }
++                for mut s in self.shadowed.drain(..) {
++                    if s.resolved || s.held.was_written() {
++                        continue;
++                    }
++                    if self
++                        .pass
++                        .targets()
++                        .chain(stencil)
++                        .any(|t| {
++                            t.texture.hazard_id() == s.hazard
++                                && (t.stand_in.is_some() || t.ycbcr.is_some())
++                        })
++                    {
++                        continue;
++                    }
++                    s.held.barrier();
++                    let mut matched = false;
++                    for t in self.pass.targets().chain(stencil) {
++                        let a = &t.attachment;
++                        if a.image != s.image {
++                            continue;
++                        }
++                        if (a.level, a.layer) == s.rendered && a.layers == 1 {
++                            matched = true;
++                            if t.store != vk::AttachmentStoreOp::STORE {
++                                s.held.invalidate_subresource(
++                                    s.rendered.0,
++                                    [s.rendered.1, s.rendered.1 + 1],
++                                );
++                            }
++                        } else {
++                            s.held.invalidate_subresource(
++                                a.level,
++                                [a.layer, a.layer + a.layers],
++                            );
++                        }
++                    }
++                    if !matched {
++                        s.held.invalidate_subresource(
++                            s.rendered.0,
++                            [s.rendered.1, s.rendered.1 + 1],
++                        );
++                    }
++                    building.put_shadow(s.hazard, s.image, s.shadow, s.held);
++                }
++            }
++        }
+         self.command_buffer.close_encoder(building);
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index a6e0705c0e5d744b6470941bf921009d02339311..b06d9c0e8c3d8123fa80de571011f8082bdd1b11 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -45,10 +45,10 @@
+ //! The copies' bytes are counted by read (at the fragment's own pixel, or all a texture reaches)
+ //! and by when they come ([`Moment`]).
+ 
+-/// The most areas each list of a shadow's [`Held`] keeps: past them it forgets the oldest it
+-/// holds, which a later read copies again, and the oldest brought up to date since the barrier,
+-/// which a later read may copy again, and the one area bounding the areas rendered, or out of
+-/// date, stands for them.
++/// The most areas per mip level each list of a shadow's [`Held`] keeps: past them it forgets the
++/// oldest of that level it holds, which a later read copies again, and the oldest of that level
++/// brought up to date since the barrier, which a later read may copy again, and the one area
++/// bounding the areas rendered, or out of date, on that level stands for them.
+ const HELD: usize = 8;
+ 
+ /// A box of an image's texels: one level, a range of its layers, and a rectangle of the level,
+@@ -221,6 +221,21 @@ pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
+     joined
+ }
+ 
++/// Coalesces sorted `(level, layers)` subresource ranges whose mip levels are adjacent and whose
++/// layer spans match, so one barrier moves a contiguous mip range at once.
++pub(crate) fn coalesce_ranges(ranges: &[(u32, [u32; 2])]) -> Vec<([u32; 2], [u32; 2])> {
++    let mut out: Vec<([u32; 2], [u32; 2])> = Vec::with_capacity(ranges.len());
++    for &(level, layers) in ranges {
++        match out.last_mut() {
++            Some((levels, span)) if *span == layers && levels[1] == level => {
++                levels[1] = level + 1;
++            }
++            _ => out.push(([level, level + 1], layers)),
++        }
++    }
++    out
++}
++
+ /// `ranges` parted at the rendered `level` and `layer`: whether one of them holds it, and the
+ /// rest of them without it, which lie at home.
+ pub(crate) fn parted(
+@@ -304,13 +319,14 @@ pub(crate) struct Planned {
+     pub(crate) moment: Moment,
+ }
+ 
+-/// What a shadow holds of its image since the pass's first copy into it, and what of that the
+-/// pass's draws left out of date: areas it holds, each copied whole, at most [`HELD`] of them; the
+-/// areas the draws rendered since the last memory barrier, and those barriers left out of date in
+-/// what it holds, each at most [`HELD`] areas of the rendered level and layer; the areas copies
+-/// brought up to date since the last barrier, at most [`HELD`]; whether a draw since the barrier
+-/// may have written the image other than as its attachment; and, for the copies' counters,
+-/// whether a barrier left it holding nothing since it last held something.
++/// What a shadow holds of its image across draws and consecutive render passes of a command
++/// buffer, and what of that draws left out of date: areas it holds, each copied whole, at most
++/// [`HELD`] per mip level; the areas the draws rendered since the last memory barrier, and those
++/// barriers left out of date in what it holds, each at most [`HELD`] areas per mip level; the
++/// areas copies brought up to date since the last barrier, at most [`HELD`] per mip level;
++/// whether a draw since the barrier may have written the image other than as its attachment; and,
++/// for the copies' counters, whether a barrier left it holding nothing since it last held
++/// something.
+ #[derive(Debug, Default)]
+ pub(crate) struct Held {
+     areas: Vec<Area>,
+@@ -429,6 +445,37 @@ impl Held {
+         self.fresh.clear();
+     }
+ 
++    /// Whether the shadow holds no areas at all.
++    pub(crate) fn is_empty(&self) -> bool {
++        self.areas.is_empty()
++    }
++
++    /// Whether a draw or pass operation marked the shadow's image as written outside its
++    /// attachment since the last barrier.
++    pub(crate) fn was_written(&self) -> bool {
++        self.written
++    }
++
++    /// Drops what the shadow holds for any area touching `(level, layers)` (e.g. a later pass's
++    /// load/store op or attachment write to that subresource), leaving every other level and layer
++    /// intact.
++    pub(crate) fn invalidate_subresource(&mut self, level: u32, layers: [u32; 2]) {
++        if layers[0] >= layers[1] {
++            return;
++        }
++        let overlaps = |area: &Area| {
++            area.level == level && area.layers[0] < layers[1] && layers[0] < area.layers[1]
++        };
++        let had = !self.areas.is_empty();
++        self.areas.retain(|area| !overlaps(area));
++        self.rendered.retain(|area| !overlaps(area));
++        self.stale.retain(|area| !overlaps(area));
++        self.fresh.retain(|area| !overlaps(area));
++        if had && self.areas.is_empty() {
++            self.dropped = true;
++        }
++    }
++
+     /// When a draw's copies of what is new to the shadow come, taken before the draw plans them.
+     fn moment(&self) -> Moment {
+         match (self.areas.is_empty(), self.dropped) {
+@@ -439,12 +486,15 @@ impl Held {
+     }
+ }
+ 
+-/// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] the
+-/// oldest, which only forgets what is held.
++/// `area` into `areas`, each held whole: an area inside it is dropped, and past [`HELD`] on the
++/// same mip level the oldest of that level goes, which only forgets what is held without evicting
++/// other mip levels of a mipmapped texture.
+ fn keep(areas: &mut Vec<Area>, area: Area) {
+     areas.retain(|held| !area.contains(held));
+-    if areas.len() == HELD {
+-        areas.remove(0);
++    if areas.iter().filter(|held| held.level == area.level).count() == HELD {
++        if let Some(oldest) = areas.iter().position(|held| held.level == area.level) {
++            areas.remove(oldest);
++        }
+     }
+     areas.push(area);
+ }
+@@ -466,19 +516,25 @@ fn join(copies: &mut Vec<Planned>, mut copy: Planned) {
+     copies.push(copy);
+ }
+ 
+-/// `area` into `areas`, areas of one level and layer: nothing where one of them holds it, else
+-/// those it holds go; past [`HELD`], the one area bounding them all stands for them.
++/// `area` into `areas`: nothing where one of them holds it, else those it holds go; past [`HELD`]
++/// on the same mip level, the one area bounding all entries of that level stands for them.
+ fn add(areas: &mut Vec<Area>, area: Area) {
+     if areas.iter().any(|held| held.contains(&area)) {
+         return;
+     }
+     areas.retain(|held| !area.contains(held));
+-    match areas.len() == HELD {
+-        true => {
+-            let bound = areas.iter().fold(area, |bound, held| bound.bound(held));
+-            areas.clear();
+-            areas.push(bound);
+-        }
+-        false => areas.push(area),
++    if areas.iter().filter(|held| held.level == area.level).count() == HELD {
++        let mut bound = area;
++        areas.retain(|held| {
++            if held.level == area.level {
++                bound = bound.bound(held);
++                false
++            } else {
++                true
++            }
++        });
++        areas.push(bound);
++    } else {
++        areas.push(area);
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 6d9fb97965e69816f306493ec6c018b934b3cc77..6b5f7594200110030d19870a267ba20eb8a96313 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -651,3 +651,48 @@ fn the_copies_bytes_part_by_read_and_by_moment() {
+     );
+     assert_eq!(copied.bytes(), 280);
+ }
++
++#[test]
++fn mipmap_chain_persists_across_passes_without_evicting_base_level() {
++    // A 9-mip texture (e.g. 448 x 128) keeps all 9 levels held without evicting mip 0, and a
++    // downsample pyramid (passes rendering mips 1..=4 with clear) only copies the newly rendered
++    // parent mip (and clears the current mip) on passes 2..=4.
++    let levels = whole(0, 9, 0, 1, [448, 128]);
++    let mut held = Held::default();
++    // Pass 1 renders mip 1 (cleared) and reads all 9 levels.
++    assert_eq!(plan(&mut held, &levels), levels);
++    held.drew(levels[1]);
++    held.barrier();
++    // Pass 2 renders mip 2 (cleared): invalidate mip 2, then read all 9 levels -> only mip 1
++    // (stale from pass 1) and mip 2 (to be cleared) are planned.
++    held.invalidate_subresource(2, [0, 1]);
++    assert_eq!(plan(&mut held, &levels), vec![levels[1], levels[2]]);
++    held.drew(levels[2]);
++    held.barrier();
++    // Pass 3 renders mip 3 (cleared): only mip 2 and mip 3 are planned; mip 0 was never evicted.
++    held.invalidate_subresource(3, [0, 1]);
++    assert_eq!(plan(&mut held, &levels), vec![levels[2], levels[3]]);
++    held.drew(levels[3]);
++    held.barrier();
++    // Pass 4 renders mip 4 (cleared): only mip 3 and mip 4 are planned.
++    held.invalidate_subresource(4, [0, 1]);
++    assert_eq!(plan(&mut held, &levels), vec![levels[3], levels[4]]);
++}
++
++#[test]
++fn coalesce_ranges_merges_adjacent_mips_with_same_layers() {
++    let levels = whole(0, 6, 0, 1, [128, 192]);
++    let r = ranges(&levels);
++    assert_eq!(crate::shadow::coalesce_ranges(&r), vec![([0, 6], [0, 1])]);
++    let (rendered, rest) = parted(&r, (1, 0));
++    assert!(rendered);
++    assert_eq!(
++        crate::shadow::coalesce_ranges(&rest),
++        vec![([0, 1], [0, 1]), ([2, 6], [0, 1])]
++    );
++    // Different layer spans do not coalesce across mip levels.
++    assert_eq!(
++        crate::shadow::coalesce_ranges(&[(0, [0, 1]), (1, [0, 2]), (2, [0, 2])]),
++        vec![([0, 1], [0, 1]), ([1, 3], [0, 2])]
++    );
++}
