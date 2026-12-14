@@ -694,6 +694,25 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
     }
 
+    static final class PerformanceSnapshot {
+        final long linkFrames;
+        final boolean connected, panelOn;
+        final int requestedHz;
+
+        private PerformanceSnapshot(long linkFrames, boolean connected, boolean panelOn, int requestedHz) {
+            this.linkFrames = linkFrames;
+            this.connected = connected;
+            this.panelOn = panelOn;
+            this.requestedHz = requestedHz;
+        }
+    }
+
+    PerformanceSnapshot performanceSnapshot() {
+        synchronized (lock) {
+            return new PerformanceSnapshot(linkFrames, connected, panelOn, requestedHz);
+        }
+    }
+
     /** The panel's rectangle in this view, and how many of this screen's pixels one of its own is. */
     void screen(RectF out) {
         synchronized (lock) { out.set(screen); }

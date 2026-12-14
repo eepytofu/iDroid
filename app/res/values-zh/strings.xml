@@ -224,6 +224,8 @@
     <string name="settings_turnip_ubwc_hint">启用 UBWC 和标志提示</string>
     <string name="settings_turnip_ubwc">启用 UBWC</string>
     <string name="settings_turnip_sysmem">系统内存回退模式</string>
+    <string name="settings_performance">性能浮层</string>
+    <string name="settings_performance_detail">显示交付帧率、屏幕刷新率和 iOS 请求帧率</string>
     <string name="settings_feedback">反馈问题</string>
     <string name="settings_feedback_detail">在 GitHub 上提交：问题报告、提问或建议</string>
     <string name="settings_logs">分享日志</string>

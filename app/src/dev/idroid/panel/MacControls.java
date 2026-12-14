@@ -64,6 +64,7 @@ final class MacControls extends FrameLayout {
     private final java.util.BitSet pressedKeys = new java.util.BitSet();
     private boolean hideOverlay, hardwareKeyboard;
     private Runnable onExternalToggle;
+    private Runnable onKeyboardChange;
 
     MacControls(Context context, Supplier<PanelLink> linkSupplier) {
         super(context);
@@ -169,6 +170,10 @@ final class MacControls extends FrameLayout {
         return keyboardOpen;
     }
 
+    void setOnKeyboardChange(Runnable listener) {
+        onKeyboardChange = listener;
+    }
+
     void setKeyboardOpen(boolean open) {
         keyboardOpen = open;
         keyBar.setVisibility(open ? VISIBLE : GONE);
@@ -182,6 +187,7 @@ final class MacControls extends FrameLayout {
             if (imm != null) imm.hideSoftInputFromWindow(inputSink.getWindowToken(), 0);
             inputSink.clearFocus();
         }
+        if (onKeyboardChange != null) onKeyboardChange.run();
     }
 
     /** Android may deliver the matching key-up to a different window after focus moves. */
