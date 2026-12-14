@@ -143,9 +143,11 @@ final class Gpu {
                 if (listens(p, log, from, SOCKET)) {
                     Log.i(TAG, "the GPU's host is up (" + a.name() + ", " + a.probe + ")");
                     remember(c, home, a.driver);
-                    if (device == Device.PHONE && (a.probe == Probe.SERVICES || a.probe == Probe.APPS)) {
+                    if (device == Device.PHONE) {
                         try {
-                            PosterCache.refresh(new File(home, "root"));
+                            File root = new File(home, "root");
+                            if (a.probe == Probe.SERVICES || a.probe == Probe.APPS) PosterCache.refresh(root);
+                            else PosterCache.refreshEmpty(root);
                         } catch (IOException e) {
                             Log.w(TAG, "cannot refresh wallpaper thumbnails", e);
                         }

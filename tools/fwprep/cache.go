@@ -48,6 +48,7 @@ const (
 type codePatch struct {
 	padCPU      bool   // CPU overlay target verified on the pad as well as the phone
 	cpuSubcache string // when set, validate here and apply privately on the CPU only
+	phone       bool   // the iPhone's cache alone (phoneCacheUUID): not looked up in an iPad's
 	addr        uint64
 	expect      []uint32
 	words       []uint32
@@ -138,9 +139,11 @@ var codePatches = []codePatch{
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",
 		words: posterSnapshot()},
 	// _FBSSnapshot: request standard gamut (mov w2, #0 for
-	// kCASnapshotFormatWideGamut). The software window server fails to
-	// render the wide surface, leaving a transparent but cacheable image.
-	{addr: 0x1A88B49DC, cpuSubcache: ".11", sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
+	// kCASnapshotFormatWideGamut), which it does not where the display has P3 (above). Neither
+	// the software window server nor the GPU's gives a wide picture: the two-plane surface
+	// ('b3a8') is left transparent, and PosterBoard keeps that as a wallpaper's preview. The
+	// framebuffer has 8 bits a colour in any case.
+	{addr: 0x1A88B49DC, phone: true, sum: "1e30ca8f9b771c2ac76d416391fe1abe6face628dbea9e76339411707d7e1252",
 		words: []uint32{0x52800002}},
 	// +[PUIImageOnDiskFormat defaultFormat]: use the framework's png
 	// format. The software compositor cannot display ASTC snapshots.
@@ -622,7 +625,12 @@ var restoreForGPUByCache = map[string]bool{
 
 // selectCodePatches chooses the patches for the cache in dir, for the calls that follow.
 func selectCodePatches(dir string) {
-	activePatches = codePatches
+	activePatches = nil // those for the iPhone's cache alone only once it is known to be that
+	for _, p := range codePatches {
+		if !p.phone {
+			activePatches = append(activePatches, p)
+		}
+	}
 	replaced.Lock()
 	replaced.uuid, replaced.words = "", map[uint64]uint32{}
 	replaced.Unlock()
@@ -636,6 +644,9 @@ func selectCodePatches(dir string) {
 		return
 	}
 	id := fmt.Sprintf("%x", uuid)
+	if id == phoneCacheUUID {
+		activePatches = codePatches
+	}
 	if p, ok := patchesByCache[id]; ok {
 		activePatches = p
 		if restoreForGPUByCache[id] {
@@ -1122,7 +1133,7 @@ func patchCache(dir string) error {
 // each version of the list (a patch already made is left). The Data volume is not touched.
 const (
 	watchCachePatchVersion = "2\n"       // 1: the empty face gallery; 2: appsRestoreFile
-	phoneCachePatchVersion = "phone-2\n" // 1: display gamut; 2: display query retry budget (also iPad)
+	phoneCachePatchVersion = "phone-3\n" // 1: display gamut; 2: display query retry budget (also iPad); 3: snapshots' gamut
 )
 
 func refreshCachePatches(root string) error {
