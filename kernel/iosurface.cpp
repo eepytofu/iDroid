@@ -513,15 +513,16 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   return true;
 }
 
-void detach(uint32_t id) {
+bool detach(uint32_t id) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (size_t i = 0; i < g_local.size(); ++i) {
     if (g_local[i].id != id) continue;
-    if (--g_local[i].refs > 0) return;
+    if (--g_local[i].refs > 0) return true;
     vm::release(g_local[i].addr, g_local[i].len);
     g_local.erase(g_local.begin() + static_cast<long>(i));
-    return;
+    return true;
   }
+  return false;
 }
 
 void drop_global(uint32_t id) {
@@ -907,6 +908,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
+            if (!id) id = g->next_id++;
             s = {true, id, 1, p, in_ram, false, false, ram_at, ram_len};
             break;
           }
@@ -956,14 +958,20 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
     }
     case 35: {  // create a mach port(id, options) -> name
       if (in.empty()) return kIOReturnBadArgument;
+      const uint32_t id = static_cast<uint32_t>(in[0]);
       {
         shm::Hold h(g->lock);
-        Surface* s = find(static_cast<uint32_t>(in[0]));
+        Surface* s = find(id);
         if (!s) return kIOReturnNotFound;
         s->refs++;  // held until the last send right goes away
       }
+      const uint32_t port = ipc::kobject_port(mig::Kobj::kIoSurface, id);
+      if (!port) {
+        drop_global(id);
+        return kIOReturnNoMemory;
+      }
       if (out.empty()) out.resize(1);
-      out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
+      out[0] = port;
       return 0;
     }
     case 9: {  // set_value(IOSurfaceValueArgs: u32 id, u32 pad, u32 flags, OSSerializeBinary) -> u32 seed
@@ -1108,8 +1116,13 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
       auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
-      if (index == 0) n->fetch_add(1);
-      else if (n->load()) n->fetch_sub(1);
+      if (index == 0) {
+        n->fetch_add(1);
+      } else {
+        uint64_t cur = n->load(std::memory_order_acquire);
+        while (cur != 0 && !n->compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {}
+      }
       return 0;
     }
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
@@ -1134,9 +1147,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // Lets go of one reference (id): the one a create or a lookup gave. The framework
       // keeps one client a surface in a process, and calls this for each lookup that found
       // the client it already had, and once more as that client ends.
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      detach(id);
+      if (!detach(id)) return static_cast<uint32_t>(kIOReturnNotFound);
       drop_global(id);
       return 0;
     }
@@ -1170,8 +1181,7 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
 }
 
 void unhold(uint32_t id) {
-  detach(id);
-  drop_global(id);
+  if (detach(id)) drop_global(id);
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {

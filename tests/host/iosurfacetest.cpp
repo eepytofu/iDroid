@@ -5,17 +5,20 @@
 // trailing stride padding ((rows - 1) * stride + row_bytes, or row_bytes for a 1-row surface),
 // while omitted sizes still derive full rows * stride and short strides/sizes are refused.
 //   scripts/test-host.sh
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <limits>
-#include <string>
 #include <cstring>
+#include <limits>
+#include <mutex>
+#include <string>
 
 #include "../../kernel/gpu.h"
 #include "../../kernel/iosurface.h"
@@ -47,9 +50,10 @@ static char g_shm_dir[256];  // of this run alone (main)
 const char* shm_dir() { return g_shm_dir; }
 }  // namespace path
 namespace shm {
+static std::mutex g_shm_lock_mtx;
 void* alloc(size_t n) { return calloc(1, n); }
-void Lock::lock() {}
-void Lock::unlock() {}
+void Lock::lock() { g_shm_lock_mtx.lock(); }
+void Lock::unlock() { g_shm_lock_mtx.unlock(); }
 }  // namespace shm
 namespace vm {
 uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
@@ -59,8 +63,9 @@ uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
 void release(uint64_t addr, uint64_t len) { munmap(reinterpret_cast<void*>(addr), len); }
 }  // namespace vm
 namespace ipc {
+uint32_t g_next_port = 0;
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
-uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+uint32_t kobject_port(mig::Kobj, uint64_t) { return g_next_port; }
 }  // namespace ipc
 namespace gpu {
 // The GPU host's alignment of linear images' rows, as the device info gives it (64: none).
@@ -668,6 +673,135 @@ int main() {
 
       const uint64_t a[6] = {id};
       iosurface::trap(5, a);  // its last reference, and its files (ios-<id> and ios-<id>-kv)
+    }
+
+    // method(35) failing to allocate a port must not leak a global surface reference.
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out(1, 0);
+      std::vector<uint8_t> made, looked;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface for port-failure check");
+      if (made.size() >= 0x1c) {
+        uint32_t pid = 0;
+        memcpy(&pid, made.data() + 0x18, 4);
+        ipc::g_next_port = 0;
+        check(iosurface::method(35, {pid}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002bd),
+              "method 35 returns kIOReturnNoMemory when kobject_port fails");
+        const uint64_t rel[6] = {pid};
+        check(iosurface::trap(5, rel) == 0, "trap 5 releases sole remaining reference");
+        check(iosurface::method(4, {pid}, "", nullptr, out, looked) == static_cast<int32_t>(0xe00002f0),
+              "surface is gone after failed port creation and single trap 5");
+      }
+    }
+
+    // Concurrent trap 5 on the last local reference must drop the global ref at most once.
+    {
+      bool conc_ok = true;
+      for (int round = 0; round < 200 && conc_ok; ++round) {
+        iosurface::Props p{};
+        p.width = p.height = 16;
+        p.pixel_format = 0x42475241;
+        std::vector<uint64_t> out(1, 0);
+        std::vector<uint8_t> made, looked;
+        if (iosurface::method(0, {}, "", &p, out, made) != 0 || made.size() < 0x1c) {
+          conc_ok = false;
+          break;
+        }
+        uint32_t cid = 0;
+        memcpy(&cid, made.data() + 0x18, 4);
+        ipc::g_next_port = 7;
+        if (iosurface::method(35, {cid}, "", nullptr, out, looked) != 0 || out[0] != 7) {
+          conc_ok = false;
+          break;
+        }
+        ipc::g_next_port = 0;
+
+        pthread_barrier_t bar;
+        pthread_barrier_init(&bar, nullptr, 2);
+        struct Arg {
+          pthread_barrier_t* bar;
+          uint32_t id;
+          uint64_t rc;
+        } a0{&bar, cid, 0}, a1{&bar, cid, 0};
+        auto fn = +[](void* vp) -> void* {
+          auto* a = static_cast<Arg*>(vp);
+          const uint64_t tp[6] = {a->id};
+          pthread_barrier_wait(a->bar);
+          a->rc = iosurface::trap(5, tp);
+          return nullptr;
+        };
+        pthread_t t0, t1;
+        pthread_create(&t0, nullptr, fn, &a0);
+        pthread_create(&t1, nullptr, fn, &a1);
+        pthread_join(t0, nullptr);
+        pthread_join(t1, nullptr);
+        pthread_barrier_destroy(&bar);
+
+        constexpr uint64_t kNotFound = 0xe00002f0u;
+        const bool one_ok = (a0.rc == 0 && a1.rc == kNotFound) || (a1.rc == 0 && a0.rc == kNotFound);
+        if (!one_ok || iosurface::method(4, {cid}, "", nullptr, out, looked) != 0) conc_ok = false;
+        const uint64_t rel[6] = {cid};
+        if (iosurface::trap(5, rel) != 0) conc_ok = false;
+        iosurface::port_gone(cid);
+        if (iosurface::method(4, {cid}, "", nullptr, out, looked) != static_cast<int32_t>(0xe00002f0))
+          conc_ok = false;
+      }
+      check(conc_ok, "concurrent trap 5 never double-drops global surface reference");
+    }
+
+    // Concurrent trap 1 use-count decrements must saturate at zero without underflow.
+    {
+      iosurface::Props p{};
+      p.width = p.height = 16;
+      p.pixel_format = 0x42475241;
+      std::vector<uint64_t> out;
+      std::vector<uint8_t> made;
+      check(iosurface::method(0, {}, "", &p, out, made) == 0 && made.size() >= 0x1c,
+            "create surface for trap 1 underflow check");
+      if (made.size() >= 0x1c) {
+        uint64_t st = 0;
+        uint32_t uid = 0;
+        memcpy(&st, made.data() + 0x08, 8);
+        memcpy(&uid, made.data() + 0x18, 4);
+        if (st) {
+          auto* use_count = reinterpret_cast<std::atomic<uint64_t>*>(st + 0x18);
+          const uint64_t tp[6] = {uid};
+          check(iosurface::trap(1, tp) == 0 && use_count->load() == 0,
+                "trap 1 at zero use count remains zero");
+          bool u_ok = true;
+          for (int round = 0; round < 500 && u_ok; ++round) {
+            if (iosurface::trap(0, tp) != 0 || use_count->load() != 1) {
+              u_ok = false;
+              break;
+            }
+            pthread_barrier_t bar;
+            pthread_barrier_init(&bar, nullptr, 2);
+            struct Arg {
+              pthread_barrier_t* bar;
+              uint32_t id;
+            } a0{&bar, uid}, a1{&bar, uid};
+            auto fn = +[](void* vp) -> void* {
+              auto* a = static_cast<Arg*>(vp);
+              const uint64_t p0[6] = {a->id};
+              pthread_barrier_wait(a->bar);
+              iosurface::trap(1, p0);
+              return nullptr;
+            };
+            pthread_t t0, t1;
+            pthread_create(&t0, nullptr, fn, &a0);
+            pthread_create(&t1, nullptr, fn, &a1);
+            pthread_join(t0, nullptr);
+            pthread_join(t1, nullptr);
+            pthread_barrier_destroy(&bar);
+            if (use_count->load() != 0) u_ok = false;
+          }
+          check(u_ok, "concurrent trap 1 decrements saturate at zero without underflow");
+          iosurface::trap(5, tp);
+        }
+      }
     }
     check(rmdir(path::g_shm_dir) == 0, "surface release cleans up ios-<id> and ios-<id>-kv");
   }
