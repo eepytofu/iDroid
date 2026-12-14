@@ -12,6 +12,7 @@ add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtt
 
 add_executable(ikernel
   kernel/main.cpp
+  kernel/avc.cpp
   kernel/log.cpp
   kernel/darwin.cpp
   kernel/vm.cpp

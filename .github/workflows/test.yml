@@ -98,6 +98,9 @@ jobs:
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java
           java -cp build/host/java-classes dev.idroid.panel.PhoneDisplayTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
+            app/src/dev/idroid/panel/AvcProtocol.java tests/android/AvcProtocolTest.java
+          java -cp build/host/java-classes dev.idroid.panel.AvcProtocolTest
+          javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PosterCache.java tests/android/PosterCacheTest.java
           java -cp build/host/java-classes dev.idroid.panel.PosterCacheTest
           javac --release 8 -Xlint:all -Xlint:-options -d build/host/java-classes \

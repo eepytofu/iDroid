@@ -28,6 +28,7 @@
 #include <initializer_list>
 #include <linux/futex.h>
 
+#include "avc.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "isa_compat.h"
@@ -995,6 +996,7 @@ struct Probe {
 };
 Probe g_probes[64];
 int g_nprobes = 0;
+bool g_decoder_registration = false;
 constexpr uint32_t kProbeBrk = 0xD420FA00, kRearmBrk = 0xD420FA20;  // brk #0x7d0 / #0x7d1
 
 bool poke(uint64_t addr, uint32_t insn) { return vm::write_code(addr, &insn, 4); }
@@ -1012,11 +1014,27 @@ bool probe_hit(ucontext_t* uc) {
   for (int k = 0; k < g_nprobes; ++k) {
     Probe& p = g_probes[k];
     if (m.pc == p.addr && p.armed) {
-      logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
-           (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
-           (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
-           (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
-           (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      if (g_decoder_registration) {
+        // VTRegisterVideoDecoderWithInfo(codec, info, factory). Preserve the
+        // registration and its capabilities. Only replace the selected factories.
+        unsigned pending = avc::requested & ~avc::registered.load();
+        if ((pending & avc::kAvc) && m.regs[0] == 0x61766331 && m.regs[2] == avc::kFactory) {
+          m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create);
+          avc::registered |= avc::kAvc;
+          logf("ikernel: registered Android AVC decoder");
+        } else if ((pending & avc::kHevc) && m.regs[0] == 0x68766331 && m.regs[2] == avc::kHevcFactory) {
+          m.regs[2] = reinterpret_cast<uintptr_t>(&avc::create_hevc);
+          avc::registered |= avc::kHevc;
+          logf("ikernel: registered Android HEVC decoder");
+        }
+        if (avc::registered == avc::requested) p.hits_left = 1;
+      } else {
+        logf("probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+             (unsigned long long)p.addr, static_cast<int>(gettid()), (unsigned long long)m.regs[0],
+             (unsigned long long)m.regs[1], (unsigned long long)m.regs[2], (unsigned long long)m.regs[3],
+             (unsigned long long)m.regs[8], (unsigned long long)m.regs[9], (unsigned long long)m.regs[19],
+             (unsigned long long)m.regs[20], (unsigned long long)m.regs[30]);
+      }
       if (p.reg >= 0) {
         uint64_t a = m.regs[p.reg] + p.off, v = 0, v2 = 0;
         if (vm::range_in_guest(a, 8)) memcpy(&v, reinterpret_cast<void*>(a), 8);
@@ -1276,9 +1294,37 @@ std::atomic<uint32_t> g_probe_traps{0};
 uint32_t g_probe_after = 2000;  // --probe-after N: arm at the program's Nth trap
 extern int g_npokes;
 void probes_arm();
+static bool has_decoder_abi() {
+  uint64_t fingerprint = 14695981039346656037ull;
+  for (uint8_t b : loader::g_cache.uuid) fingerprint = (fingerprint ^ b) * 1099511628211ull;
+  if (fingerprint != avc::kCacheFingerprint) return false;
+  for (uintptr_t pc : {avc::kRegistration, avc::kResolve, avc::kFactory, avc::kHevcFactory}) {
+    if (pc == avc::kFactory && !(avc::requested & avc::kAvc)) continue;
+    if (pc == avc::kHevcFactory && !(avc::requested & avc::kHevc)) continue;
+    memobj::Region r{};
+    constexpr int rx = PROT_READ | PROT_EXEC;
+    if (!memobj::region(pc, &r) || r.lo > pc || r.hi < pc + 8 || (r.prot & rx) != rx) return false;
+  }
+  return true;
+}
+
 void probes_enable(bool on) {
+  if (g_decoder_registration) {
+    avc::registered = 0;
+    g_decoder_registration = false;
+    g_nprobes = 0;
+  }
   g_probes_on = on;
   g_probe_traps = 0;  // counted from this program's start
+  // The optional decoder uses the existing process-local probe for registration
+  // only. An explicit debugger session takes precedence. Nothing is written to
+  // the firmware, and the probe retires before the first frame is decoded.
+  if (avc::requested && !probes_configured() && !strcmp(g_exe_path, avc::kService) && has_decoder_abi()) {
+    g_decoder_registration = true;
+    g_probes_on = false;
+    probe_add(avc::kRegistration, 32);
+    probes_arm();
+  }
 }
 bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
 void probe_tick() {
@@ -1302,7 +1348,8 @@ void probes_arm() {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
     p.armed = poke(p.addr, kProbeBrk);
-    logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
+    if (!g_decoder_registration)
+      logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
   }
 }
 
