@@ -285,7 +285,8 @@ class GpuPerf {
   static bool is_frame_thread(const std::string& comm) {
     return comm.compare(0, 15, "reims-vgpu.wind") == 0 || comm.compare(0, 10, "m2v-submit") == 0 ||
            comm.compare(0, 12, "m2v-complete") == 0 || comm.compare(0, 11, "gpu-service") == 0 ||
-           comm.compare(0, 12, "display-link") == 0;
+           comm.compare(0, 12, "display-link") == 0 || comm.compare(0, 8, "rvg-lane") == 0 ||
+           comm.compare(0, 9, "rvg-queue") == 0 || comm.compare(0, 15, "reims-vgpu.rt-h") == 0;
   }
 
   const GpuPlan& plan() const { return plan_; }

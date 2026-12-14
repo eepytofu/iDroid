@@ -24,6 +24,7 @@ struct Fake {
   std::vector<int32_t> workers;  // the library's background threads among them
   std::vector<int32_t> window;   // the library's window thread among them
   std::vector<int32_t> frame;    // the other frame-critical pipeline threads among them
+  std::vector<int32_t> vgpu;     // control/ring0/surface vGPU threads among them
   int32_t self = 0;
   int64_t now = 0;
   int cap = 0;                                        // 0: no advertised limit
@@ -46,6 +47,8 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
     if (window == tid) return FrameHint::ThreadKind::kWindow;
   for (int32_t frame : g->frame)
     if (frame == tid) return FrameHint::ThreadKind::kFrame;
+  for (int32_t vgpu : g->vgpu)
+    if (vgpu == tid) return FrameHint::ThreadKind::kVgpu;
   for (int32_t worker : g->workers)
     if (worker == tid) return FrameHint::ThreadKind::kLibrary;
   return FrameHint::ThreadKind::kHost;
@@ -273,6 +276,27 @@ void test_frame_threads_prioritized() {
         "the window thread is taken ahead of the other frame threads, host threads and workers");
 }
 
+void test_classify_comm() {
+  check(FrameHint::classify_comm("reims-vgpu.wind\n") == FrameHint::ThreadKind::kWindow,
+        "window thread classifies as kWindow");
+  check(FrameHint::classify_comm("rvg-lane-0\n") == FrameHint::ThreadKind::kFrame,
+        "graphics lane thread classifies as kFrame");
+  check(FrameHint::classify_comm("rvg-queue-0\n") == FrameHint::ThreadKind::kFrame,
+        "graphics queue thread classifies as kFrame");
+  check(FrameHint::classify_comm("reims-vgpu.rt-h\n") == FrameHint::ThreadKind::kFrame,
+        "completion handler thread classifies as kFrame");
+  check(FrameHint::classify_comm("rvg-control\n") == FrameHint::ThreadKind::kVgpu,
+        "control thread classifies as kVgpu");
+  check(FrameHint::classify_comm("rvg-ring0-0\n") == FrameHint::ThreadKind::kVgpu,
+        "ring0 thread classifies as kVgpu");
+  check(FrameHint::classify_comm("rvg-compile-0\n") == FrameHint::ThreadKind::kLibrary,
+        "compile pool threads stay kLibrary");
+  check(FrameHint::classify_comm("reims-vgpu.grap\n") == FrameHint::ThreadKind::kLibrary,
+        "truncated compile pool threads stay kLibrary");
+  check(FrameHint::classify_comm("libgpuhost.so\n") == FrameHint::ThreadKind::kHost,
+        "generic host threads classify as kHost");
+}
+
 }  // namespace
 
 int main() {
@@ -285,6 +309,7 @@ int main() {
   test_growth_after_a_session();
   test_recreate_without_set_threads();
   test_frame_threads_prioritized();
+  test_classify_comm();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
