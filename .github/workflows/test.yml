@@ -179,6 +179,7 @@ jobs:
             build/host/iokittest
             build/host/threadinfotest
             build/host/vulkanadapttest
+            build/host/gpuperftest
           if-no-files-found: error
 
   scripts:

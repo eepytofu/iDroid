@@ -7,6 +7,10 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Where the frame threads run: the host's CPU placement](soc-cpu-placement.md) — how `gpu-host`
+  reads a heterogeneous CPU's clusters from its `cpufreq` policies, which threads it places and
+  how often it looks, what a Snapdragon 8s Gen 4 (SM8735) gives, and the log lines that say
+  which case a run is in.
 - [Safari tiles and cached IOSurface rows](surface-cache-alignment.md) — why a tile can
   disappear on restore or after a repaint, and how to check both cases.
 - [In-place attachment reads (`[[color(n)]]`) on Adreno](in-place-attachment-reads.md) —
