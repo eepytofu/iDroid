@@ -116,6 +116,15 @@ final class GuestQuickActions {
         if (!Installer.quickAction(activity, (byte)command)) unavailable();
     }
 
+    private void mediaOutput() {
+        try {
+            if (android.media.MediaRouter2.getInstance(activity).showSystemOutputSwitcher()) return;
+        } catch (SecurityException denied) {
+            // The system may restrict the picker.
+        }
+        unavailable();
+    }
+
     private String network() {
         ConnectivityManager cm = activity.getSystemService(ConnectivityManager.class);
         NetworkCapabilities n = cm.getNetworkCapabilities(cm.getActiveNetwork());
@@ -164,6 +173,8 @@ final class GuestQuickActions {
         LinearLayout middle = row(box);
         button(middle, R.drawable.nav_wifi, R.string.nav_wifi, () -> guest('W'));
         button(middle, R.drawable.nav_location, R.string.nav_location, () -> guest('L'));
+        if (Build.VERSION.SDK_INT >= 34)
+            button(row(box), R.drawable.nav_output, R.string.nav_output, this::mediaOutput);
         LinearLayout bottom = row(box);
         button(bottom, R.drawable.nav_switch, R.string.nav_switch,
                 () -> activity.startActivity(new Intent(activity, SettingsActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)));
