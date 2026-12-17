@@ -1,0 +1,1035 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:26:41 +0000
+Subject: [PATCH] Runtime: flush only dirty host-write ranges on Point::Reach
+ for announced Shared blocks
+
+On devices whose Shared memory type lacks VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+Ranges::of previously placed every reached Shared buffer, texture over a buffer,
+heap block and read block into unannounced Point::Reach flushes even after
+Block::announce_host_writes(). Submissions therefore re-flushed untouched clean
+lines across whole buffers and 2 MiB blocks on every commit.
+
+Track atom-aligned, coalesced dirty host-write spans per announced Shared block
+(bounded to 64 disjoint intervals before collapsing to their bounding hull):
+- Block::announce_host_writes marks [0, len) dirty on first announcement so any
+  pre-existing host writes flush once on first reach; repeat calls are no-ops.
+- Block::host_writes_done and runtime internal host writes into announced blocks
+  (Device::placed_buffer zeroing, unified-memory Managed initial bytes and
+  did_modify_range, and in-place linear Texture::replace_region) mark their
+  atom-widened byte spans dirty.
+- Ranges::of keeps unannounced Point::Reach ranges and all Point::Retirement,
+  Point::EventSeen and Point::Staging settles unchanged, while draining only
+  overlapping dirty spans for announced blocks before vkQueueSubmit2 (restoring
+  drained spans if vkFlushMappedMemoryRanges fails).
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/blit.rs       |   5 +-
+ crates/metal2vulkan-runtime/src/buffer.rs     |  17 +-
+ crates/metal2vulkan-runtime/src/coherence.rs  | 381 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/command.rs    |   7 +-
+ crates/metal2vulkan-runtime/src/export.rs     |  14 +-
+ crates/metal2vulkan-runtime/src/memory.rs     |  37 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |  14 +-
+ .../src/tests/coherence.rs                    | 163 ++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  34 +-
+ 10 files changed, 599 insertions(+), 74 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
+index 825e597a06ac01620b1edf244b603ec0fbc747dc..97486d3d2877bc7aabef14e4c930d110ed8e693a 100644
+--- a/crates/metal2vulkan-runtime/src/blit.rs
++++ b/crates/metal2vulkan-runtime/src/blit.rs
+@@ -1429,12 +1429,13 @@ impl BlitCommandEncoder {
+             building.wrote_host();
+             building.note_wrote_shared(Some(block.memory.id));
+             if let Some(held) = building.coherence() {
+-                held.wrote(crate::coherence::Range::of_block(
++                let range = crate::coherence::Range::of_block(
+                     &block.memory,
+                     buffer.offset() + start,
+                     length,
+                     held.atom,
+-                ));
++                );
++                held.wrote(block, range);
+             }
+             let earlier = [memory_barrier(Reach::Commands)];
+             let written = [written()];
+diff --git a/crates/metal2vulkan-runtime/src/buffer.rs b/crates/metal2vulkan-runtime/src/buffer.rs
+index bbf9eca4a6e059cbdd81c597e5698acf2315e748..2708b7e842c2478af8279c0c835e007f1ae0fafc 100644
+--- a/crates/metal2vulkan-runtime/src/buffer.rs
++++ b/crates/metal2vulkan-runtime/src/buffer.rs
+@@ -280,10 +280,12 @@ impl Device {
+                     };
+                     let nanos = crate::host_time() - started;
+                     (self.core().counters).timed(Part::ZeroWrite, length - from, nanos, false);
+-                    // A host write of an announced block's bytes (`crate::over::PrivateOvers`).
++                    // A host write of an announced block's bytes (`crate::over::PrivateOvers`,
++                    // `crate::coherence`).
+                     if block.copies_on_events() {
+                         (self.core().work).private_changed(block.memory.id, (offset + from, end));
+                     }
++                    block.mark_dirty(offset + from, length - from);
+                     if block.memory.len > MemoryClass::Shared.block_len() {
+                         let part = Part::LongTakeZeroWrite;
+                         (self.core().counters).timed(part, length - from, nanos, false);
+@@ -391,6 +393,9 @@ impl Device {
+             Mapping::new(unsafe { mapping.at(offset) })
+         });
+         let Some((copy_block, copy_offset)) = copy else {
++            if copied > 0 {
++                block.mark_dirty(offset, copied.min(length));
++            }
+             return Ok(self.buffer(block, offset, length, contents, None, None));
+         };
+         if copy_block.memory.spilled() {
+@@ -658,7 +663,15 @@ pub(crate) trait BufferObject {
+                 length,
+                 buffer_length: inner.length,
+             }))?;
+-        if inner.copy.is_none() || length == 0 {
++        if length == 0 {
++            return Ok(());
++        }
++        if inner.copy.is_none() {
++            if inner.block.is_announced() {
++                let at = inner.offset + start;
++                (inner.core.work).private_changed(inner.block.memory.id, (at, at + length));
++                inner.block.mark_dirty(at, length);
++            }
+             return Ok(());
+         }
+         inner.core.work.modify(inner, start, end)
+diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
+index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178549543aa 100644
+--- a/crates/metal2vulkan-runtime/src/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/coherence.rs
+@@ -15,7 +15,9 @@
+ //!   buffer, texture over a buffer, texture placed in a Shared heap's block, heap reached as
+ //!   below and block declared read (`CommandBuffer::declare_read_block`), as the commit found
+ //!   them ([`Ranges::of`]). This covers host writes made after commit and before the host value
+-//!   a segment waits for. The flush also covers the ranges each Managed copy-in reads
++//!   a segment waits for; on an announced block ([`Block::announce_host_writes`](crate::Block::announce_host_writes)),
++//!   only ranges marked dirty by announcement, [`Block::host_writes_done`](crate::Block::host_writes_done)
++//!   or runtime host writes are drained and flushed. The flush also covers the ranges each Managed copy-in reads
+ //!   (`crate::capture`). Commands on a Managed buffer with a device copy reach that copy.
+ //!   Only its copy-ins read its host bytes and its synchronize writes them.
+ //! - **Before the host can see the GPU's progress**, the Shared memory a command buffer may write
+@@ -69,14 +71,18 @@
+ //! at its return, in `shared_flush_nanos` or `shared_invalidate_nanos`.
+ 
+ use crate::device::{lock, Core};
+-use crate::memory::{Memory, MemoryClass};
++use crate::memory::{BlockId, Memory, MemoryClass};
+ use crate::times::host_time;
+ use ash::vk;
++use std::sync::atomic::{AtomicBool, Ordering};
+ use std::sync::{Arc, Mutex, Weak};
+ 
+ /// The most ranges a call names from an array on the stack; a call naming more collects them.
+ const ON_STACK: usize = 8;
+ 
++/// Cap on disjoint dirty spans tracked on one announced block before coalescing to their hull.
++const MAX_DIRTY_SPANS: usize = 64;
++
+ /// A range of mapped memory: its allocation, and its first and end bytes there, each a multiple
+ /// of the device's `nonCoherentAtomSize` or the allocation's end.
+ #[derive(Clone, Copy, Debug)]
+@@ -86,8 +92,8 @@ const ON_STACK: usize = 8;
+ )]
+ pub(crate) struct Range {
+     memory: vk::DeviceMemory,
+-    start: u64,
+-    end: u64,
++    pub(crate) start: u64,
++    pub(crate) end: u64,
+     #[cfg(feature = "coherence-trace")]
+     trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
+ }
+@@ -167,6 +173,16 @@ impl Range {
+         )
+     }
+ 
++    fn exact(memory: vk::DeviceMemory, start: u64, end: u64) -> Range {
++        Range {
++            memory,
++            start,
++            end,
++            #[cfg(feature = "coherence-trace")]
++            trace: [1, end - start, end - start],
++        }
++    }
++
+     fn bytes(self) -> u64 {
+         self.end - self.start
+     }
+@@ -221,43 +237,205 @@ impl Writes {
+     }
+ }
+ 
++/// Sorted, disjoint, non-adjacent atom-aligned intervals `(start, end)` within one announced
++/// block's allocation, bounded to [`MAX_DIRTY_SPANS`] entries.
++#[derive(Clone, Debug, Default)]
++pub(crate) struct DirtySpans {
++    spans: Vec<(u64, u64)>,
++}
++
++impl DirtySpans {
++    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
++        &self.spans
++    }
++
++    fn is_empty(&self) -> bool {
++        self.spans.is_empty()
++    }
++
++    fn insert(&mut self, start: u64, end: u64) {
++        if start >= end {
++            return;
++        }
++        let first = self
++            .spans
++            .partition_point(|&(_, span_end)| span_end < start);
++        let last = self
++            .spans
++            .partition_point(|&(span_start, _)| span_start <= end);
++        if first == last {
++            if self.spans.len() == MAX_DIRTY_SPANS {
++                let lo = self.spans[0].0.min(start);
++                let hi = self.spans[self.spans.len() - 1].1.max(end);
++                self.spans.clear();
++                self.spans.push((lo, hi));
++            } else {
++                self.spans.insert(first, (start, end));
++            }
++        } else {
++            let lo = self.spans[first].0.min(start);
++            let hi = self.spans[last - 1].1.max(end);
++            self.spans[first] = (lo, hi);
++            self.spans.drain(first + 1..last);
++        }
++    }
++
++    fn take(&mut self, memory: vk::DeviceMemory, start: u64, end: u64, out: &mut Vec<Range>) {
++        if start >= end || self.spans.is_empty() {
++            return;
++        }
++        let first = self
++            .spans
++            .partition_point(|&(_, span_end)| span_end <= start);
++        let last = self
++            .spans
++            .partition_point(|&(span_start, _)| span_start < end);
++        if first == last {
++            return;
++        }
++        if last - first == 1 {
++            let (a, b) = self.spans[first];
++            if a < start && end < b {
++                out.push(Range::exact(memory, start, end));
++                self.spans[first] = (a, start);
++                self.spans.insert(first + 1, (end, b));
++                if self.spans.len() > MAX_DIRTY_SPANS {
++                    // Merge two spans on the same side of `[start, end)` so the range just
++                    // drained stays clean.
++                    let bridge = usize::from(first == 0);
++                    self.spans[bridge].1 = self.spans[bridge + 1].1;
++                    self.spans.remove(bridge + 1);
++                }
++                return;
++            }
++        }
++        for &(a, b) in &self.spans[first..last] {
++            out.push(Range::exact(memory, a.max(start), b.min(end)));
++        }
++        let left = (self.spans[first].0 < start).then_some((self.spans[first].0, start));
++        let right = (self.spans[last - 1].1 > end).then_some((end, self.spans[last - 1].1));
++        match (left, right) {
++            (Some(l), Some(r)) => {
++                self.spans[first] = l;
++                self.spans[first + 1] = r;
++                self.spans.drain(first + 2..last);
++            }
++            (Some(kept), None) | (None, Some(kept)) => {
++                self.spans[first] = kept;
++                self.spans.drain(first + 1..last);
++            }
++            (None, None) => {
++                self.spans.drain(first..last);
++            }
++        }
++    }
++}
++
++/// Per-block dirty host-write tracker for an announced Shared block. `any` mirrors
++/// `!spans.is_empty()` under `spans`'s lock so clean submissions skip locking.
++#[derive(Default)]
++pub(crate) struct Dirty {
++    any: AtomicBool,
++    spans: Mutex<DirtySpans>,
++}
++
++impl Dirty {
++    pub(crate) fn has_dirty(&self) -> bool {
++        self.any.load(Ordering::Acquire)
++    }
++
++    pub(crate) fn mark(&self, start: u64, end: u64) {
++        if start >= end {
++            return;
++        }
++        let mut spans = lock(&self.spans);
++        spans.insert(start, end);
++        self.any.store(!spans.is_empty(), Ordering::Release);
++    }
++
++    pub(crate) fn take(
++        &self,
++        memory: vk::DeviceMemory,
++        reached: &[(u64, u64)],
++        out: &mut Vec<Range>,
++    ) {
++        if !self.has_dirty() {
++            return;
++        }
++        let mut spans = lock(&self.spans);
++        for &(start, end) in reached {
++            spans.take(memory, start, end, out);
++        }
++        self.any.store(!spans.is_empty(), Ordering::Release);
++    }
++}
++
+ /// What a command buffer holds of Shared memory, only where the device's Shared type is not
+-/// host-coherent ([`Coherence::recording`]): a device whose type is holds none, and its command
+-/// buffers name no range.
++/// host-coherent ([`Coherence::recording`]).
+ pub(crate) struct Recorded {
+-    /// The device's `nonCoherentAtomSize`, which its ranges widen to.
+     pub(crate) atom: u64,
+-    /// What its commands may write, as they name it.
+     pub(crate) writes: Writes,
+-    /// The heaps' blocks it declares with `use_heap`, each once.
+-    pub(crate) heaps: Vec<crate::memory::BlockId>,
+-    /// What its commands reach, as its commit found it: each submission that carries a segment of
+-    /// it flushes it all first, and its retirement settles what they may write. `None` before its
+-    /// commit and where it reaches none.
++    unannounced_writes: Writes,
++    announced_writes: Vec<Announced>,
++    pub(crate) heaps: Vec<BlockId>,
+     pub(crate) reach: Option<Arc<Ranges>>,
+ }
+ 
+ impl Recorded {
+-    /// A command may write `range`; nothing for `None`.
+-    pub(crate) fn wrote(&mut self, range: Option<Range>) {
++    /// A command may write `range` of `block`; nothing for `None`.
++    pub(crate) fn wrote(&mut self, block: &Arc<crate::memory::Block>, range: Option<Range>) {
+         self.writes.add(range);
++        let Some(range) = range else {
++            return;
++        };
++        if block.is_announced() {
++            push_announced(&mut self.announced_writes, block, range);
++        } else {
++            self.unannounced_writes.add(Some(range));
++        }
+     }
+ 
+     /// The command buffer declares the heap whose memory is block `heap`.
+-    pub(crate) fn heap(&mut self, heap: crate::memory::BlockId) {
++    pub(crate) fn heap(&mut self, heap: BlockId) {
+         if !self.heaps.contains(&heap) {
+             self.heaps.push(heap);
+         }
+     }
+ }
+ 
+-/// What a committed command buffer's commands reach of Shared memory, merged: every range, which
+-/// each submission that carries one of its segments flushes first, and those they may write,
+-/// which the host's sight of their progress settles first ([`Coherence::settle`]).
+-#[derive(Debug, Default, PartialEq, Eq)]
++/// Reached atom-widened spans within one announced Shared block, held weakly so `Coherence::flight`
++/// never keeps a dropped block alive.
++#[derive(Clone, Debug)]
++pub(crate) struct Announced {
++    pub(crate) id: BlockId,
++    pub(crate) block: Weak<crate::memory::Block>,
++    pub(crate) spans: DirtySpans,
++}
++
++fn push_announced(list: &mut Vec<Announced>, block: &Arc<crate::memory::Block>, range: Range) {
++    let id = block.memory.id;
++    if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
++        entry.spans.insert(range.start, range.end);
++    } else {
++        let mut spans = DirtySpans::default();
++        spans.insert(range.start, range.end);
++        list.push(Announced {
++            id,
++            block: Arc::downgrade(block),
++            spans,
++        });
++    }
++}
++
++/// What a committed command buffer's commands reach of Shared memory, merged: unannounced ranges,
++/// which each submission that carries one of its segments flushes first; announced spans, which
++/// drain only dirty host writes before submission; and those commands may write, which the host's
++/// sight of their progress settles first ([`Coherence::settle`]).
++#[derive(Debug, Default)]
+ pub(crate) struct Ranges {
+     pub(crate) reached: Vec<Range>,
+     pub(crate) written: Vec<Range>,
++    pub(crate) announced: Vec<Announced>,
+ }
+ 
+ impl Ranges {
+@@ -281,35 +459,55 @@ impl Ranges {
+         use crate::texture::TextureObject;
+         let atom = recorded.atom;
+         let mut written = recorded.writes.ranges.clone();
+-        let mut reached: Vec<Range> = (kept.buffers.iter())
+-            .filter_map(|buffer| buffer.shared_range(atom))
+-            .collect();
++        let mut reached = recorded.unannounced_writes.ranges.clone();
++        let mut announced = recorded.announced_writes.clone();
++        let mut push_reach = |block: &Arc<crate::memory::Block>, range: Range| {
++            if block.is_announced() {
++                push_announced(&mut announced, block, range);
++            } else {
++                reached.push(range);
++            }
++        };
++        for buffer in kept.buffers.iter() {
++            if let Some(range) = buffer.shared_range(atom) {
++                push_reach(buffer.held().0, range);
++            }
++        }
+         for block in blocks {
+             let declared = recorded.heaps.contains(&block.memory.id);
+-            let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
++            let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) else {
++                continue;
++            };
+             if !declared || writes_unbound {
+-                written.extend(range());
++                written.push(range);
++                push_reach(block, range);
+             } else if reads_unbound {
+-                reached.extend(range());
++                push_reach(block, range);
++            }
++        }
++        for block in read_blocks {
++            if let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) {
++                push_reach(block, range);
+             }
+         }
+-        let read_heaps = (read_blocks.iter())
+-            .filter_map(|block| Range::of_block(&block.memory, 0, block.memory.len, atom));
+-        reached.extend(read_heaps);
+         for texture in kept.textures.iter() {
+-            let range = texture.shared_range(atom);
+-            if writes_unbound && texture.copied_shared() {
+-                written.extend(range);
++            if let Some((block, range)) = texture.shared_block_range(atom) {
++                if writes_unbound && texture.copied_shared() {
++                    written.push(range);
++                }
++                push_reach(block, range);
+             }
+-            reached.extend(range);
+         }
+-        reached.extend_from_slice(&written);
+-        if reached.is_empty() {
++        if reached.is_empty() && announced.is_empty() {
+             return None;
+         }
+         merge(&mut reached);
+         merge(&mut written);
+-        Some(Ranges { reached, written })
++        Some(Ranges {
++            reached,
++            written,
++            announced,
++        })
+     }
+ }
+ 
+@@ -346,6 +544,8 @@ impl Coherence {
+         Box::new(Recorded {
+             atom: self.atom,
+             writes: Writes::default(),
++            unannounced_writes: Writes::default(),
++            announced_writes: Vec::new(),
+             heaps: Vec::new(),
+             reach: None,
+         })
+@@ -389,10 +589,10 @@ impl Coherence {
+     }
+ 
+     /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
+-    /// none.
+-    pub(crate) fn flush(&self, core: &Core, point: Point, ranges: &[Range]) {
++    /// none. Returns whether the Vulkan call failed.
++    pub(crate) fn flush(&self, core: &Core, point: Point, ranges: &[Range]) -> bool {
+         if ranges.is_empty() {
+-            return;
++            return false;
+         }
+         // SAFETY: each range is of an allocation the runtime maps whole and keeps while the range
+         // is named (a block a command buffer or upload keeps, a staging region, the zero source),
+@@ -404,6 +604,46 @@ impl Coherence {
+         });
+         let call = Call::Flush(point);
+         core.counters.coherence(call, bytes(ranges), nanos, failed);
++        failed
++    }
++
++    /// Flushes a submission's reached ranges before `vkQueueSubmit2`: every unannounced range,
++    /// `copied` ranges from Managed copy-ins, and any dirty spans overlapping the submission's
++    /// reached announced blocks. Restores drained dirty spans if the Vulkan flush call fails.
++    pub(crate) fn flush_reach(&self, core: &Core, reached: &[Arc<Ranges>], copied: Vec<Range>) {
++        if let (true, [one]) = (copied.is_empty(), reached) {
++            if one.announced.is_empty() {
++                let _ = self.flush(core, Point::Reach, &one.reached);
++                return;
++            }
++        }
++        let mut flushed = copied;
++        let mut drained: Vec<(Arc<crate::memory::Block>, u64, u64)> = Vec::new();
++        for ranges in reached {
++            flushed.extend_from_slice(&ranges.reached);
++            for entry in &ranges.announced {
++                let Some(block) = entry.block.upgrade() else {
++                    continue;
++                };
++                if !block.has_dirty() {
++                    continue;
++                }
++                let before = flushed.len();
++                block.take_dirty(entry.spans.as_slice(), &mut flushed);
++                for range in &flushed[before..] {
++                    drained.push((Arc::clone(&block), range.start, range.end));
++                }
++            }
++        }
++        if flushed.is_empty() {
++            return;
++        }
++        merge(&mut flushed);
++        if self.flush(core, Point::Reach, &flushed) {
++            for (block, start, end) in drained {
++                block.restore_dirty(start, end);
++            }
++        }
+     }
+ 
+     /// Flushes `ranges`, then invalidates them (`vkInvalidateMappedMemoryRanges`), at `point`,
+@@ -570,3 +810,66 @@ mod trace_tests {
+         assert!(Range::widened(vk::DeviceMemory::null(), 0, 0, 64, 64).is_none());
+     }
+ }
++
++#[cfg(test)]
++mod dirty_tests {
++    use super::*;
++    use ash::vk::Handle;
++
++    fn spans(ranges: &[Range]) -> Vec<(u64, u64)> {
++        ranges.iter().map(|r| (r.start, r.end)).collect()
++    }
++
++    #[test]
++    fn dirty_tracker_coalesces_splits_bounds_and_restores() {
++        let mem = vk::DeviceMemory::from_raw(7);
++        let dirty = Dirty::default();
++        let mut out = Vec::new();
++        for _ in 0..3 {
++            dirty.take(mem, &[(0, 4096)], &mut out);
++            assert!(out.is_empty() && !dirty.has_dirty());
++        }
++
++        // Overlapping and touching atom-aligned spans merge; draining an interior hole splits it.
++        for (s, e) in [(128, 256), (64, 128), (192, 320), (512, 640)] {
++            dirty.mark(s, e);
++        }
++        dirty.take(mem, &[(128, 256)], &mut out);
++        assert_eq!(spans(&out), [(128, 256)]);
++        out.clear();
++        dirty.take(mem, &[(128, 256)], &mut out);
++        assert!(out.is_empty());
++
++        // Restore after a failed flush coalesces back; partial + tail drains leave tracker clean.
++        dirty.mark(128, 256);
++        dirty.take(mem, &[(128, 256)], &mut out);
++        assert_eq!(spans(&out), [(128, 256)]);
++        out.clear();
++        dirty.take(mem, &[(0, 600)], &mut out);
++        assert_eq!(spans(&out), [(64, 128), (256, 320), (512, 600)]);
++        out.clear();
++        dirty.take(mem, &[(512, 1024)], &mut out);
++        assert_eq!(spans(&out), [(600, 640)]);
++        assert!(!dirty.has_dirty());
++
++        // Exceeding `MAX_DIRTY_SPANS` collapses to the bounding hull; splitting at cap keeps hole clean.
++        for i in 0..=MAX_DIRTY_SPANS as u64 {
++            dirty.mark(i * 128, i * 128 + 64);
++        }
++        assert_eq!(lock(&dirty.spans).spans, [(0, 64 * 128 + 64)]);
++        for idx in [0u64, (MAX_DIRTY_SPANS as u64) - 1] {
++            let capped = Dirty::default();
++            for i in 0..MAX_DIRTY_SPANS as u64 {
++                capped.mark(i * 256, i * 256 + 192);
++            }
++            let hole = (idx * 256 + 64, idx * 256 + 128);
++            out.clear();
++            capped.take(mem, &[hole], &mut out);
++            assert_eq!(spans(&out), [hole]);
++            assert!(lock(&capped.spans).spans.len() <= MAX_DIRTY_SPANS);
++            out.clear();
++            capped.take(mem, &[hole], &mut out);
++            assert!(out.is_empty());
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..943052de6656206c590e48d2e0ba833c72a9f1c1 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -2577,7 +2577,8 @@ impl Building {
+         };
+         self.gpu.kept.wrote_blocks.insert(id);
+         if let Some(held) = self.coherence() {
+-            held.wrote(buffer.shared_range(held.atom));
++            let range = buffer.shared_range(held.atom);
++            held.wrote(buffer.held().0, range);
+         }
+     }
+ 
+@@ -2591,7 +2592,9 @@ impl Building {
+         };
+         self.gpu.kept.wrote_blocks.insert(id);
+         if let Some(held) = self.coherence() {
+-            held.wrote(texture.shared_range(held.atom));
++            if let Some((block, range)) = texture.shared_block_range(held.atom) {
++                held.wrote(block, Some(range));
++            }
+         }
+     }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
+index efdc5e51f240a6132298523ee95cbdfc5d3506e4..8fa0eb1d201085ad6d15111aff22bd2335d64b70 100644
+--- a/crates/metal2vulkan-runtime/src/export.rs
++++ b/crates/metal2vulkan-runtime/src/export.rs
+@@ -327,6 +327,7 @@ impl Block {
+     /// event that changes them, an announced write among them, not at every submission that
+     /// uses it. A consumer that keeps a copy of memory the device cannot import, and writes the
+     /// copy itself at each commit (reims-vgpu's copies of host pages), knows each byte it changes.
++    /// On non-coherent Shared memory, submissions flush only dirty ranges marked since the last flush.
+     /// The runtime's own host writes into the block (a new buffer's zeroing, a texture's
+     /// `replaceRegion` into a buffer's bytes) announce themselves. Every device address of the
+     /// block's memory counts as gone out from the start, as its info states it
+@@ -341,15 +342,19 @@ impl Block {
+         if block.memory.mapping.is_none() || block.memory.exported() {
+             return Err(Error::Refused(Refusal::NotHostWritable { block: self.id }));
+         }
+-        block
++        if !block
+             .announced
+-            .store(true, std::sync::atomic::Ordering::Release);
++            .swap(true, std::sync::atomic::Ordering::AcqRel)
++        {
++            block.mark_dirty(0, block.memory.len);
++        }
+         Ok(())
+     }
+ 
+     /// No Metal counterpart: the consumer wrote the bytes `start..end` of this block on the host
+     /// ([`Block::announce_host_writes`]): each texture over them in an image of its own takes them
+-    /// in again before its next use by a command buffer committed after the call. It records
++    /// in again before its next use by a command buffer committed after the call, and non-coherent
++    /// Shared memory marks their atoms dirty for the next submission. It records
+     /// nothing and waits for nothing. Nothing for a block whose writes are not announced, whose
+     /// textures take their bytes at every submission.
+     ///
+@@ -357,8 +362,9 @@ impl Block {
+     pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error> {
+         crate::command::not_in_scheduled_handler()?;
+         let (core, block) = self.held()?;
+-        if block.announced.load(std::sync::atomic::Ordering::Acquire) && start < end {
++        if block.is_announced() && start < end {
+             core.work.private_changed(block.memory.id, (start, end));
++            block.mark_dirty(start, end - start);
+         }
+         Ok(())
+     }
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..0cce25d552130d221db0e2f11847c2e66e3c611b 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -742,6 +742,8 @@ pub(crate) struct Block {
+     /// Of a Shared block whose host writes the consumer announces
+     /// ([`crate::Block::announce_host_writes`]): set once, from then on.
+     pub(crate) announced: AtomicBool,
++    /// Dirty host-written ranges awaiting a `Point::Reach` flush on an announced Shared block.
++    dirty: crate::coherence::Dirty,
+ }
+ 
+ impl Block {
+@@ -759,13 +761,43 @@ impl Block {
+             #[cfg(unix)]
+             dma_buf: None,
+             announced: AtomicBool::new(false),
++            dirty: crate::coherence::Dirty::default(),
+         }
+     }
+ 
++    pub(crate) fn is_announced(&self) -> bool {
++        self.announced.load(Ordering::Acquire)
++    }
++
++    pub(crate) fn has_dirty(&self) -> bool {
++        self.dirty.has_dirty()
++    }
++
++    pub(crate) fn mark_dirty(&self, offset: u64, len: u64) {
++        if !self.is_announced() {
++            return;
++        }
++        if let Some(coherence) = &self.core.coherence {
++            if let Some(range) =
++                crate::coherence::Range::of_block(&self.memory, offset, len, coherence.atom)
++            {
++                self.dirty.mark(range.start, range.end);
++            }
++        }
++    }
++
++    pub(crate) fn take_dirty(&self, spans: &[(u64, u64)], out: &mut Vec<crate::coherence::Range>) {
++        self.dirty.take(self.memory.device_memory(), spans, out);
++    }
++
++    pub(crate) fn restore_dirty(&self, start: u64, end: u64) {
++        self.dirty.mark(start, end);
++    }
++
+     /// A texture over this block needs its copy in only after a write the runtime
+     /// sees. The consumer can opt a mapped block in by announcing its host writes.
+     pub(crate) fn copies_on_events(&self) -> bool {
+-        self.memory.host_unwritten() || self.announced.load(Ordering::Acquire)
++        self.memory.host_unwritten() || self.is_announced()
+     }
+ 
+     /// A public call handed out a device address of the block's memory, where a shader may write
+@@ -794,6 +826,7 @@ impl Block {
+             #[cfg(unix)]
+             dma_buf: None,
+             announced: AtomicBool::new(false),
++            dirty: crate::coherence::Dirty::default(),
+         }
+     }
+ 
+@@ -820,6 +853,7 @@ impl Block {
+             #[cfg(unix)]
+             dma_buf: None,
+             announced: AtomicBool::new(false),
++            dirty: crate::coherence::Dirty::default(),
+         }
+     }
+ }
+@@ -4193,6 +4227,7 @@ pub(crate) fn sparse_block(
+         #[cfg(unix)]
+         dma_buf: None,
+         announced: AtomicBool::new(false),
++        dirty: crate::coherence::Dirty::default(),
+     }
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 0ee4476029cf84d2f81edbbf66ae7063955a3149..7497d3c279b9a3e4d8e65af9d580c7643d787d6a 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -73,7 +73,7 @@
+ use crate::alias;
+ use crate::buffer::{BufferInner, BufferObject, DeviceCopy};
+ use crate::capture::{self, Changes, CopyIn, Modified};
+-use crate::coherence::{self, Point, Range, Ranges};
++use crate::coherence::{self, Range, Ranges};
+ use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pending, Segment};
+ use crate::complete;
+ use crate::counters::{home_moves, Counters, Gauge, Metric, Part, Site};
+@@ -3967,17 +3967,7 @@ fn submit(
+         if let Some(flushes) = flushes {
+             let Flushes { reached, copied } = *flushes;
+             if let Some(coherence) = &core.coherence {
+-                match (copied.is_empty(), &reached[..]) {
+-                    (true, [one]) => coherence.flush(core, Point::Reach, &one.reached),
+-                    _ => {
+-                        let mut flushed = copied;
+-                        flushed.extend(
+-                            (reached.iter()).flat_map(|ranges| ranges.reached.iter().copied()),
+-                        );
+-                        coherence::merge(&mut flushed);
+-                        coherence.flush(core, Point::Reach, &flushed);
+-                    }
+-                }
++                coherence.flush_reach(core, &reached, copied);
+             }
+         }
+         let asked = times::host_time();
+diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..44e67bd346826773bb5ed92a4f7969384158e862 100644
+--- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
++++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
+@@ -2051,4 +2051,167 @@ mod on_device {
+             );
+         });
+     }
++
++    /// Under the view: an announced Shared block flushes pre-existing bytes once on first reach and
++    /// nothing across clean repeats or a second `announce_host_writes`, while an unannounced block
++    /// flushes every submission. Sub-range `host_writes_done` writes coalesce and flush once;
++    /// runtime writes (`new_buffer` zeroing, in-place `Texture::replace_region`) mark dirty; GPU
++    /// writes skip `Point::Reach` while settling at `Point::Retirement`; dirty drops leak nothing.
++    #[test]
++    fn every_device_opened_under_the_view_flushes_only_dirty_ranges_of_an_announced_block() {
++        let _recording = Recording::start();
++        const BUF_LEN: u64 = 4096;
++        const ZERO_AT: u64 = 8192;
++        const ZERO_LEN: u64 = 512;
++        const HEIGHT: u32 = 4;
++        each_device_under_the_view(Label::CoherenceAnnounced, |name, _, device, _| {
++            let atom = atom(name, &device);
++            let counters = Seen {
++                name,
++                device: &device,
++            };
++            settled(&device);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let private = (device.take_block(MemoryClass::Private, BUF_LEN)).expect("a block");
++            let sink = (device.new_buffer(private.id, 0, BUF_LEN, None)).expect("a buffer");
++            let rb_block = (device.take_block(MemoryClass::Shared, BUF_LEN)).expect("a block");
++            let rb = (device.new_buffer(rb_block.id, 0, BUF_LEN, None)).expect("a buffer");
++            let blit_buf = |from: &Buffer, to: &Buffer, len: u64| {
++                let before = counters.metrics();
++                let cb = queue.command_buffer().expect("cb");
++                let mut enc = cb.blit_command_encoder().expect("enc");
++                (enc.copy_from_buffer_to_buffer(from, 0, to, 0, len)).expect("copy");
++                enc.end_encoding();
++                run(name, &cb);
++                calls(&before, &counters.metrics())
++            };
++            let sink_bytes = |len: u64| {
++                let _ = blit_buf(&sink, &rb, len);
++                bytes_of(&rb)[..len as usize].to_vec()
++            };
++
++            let block = (device.take_block(MemoryClass::Shared, 65536)).expect("a Shared block");
++            let buf = (device.new_buffer(block.id, 0, BUF_LEN, None)).expect("a buffer");
++            let initial = pattern(BUF_LEN, 11);
++            write(&buf, &initial);
++            block.announce_host_writes().expect("announce");
++            let full_buf = atoms(block.offset, BUF_LEN, atom);
++            assert_eq!(blit_buf(&buf, &sink, BUF_LEN), one_submission(full_buf, 0));
++            assert_eq!(sink_bytes(BUF_LEN), initial);
++            block.announce_host_writes().expect("second announce no-op");
++            for _ in 0..3 {
++                assert_eq!(blit_buf(&buf, &sink, BUF_LEN), [0; 9]);
++            }
++
++            let plain_block = (device.take_block(MemoryClass::Shared, BUF_LEN)).expect("plain");
++            let plain = (device.new_buffer(plain_block.id, 0, BUF_LEN, None)).expect("plain buf");
++            write(&plain, &initial);
++            let full_plain = atoms(plain_block.offset, BUF_LEN, atom);
++            for _ in 0..2 {
++                let got = blit_buf(&plain, &sink, BUF_LEN);
++                assert_eq!(got, one_submission(full_plain, 0));
++            }
++
++            let mut updated = initial;
++            let patch = pattern(80, 29);
++            updated[10..90].copy_from_slice(&patch);
++            // SAFETY: `buf` is idle and holds `BUF_LEN` mapped bytes.
++            unsafe {
++                let dst = buf.contents().unwrap().as_ptr().add(10);
++                dst.copy_from_nonoverlapping(patch.as_ptr(), patch.len());
++            }
++            block.host_writes_done(10, 50).expect("first sub-range");
++            block
++                .host_writes_done(40, 90)
++                .expect("overlapping sub-range");
++            let sub = atoms(block.offset + 10, 80, atom);
++            assert!(sub < full_buf);
++            assert_eq!(blit_buf(&buf, &sink, BUF_LEN), one_submission(sub, 0));
++            assert_eq!(sink_bytes(BUF_LEN), updated);
++            assert_eq!(blit_buf(&buf, &sink, BUF_LEN), [0; 9]);
++
++            let pre = (device.new_buffer(block.id, ZERO_AT, ZERO_LEN, None)).expect("pre");
++            let _ = blit_buf(&pre, &sink, ZERO_LEN);
++            write(&pre, &[0xa5; ZERO_LEN as usize]);
++            drop(pre);
++            let zeroed = (device.new_buffer(block.id, ZERO_AT, ZERO_LEN, Some(0))).expect("zeroed");
++            let zero_atoms = atoms(block.offset + ZERO_AT, ZERO_LEN, atom);
++            let zero_made = blit_buf(&zeroed, &sink, ZERO_LEN);
++            assert_eq!(zero_made, one_submission(zero_atoms, 0));
++            assert_eq!(sink_bytes(ZERO_LEN), vec![0u8; ZERO_LEN as usize]);
++            assert_eq!(blit_buf(&zeroed, &sink, ZERO_LEN), [0; 9]);
++
++            let before = counters.metrics();
++            fill(name, &queue, &zeroed, 0..ZERO_LEN, 0x3c);
++            assert_eq!(
++                calls(&before, &counters.metrics()),
++                [1, zero_atoms, 1, zero_atoms, 0, 0, zero_atoms, 0, 0]
++            );
++            assert_eq!(bytes_of(&zeroed), vec![0x3c; ZERO_LEN as usize]);
++
++            let format = PixelFormat::RGBA8Unorm;
++            let align = (device.minimum_linear_texture_alignment(format)).expect("align");
++            let row = align.max(256);
++            let tex_len = row * u64::from(HEIGHT);
++            let width = u32::try_from(row / 4).expect("width");
++            let mut td = TextureDescriptor::new(TextureType::Type2D, format, width, HEIGHT);
++            td.usage = TextureUsage::SHADER_READ;
++            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("grant");
++            let tex_block = (device.take_block(MemoryClass::Shared, tex_len)).expect("tex block");
++            tex_block.announce_host_writes().expect("announce");
++            let tex_buf = (device.new_buffer(tex_block.id, 0, tex_len, Some(0))).expect("tex buf");
++            let texture = (tex_buf.new_texture(&td, Some(4096), 0, row)).expect("linear texture");
++            if texture.copied_over().is_none() {
++                let out_block = (device.take_block(MemoryClass::Shared, tex_len)).expect("out");
++                let tex_out = (device.new_buffer(out_block.id, 0, tex_len, None)).expect("out buf");
++                let blit_tex = || {
++                    let before = counters.metrics();
++                    let cb = queue.command_buffer().expect("cb");
++                    let mut enc = cb.blit_command_encoder().expect("enc");
++                    let layout = BufferLayout {
++                        offset: 0,
++                        bytes_per_row: row,
++                        bytes_per_image: 0,
++                    };
++                    let size = [width, HEIGHT, 1];
++                    (enc.copy_from_texture_to_buffer(
++                        &texture,
++                        TexturePlace::default(),
++                        size,
++                        &tex_out,
++                        layout,
++                    ))
++                    .expect("blit_tex");
++                    enc.end_encoding();
++                    run(name, &cb);
++                    calls(&before, &counters.metrics())
++                };
++                let _ = blit_tex();
++                let row_bytes = pattern(row, 41);
++                let region = Region {
++                    origin: [0, 1, 0],
++                    size: [width, 1, 1],
++                };
++                (texture.replace_region(region, 0, 0, HostBytes::from(&row_bytes[..]), row, 0))
++                    .expect("replace");
++                let (out_atoms, row_atoms) = (
++                    atoms(out_block.offset, tex_len, atom),
++                    atoms(tex_block.offset + row, row, atom),
++                );
++                assert_eq!(blit_tex(), one_submission(row_atoms + out_atoms, out_atoms));
++                assert_eq!(
++                    &bytes_of(&tex_out)[row as usize..2 * row as usize],
++                    &row_bytes[..]
++                );
++                assert_eq!(blit_tex(), one_submission(out_atoms, out_atoms));
++            }
++
++            let dropped = (device.take_block(MemoryClass::Shared, 4096)).expect("dropped");
++            dropped.announce_host_writes().expect("announce");
++            let dropped_buf = (device.new_buffer(dropped.id, 0, 256, Some(0))).expect("buf");
++            write(&dropped_buf, &[0x7f; 256]);
++            dropped.host_writes_done(0, 256).expect("dirty before drop");
++            drop((dropped_buf, dropped));
++        });
++    }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..468e69788f1cf976d38092671c31f3b484e9d21c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -176,6 +176,7 @@ labels! {
+     Chroma422TexturesOverASurfaceBuffer = "chroma_422_textures_over_a_surface_buffer",
+     ClearNotes = "clear_notes",
+     Coherence = "coherence",
++    CoherenceAnnounced = "coherence_announced",
+     CoherenceBlitSource = "coherence_blit_source",
+     CoherenceEvent = "coherence_event",
+     CoherenceFunctionTable = "coherence_function_table",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..d8bf6fc7892e3fe31d15c895a2c70d6b61d4d61e 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7712,13 +7712,11 @@ impl Texture {
+             let start = place.offset + y * place.bytes_per_row + x * texel;
+             let span = (height - 1) * place.bytes_per_row + width * texel;
+             let (block, _) = named.buffer.held();
++            let at = named.buffer.span().start + start;
+             if block.copies_on_events() {
+-                let at = named.buffer.span().start + start;
+-                inner
+-                    .core
+-                    .work
+-                    .private_changed(block.memory.id, (at, at + span));
++                (inner.core.work).private_changed(block.memory.id, (at, at + span));
+             }
++            block.mark_dirty(at, span);
+             return named.buffer.did_modify_range(start, span);
+         }
+         let core = &inner.core;
+@@ -9130,13 +9128,18 @@ pub(crate) trait TextureObject {
+         })
+     }
+ 
+-    /// The Shared memory of the buffer it lies over or names the bytes of, where it has one
+-    /// ([`BufferObject::shared_range`]), or of its image's bytes in a heap's block, where it is
+-    /// placed in a Shared heap's (on a device with unified memory, [`Device::new_heap_texture`]):
+-    /// what the flushes and invalidates of Shared memory name (`crate::coherence`).
+-    fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
++    /// The Shared memory block and atom-widened range of the buffer it lies over or names the
++    /// bytes of, where it has one ([`BufferObject::shared_range`]), or of its image's bytes in a
++    /// heap's block, where it is placed in a Shared heap's (on a device with unified memory,
++    /// [`Device::new_heap_texture`]): what the flushes and invalidates of Shared memory name
++    /// (`crate::coherence`).
++    fn shared_block_range(
++        &self,
++        atom: u64,
++    ) -> Option<(&Arc<crate::memory::Block>, crate::coherence::Range)> {
+         if let Some(named) = &self.object().named {
+-            return named.buffer.shared_range(atom);
++            let range = named.buffer.shared_range(atom)?;
++            return Some((named.buffer.held().0, range));
+         }
+         if let Body::Image(image) = &self.object().body {
+             if let Some(Under::Heap {
+@@ -9144,12 +9147,19 @@ pub(crate) trait TextureObject {
+                 at: Some(at),
+             }) = &image._under
+             {
+-                return crate::coherence::Range::of_block(&block.memory, *at, image.bytes, atom);
++                let range =
++                    crate::coherence::Range::of_block(&block.memory, *at, image.bytes, atom)?;
++                return Some((block, range));
+             }
+         }
+         None
+     }
+ 
++    /// The Shared memory range of this texture ([`Self::shared_block_range`]).
++    fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
++        self.shared_block_range(atom).map(|(_, range)| range)
++    }
++
+     /// The block of the Shared memory a command that writes it writes: the Shared buffer's it
+     /// lies over ([`BufferObject::shared_block`]), or the Shared heap's its image is placed in
+     /// (`crate::CommandBuffer::wrote_block`).
