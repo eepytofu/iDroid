@@ -31,15 +31,28 @@ enum : uint64_t {
 // Deltas relative to base nice (0 on Android); host display/touch/audio stay at -8.
 inline constexpr int kNiceRealtime = -6, kNiceUserInteractive = -4, kNiceUserInitiated = -2;
 inline constexpr int kNiceDefault = 0, kNiceUtility = 2, kNiceBackground = 6;
+inline constexpr int kGuestNiceFloor = -7;
 inline constexpr int kMinRelpri = -15, kDarwinEinval = 22;
 inline constexpr int32_t kPolicyDarwinBg = 0x1000, kKernSuccess = 0, kKernInvalidArgument = 4;
 
 enum class PolicyOp : uint8_t { kNoop = 0, kSetRealtime, kResetStandard, kSetFixed, kSetQos, kSetBackground };
 struct PolicyAction { int32_t kr = kKernSuccess; PolicyOp op = PolicyOp::kNoop; uint32_t value = 0; };
 struct DecodedPriority { uint32_t qos = 0, override_qos = 0; int relpri = 0; bool relpri_valid = false, has_override_bits = false; };
+struct WorkqRequestQos { uint32_t upcall_qos = kQosDefault, sched_qos = kQosDefault; };
 struct SetSelfAction { int err = 0; uint32_t qos = 0; bool update_qos = false, clear_rt = false, opt_out_qos = false; };
 
 constexpr int clamp_nice(int v) { return v < -20 ? -20 : (v > 19 ? 19 : v); }
+// Keep guest boosts strictly behind host display/touch/audio (-8) even when base_nice < 0;
+// when base_nice is already at or below kGuestNiceFloor, cap boosts at base_nice so higher
+// QoS never goes below default while positive demotions still raise nice.
+constexpr int target_nice(int base_nice, int min_nice, int delta) {
+  const int base = clamp_nice(base_nice);
+  int target = clamp_nice(base + delta);
+  const int floor = base < kGuestNiceFloor ? base : kGuestNiceFloor;
+  if (target < floor) target = floor;
+  if (target < min_nice) target = min_nice;
+  return clamp_nice(target);
+}
 constexpr int nice_for_qos(uint32_t qos) {
   return qos == kQosMaintenance || qos == kQosBackground ? kNiceBackground
          : qos == kQosUtility ? kNiceUtility
@@ -86,6 +99,12 @@ inline DecodedPriority decode_pthread_priority(uint64_t pp) {
     }
   }
   return out;
+}
+
+inline WorkqRequestQos decode_workq_request_qos(uint64_t pp) {
+  const DecodedPriority d = decode_pthread_priority(pp);
+  const uint32_t base = d.qos ? d.qos : kQosDefault;
+  return {base, d.override_qos > base ? d.override_qos : base};
 }
 
 inline SetSelfAction decode_bsdthread_set_self(uint64_t priority, uint64_t flags) {

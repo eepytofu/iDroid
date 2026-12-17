@@ -44,8 +44,7 @@ int32_t self_tid() { return static_cast<int32_t>(syscall(SYS_gettid)); }
 
 void apply_nice_tid(int32_t tid, int32_t* cached, int delta) {
   if (!g_nice_usable) return;
-  int target = qos_nice::clamp_nice(g_base_nice + delta);
-  if (target < g_min_nice) target = g_min_nice;
+  const int target = qos_nice::target_nice(g_base_nice, g_min_nice, delta);
   const int eff = target - g_base_nice;
   if (cached && __atomic_load_n(cached, __ATOMIC_RELAXED) == eff) return;
   const int saved = errno;
@@ -154,12 +153,13 @@ void* host_thread_main(void* arg) {
   delete static_cast<Start*>(arg);
   ThreadHost* th = thread_prepare();
   guest_signals_set_mask(th, s.sigmask);
+  // Reset any creator-inherited niceness (-4/-6/+6) before publishing the thread port so a
+  // concurrent task_threads + thread_policy_set cannot be overwritten by startup init; a
+  // workqueue worker sets niceness as it takes its work.
+  if (!s.worker) qos_nice_apply(s.initial_qos);
   __atomic_store_n(&th->thread_port_key, s.port_key, __ATOMIC_RELEASE);
   __atomic_store_n(&th->thread_port, s.port, __ATOMIC_RELEASE);
   ILOG(kTrap, "  thread port %#x is host tid %d", s.port, th->host_tid);
-  // Reset any creator-inherited niceness (-4/-6/+6): a plain thread starts at base nice,
-  // or its explicit PTHREAD_START_QOSCLASS; a worker sets niceness as it takes its work.
-  if (!s.worker) qos_nice_apply(s.initial_qos);
   if (s.worker) {
     t_worker = s.worker;
     // A new workqueue thread: build its upcall here, where waiting is allowed.
@@ -193,8 +193,9 @@ constexpr uint64_t kWqStackSize = 512 * 1024;
 constexpr uint64_t kPthreadTOffset = 12 * 1024;
 
 struct Request {
-  uint32_t upcall_flags;  // priority and overcommit bits; KEVENT for event delivery
-  uint64_t wl_id = 0;     // WORKLOOP: the workloop to serve
+  uint32_t upcall_flags;   // base QoS for queue selection, overcommit, and KEVENT bits
+  uint32_t sched_qos = 0;  // effective scheduling QoS (max of base and override) for host nice
+  uint64_t wl_id = 0;      // WORKLOOP: the workloop to serve
 };
 constexpr uint32_t kFlagWorkloop = 0x00400000;  // WQ_FLAG_THREAD_WORKLOOP
 constexpr uint32_t kFlagKevent = 0x00080000;
@@ -269,16 +270,14 @@ bool is_constrained(const Request& rq) {
   return !(rq.upcall_flags & (0x00010000 /*OVERCOMMIT*/ | kFlagKevent | kFlagWorkloop | kFlagManager));
 }
 
-uint32_t upcall_from_priority(uint64_t pp) {
-  const auto dec = qos_nice::decode_pthread_priority(pp);
-  uint32_t qos = dec.qos ? dec.qos : qos_nice::kQosDefault;
-  if (dec.override_qos > qos) qos = dec.override_qos;
-  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (qos & 0xfff);
+Request request_from_priority(uint64_t pp) {
+  const auto q = qos_nice::decode_workq_request_qos(pp);
+  uint32_t f = 0x00040000 /*NEWSPI*/ | 0x00004000 /*PRIO_QOS*/ | (q.upcall_qos & 0xfff);
   if (pp & qos_nice::kPrioOvercommitFlag) f |= 0x00010000;  // OVERCOMMIT
   // The cooperative pool (Swift concurrency): the worker must come up marked as such,
   // or libdispatch drains the ordinary root queue of that QoS and the tasks never run.
   if (pp & qos_nice::kPrioCooperativeFlag) f |= 0x01000000;  // COOPERATIVE
-  return f;
+  return Request{f, q.sched_qos, 0};
 }
 
 // Registers for entering _pthread_wqthread on a worker's stack. For a KEVENT upcall the
@@ -355,8 +354,8 @@ bool wq_regs(const Worker& w, uint32_t flags, bool reuse, GuestRegs* out, uint64
   r.x18 = self + g_reg.tsd_offset;
   *out = r;
   // On the worker's own thread (fresh start or reuse): drop any previous item's RT/BG
-  // policy and apply the new request's QoS (the manager carries none: base niceness).
-  qos_nice_reset_worker((flags & 0x00004000 /*PRIO_QOS*/) ? (flags & 0xfff) : 0);
+  // policy and apply the request's effective scheduling QoS (the manager carries none).
+  qos_nice_reset_worker((flags & 0x00004000 /*PRIO_QOS*/) ? w.req.sched_qos : 0);
   return true;
 }
 
@@ -648,14 +647,14 @@ bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_threa
 void workloop_request(uint64_t id, int32_t qos) {
   // Called with the kevent lock held; one request per idle workloop (it is marked as
   // being served when a thread collects it).
-  const auto dec = qos_nice::decode_pthread_priority(static_cast<uint32_t>(qos));
-  uint32_t q = dec.qos ? dec.qos : qos_nice::kQosDefault;
-  if (dec.override_qos > q) q = dec.override_qos;
-  ILOG(kTrap, "  workq: workloop %#llx request qos %u", (unsigned long long)id, q);
+  const auto q = qos_nice::decode_workq_request_qos(static_cast<uint32_t>(qos));
+  ILOG(kTrap, "  workq: workloop %#llx request qos %u (sched %u)",
+       (unsigned long long)id, q.upcall_qos, q.sched_qos);
   WakeBatch batch;
   {
     Hold h(g_wq_lock);
-    Request rq{0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop, id};
+    Request rq{0x00040000 | 0x00004000 | q.upcall_qos | kFlagKevent | kFlagWorkloop,
+               q.sched_qos, id};
     start_worker(rq, &batch);
   }
   batch.flush();
@@ -699,9 +698,14 @@ void kevent_request(bool manager) {
   {
     Hold h(g_wq_lock);
     // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
-    start_worker(Request{manager ? (0x00040000 | kFlagKevent | kFlagManager)
-                                 : (0x00040000 | 0x00004000 | 4 | kFlagKevent)},
-                 &batch);
+    Request rq{};
+    if (manager) {
+      rq.upcall_flags = 0x00040000 | kFlagKevent | kFlagManager;
+    } else {
+      rq.upcall_flags = 0x00040000 | 0x00004000 | qos_nice::kQosDefault | kFlagKevent;
+      rq.sched_qos = qos_nice::kQosDefault;
+    }
+    start_worker(rq, &batch);
   }
   batch.flush();
 }
@@ -805,7 +809,7 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
     case 0x020:  // WQOPS_QUEUE_REQTHREADS(n = a[2], priority = a[3])
     case 0x030: {
       int n = static_cast<int>(a[2]);
-      Request rq{upcall_from_priority(a[3])};
+      Request rq = request_from_priority(a[3]);
       WakeBatch batch;
       {
         Hold h(g_wq_lock);

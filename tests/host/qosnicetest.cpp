@@ -109,6 +109,59 @@ int main() {
             qn::effective_nice_delta(qn::pack_state(qn::kQosUtility, false, false)) == 2,
         "state transitions cover RT/STANDARD/EXTENDED/DARWIN_BG restore and workqueue reuse");
 
+  // 5. Target nice clamping across non-negative and negative base_nice (-2, -4, -8, -10) and RLIMIT_NICE.
+  check(qn::target_nice(0, -20, qn::kNiceRealtime) == -6 &&
+            qn::target_nice(0, -20, qn::kNiceUserInteractive) == -4 &&
+            qn::target_nice(0, -20, qn::kNiceUserInitiated) == -2 &&
+            qn::target_nice(0, -20, qn::kNiceDefault) == 0 &&
+            qn::target_nice(0, -20, qn::kNiceUtility) == 2 &&
+            qn::target_nice(0, -20, qn::kNiceBackground) == 6 &&
+            qn::target_nice(0, -3, qn::kNiceRealtime) == -3 &&
+            qn::target_nice(0, -3, qn::kNiceUserInitiated) == -2 &&
+            qn::target_nice(-2, -20, qn::kNiceRealtime) == qn::kGuestNiceFloor &&
+            qn::target_nice(-2, -20, qn::kNiceUserInteractive) == -6 &&
+            qn::target_nice(-2, -20, qn::kNiceUserInitiated) == -4 &&
+            qn::target_nice(-2, -20, qn::kNiceDefault) == -2 &&
+            qn::target_nice(-2, -20, qn::kNiceUtility) == 0 &&
+            qn::target_nice(-2, -20, qn::kNiceBackground) == 4 &&
+            qn::target_nice(-4, -20, qn::kNiceRealtime) == qn::kGuestNiceFloor &&
+            qn::target_nice(-4, -20, qn::kNiceUserInteractive) == qn::kGuestNiceFloor &&
+            qn::target_nice(-4, -20, qn::kNiceUserInitiated) == -6 &&
+            qn::target_nice(-4, -20, qn::kNiceDefault) == -4 &&
+            qn::target_nice(-4, -20, qn::kNiceUtility) == -2 &&
+            qn::target_nice(-4, -20, qn::kNiceBackground) == 2 &&
+            qn::target_nice(-4, -5, qn::kNiceRealtime) == -5 &&
+            qn::target_nice(-8, -20, qn::kNiceRealtime) == -8 &&
+            qn::target_nice(-8, -20, qn::kNiceUserInteractive) == -8 &&
+            qn::target_nice(-8, -20, qn::kNiceUserInitiated) == -8 &&
+            qn::target_nice(-8, -20, qn::kNiceDefault) == -8 &&
+            qn::target_nice(-8, -20, qn::kNiceUtility) == -6 &&
+            qn::target_nice(-8, -20, qn::kNiceBackground) == -2 &&
+            qn::target_nice(-10, -20, qn::kNiceRealtime) == -10 &&
+            qn::target_nice(-10, -20, qn::kNiceDefault) == -10 &&
+            qn::target_nice(-10, -20, qn::kNiceUtility) == -8 &&
+            qn::target_nice(-10, -20, qn::kNiceBackground) == -4 &&
+            qn::target_nice(16, -20, qn::kNiceBackground) == 19 &&
+            qn::target_nice(16, -20, qn::kNiceRealtime) == 10,
+        "target_nice keeps guest boosts at/above -7 (or base_nice when <= -7) and preserves demotions");
+
+  // 6. Workqueue/workloop request QoS keeps base QoS for guest upcall while scheduling at override QoS.
+  const auto wq_up = qn::decode_workq_request_qos(make_pp(qn::kQosUtility, 0, qn::kPrioOvercommitFlag, qn::kQosUserInteractive));
+  const auto wq_lo = qn::decode_workq_request_qos(make_pp(qn::kQosUserInitiated, 0, 0, qn::kQosBackground));
+  const auto wq_def_ovr = qn::decode_workq_request_qos(make_pp(0, 0, 0, qn::kQosUserInteractive));
+  const auto wq_def = qn::decode_workq_request_qos(0);
+  const auto wq_bg = qn::decode_workq_request_qos(make_pp(qn::kQosBackground, 0));
+  const auto wq_sched = qn::decode_workq_request_qos(qn::kPrioSchedPriFlag | make_pp(qn::kQosUtility, 0, 0, qn::kQosUserInteractive));
+  check(wq_up.upcall_qos == qn::kQosUtility && wq_up.sched_qos == qn::kQosUserInteractive &&
+            qn::nice_for_qos(wq_up.upcall_qos) == qn::kNiceUtility &&
+            qn::nice_for_qos(wq_up.sched_qos) == qn::kNiceUserInteractive &&
+            wq_lo.upcall_qos == qn::kQosUserInitiated && wq_lo.sched_qos == qn::kQosUserInitiated &&
+            wq_def_ovr.upcall_qos == qn::kQosDefault && wq_def_ovr.sched_qos == qn::kQosUserInteractive &&
+            wq_def.upcall_qos == qn::kQosDefault && wq_def.sched_qos == qn::kQosDefault &&
+            wq_bg.upcall_qos == qn::kQosBackground && wq_bg.sched_qos == qn::kQosBackground &&
+            wq_sched.upcall_qos == qn::kQosDefault && wq_sched.sched_qos == qn::kQosDefault,
+        "decode_workq_request_qos keeps base QoS for upcall queue selection and uses override for host nice");
+
   printf("qosnicetest: %s\n", failures ? "FAIL" : "PASS");
   return failures ? 1 : 0;
 }
