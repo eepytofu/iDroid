@@ -1,0 +1,967 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 15:19:18 +0000
+Subject: [PATCH] Runtime: track heap texture shadows per overlapping placement
+
+Cross-pass shadow subresource reuse previously rejected every linked heap
+texture in TextureObject::shadow_trackable() and called
+Building::shadow_invalidate_all() on any linked heap write or draw alias
+move. On GPUs without VK_EXT_attachment_feedback_loop_layout, heap-backed
+mipmap downsample chains (such as Core Animation blur pyramids placed in a
+recycled MTLHeap) lost all cross-pass shadow reuse whenever an older
+makeAliasable placement remained retained or an unrelated range of any heap
+was written.
+
+Track heap shadow invalidation per overlapping image hazard_id instead:
+- Carry each heap texture's image hazard_id on Moved and texture Links
+  (retaining HeapId on Placement and dropping Placement before recycling the
+  texture id), expose underlying heap-buffer placements from buffer-backed
+  textures, and allow Under::Heap images in TextureObject::shadow_trackable().
+- Invalidate only linked overlapping texture hazard_ids on heap writes (and
+  the written texture itself when not yet State::Fresh in Marks, where a
+  transition from VK_IMAGE_LAYOUT_UNDEFINED discards the whole image).
+- Exclude attachments that overlap another attachment or resolve placement in
+  the same render pass, keep intra-pass Held conservatism on draw_aliases()
+  moves without wiping unrelated cross-pass shadows, and invalidate shadows on
+  post-copy written heap placements, visibility result buffers, and segment
+  end over-buffer write-backs.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/alias.rs      |  90 +++++++-
+ crates/metal2vulkan-runtime/src/command.rs    |  59 ++----
+ crates/metal2vulkan-runtime/src/encoder.rs    |   5 +
+ crates/metal2vulkan-runtime/src/hazard.rs     |  78 ++++---
+ .../src/render_encoder.rs                     |  54 ++++-
+ crates/metal2vulkan-runtime/src/shadow.rs     |  63 ++++++
+ .../metal2vulkan-runtime/src/tests/shadow.rs  | 196 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  31 ++-
+ 8 files changed, 484 insertions(+), 92 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
+index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e094128cf6e06 100644
+--- a/crates/metal2vulkan-runtime/src/alias.rs
++++ b/crates/metal2vulkan-runtime/src/alias.rs
+@@ -61,7 +61,7 @@ use crate::command::DeviceLoss;
+ use crate::counters::Metric;
+ use crate::device::{lock, Core};
+ use crate::error::Error;
+-use crate::hazard::{Access, HeapId};
++use crate::hazard::{Access, HeapId, HeapPlaces};
+ use crate::memory::BlockId;
+ use crate::record::{end_own, memory_barrier, next_own, Reach, Recorder};
+ use ash::vk;
+@@ -112,6 +112,9 @@ impl Homed {
+ /// whose image is at home in the general layout where it takes the input attachment usage.
+ #[derive(Clone, Copy)]
+ pub(crate) struct Moved {
++    /// The texture's image hazard id (`TextureObject::hazard_id`), for targeted cross-pass shadow
++    /// invalidation when an overlapping placement writes or the image moves from undefined.
++    pub(crate) hazard: u32,
+     pub(crate) own: Homed,
+     pub(crate) plane: Option<Homed>,
+ }
+@@ -125,11 +128,12 @@ impl Moved {
+     }
+ }
+ 
+-/// A link to a placement whose bytes meet another's: the placement, held weakly, and its
+-/// staleness, which a write of the other sets.
++/// A link to a placement whose bytes meet another's: the placement, held weakly, its staleness,
++/// which a write of the other sets, and for a texture link its image hazard id.
+ struct Link {
+     place: Weak<Placement>,
+     stale: Arc<AtomicBool>,
++    hazard: u32,
+ }
+ 
+ /// A placement's links: to textures, which its writes make stale, and a texture's to buffers,
+@@ -202,7 +206,10 @@ impl Places {
+ 
+ /// A resource's bytes in its heap: a heap texture's or a heap buffer's.
+ pub(crate) struct Placement {
+-    heap: Arc<HeapId>,
++    /// Held so the heap's [`HeapId`] stays live in [`crate::hazard::HeapIds`] while any segment or
++    /// resource retains this placement (`None` only in `Core`-free unit tests).
++    _owner: Option<Arc<HeapId>>,
++    heap: Arc<HeapPlaces>,
+     /// A texture's image; `None` for a buffer.
+     moved: Option<Moved>,
+     /// The placements of its heap whose bytes meet its, a buffer's textures alone, changed under
+@@ -232,8 +239,29 @@ impl Placement {
+         start: u64,
+         end: u64,
+         moved: Option<Moved>,
++    ) -> Arc<Placement> {
++        Self::placed(Some(Arc::clone(heap)), heap.places(), start, end, moved)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn new_for_test(
++        places: &Arc<HeapPlaces>,
++        start: u64,
++        end: u64,
++        moved: Option<Moved>,
++    ) -> Arc<Placement> {
++        Self::placed(None, places, start, end, moved)
++    }
++
++    fn placed(
++        owner: Option<Arc<HeapId>>,
++        heap: &Arc<HeapPlaces>,
++        start: u64,
++        end: u64,
++        moved: Option<Moved>,
+     ) -> Arc<Placement> {
+         let place = Arc::new(Placement {
++            _owner: owner,
+             heap: Arc::clone(heap),
+             moved,
+             links: Mutex::new(Links::default()),
+@@ -242,6 +270,7 @@ impl Placement {
+             unmoved: AtomicBool::new(false),
+         });
+         let texture = moved.is_some();
++        let hazard = moved.map_or(0, |moved| moved.hazard);
+         let mut places = lock(heap.places());
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         {
+@@ -261,6 +290,7 @@ impl Placement {
+             let link = Link {
+                 place: Arc::downgrade(&place),
+                 stale: Arc::clone(&place.stale),
++                hazard,
+             };
+             theirs.push(link, texture);
+             if !other.linked.swap(true, Relaxed) {
+@@ -269,6 +299,7 @@ impl Placement {
+             let link = Link {
+                 place: Arc::downgrade(other),
+                 stale: Arc::clone(&other.stale),
++                hazard: other.moved.map_or(0, |moved| moved.hazard),
+             };
+             links.push(link, other.moved.is_some());
+         }
+@@ -301,6 +332,28 @@ impl Placement {
+         self.linked.load(Relaxed)
+     }
+ 
++    /// Whether its bytes in the heap meet those of another live heap texture whose image hazard id
++    /// is `hazard`.
++    pub(crate) fn overlaps_texture(&self, hazard: u32) -> bool {
++        if !self.linked() {
++            return false;
++        }
++        lock(&self.links)
++            .textures
++            .iter()
++            .any(|link| link.hazard == hazard)
++    }
++
++    /// Invalidates in `shadows` every overlapping heap texture linked to this placement.
++    pub(crate) fn invalidate_linked_shadows(&self, shadows: &mut crate::shadow::Clean) {
++        if !self.linked() || shadows.is_empty() {
++            return;
++        }
++        for link in &lock(&self.links).textures {
++            shadows.invalidate_image(link.hazard);
++        }
++    }
++
+     /// A texture that is stale, as the submit thread has staged the segments: its next write
+     /// moves it, whether or not a link is left.
+     fn owes_move(&self) -> bool {
+@@ -458,6 +511,33 @@ impl Marks {
+             .any(|(place, _)| lock(&place.links).all().any(read_here))
+     }
+ 
++    /// Invalidates in `shadows` every heap texture whose bytes a write in `uses` may change or
++    /// discard: each overlapping texture linked to a written placement, and any written texture
++    /// placement not yet [`State::Fresh`] in this command buffer (whose write may move its whole
++    /// image from `VK_IMAGE_LAYOUT_UNDEFINED`).
++    pub(crate) fn invalidate_shadows(
++        &self,
++        uses: &[(&Arc<Placement>, Access)],
++        shadows: &mut crate::shadow::Clean,
++    ) {
++        if shadows.is_empty() {
++            return;
++        }
++        for &(place, access) in uses {
++            if !access.writes() {
++                continue;
++            }
++            for link in &lock(&place.links).textures {
++                shadows.invalidate_image(link.hazard);
++            }
++            if self.state(place) != State::Fresh {
++                if let Some(moved) = place.moved {
++                    shadows.invalidate_image(moved.hazard);
++                }
++            }
++        }
++    }
++
+     /// The command's uses `uses` in segment `segment` (from 0), whose part is `part`: the checks
+     /// it adds there and its writes, its marks, and the moves it records in place before it, a
+     /// texture's once.
+@@ -680,7 +760,7 @@ pub(crate) fn unmoved(core: &Core, block: BlockId) -> Vec<Arc<Placement>> {
+     }
+     let mut unmoved = Vec::new();
+     for heap in core.heap_ids.heaps_in(block) {
+-        let places = lock(heap.places());
++        let places = lock(heap.places().places());
+         unmoved.extend(places.unmoved.iter().filter_map(Weak::upgrade));
+     }
+     unmoved
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5475a0a05 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -387,9 +387,9 @@ pub(crate) struct Building {
+     /// What its commands did to the heap placements with links they touched (`crate::alias`),
+     /// from the first such touch.
+     marks: Option<Box<Marks>>,
+-    /// Subresources of non-aliased, non-buffer textures whose shadow image is known to match the
++    /// Subresources of shadow-trackable textures whose shadow image is known to match the
+     /// attachment image at this point in the command buffer, keyed by `hazard_id`.
+-    shadow_clean: Vec<(u32, Vec<crate::shadow::Area>)>,
++    shadow_clean: crate::shadow::Clean,
+ }
+ 
+ /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
+@@ -721,7 +721,7 @@ impl CommandBuffer {
+                         tally: Tally::default(),
+                         presents: Vec::new(),
+                         marks: None,
+-                        shadow_clean: Vec::new(),
++                        shadow_clean: crate::shadow::Clean::default(),
+                     })),
+                     ended: None,
+                     times: Times::default(),
+@@ -1653,6 +1653,7 @@ impl Building {
+                 // The images commands wrote go back to their buffers first (`crate::over`).
+                 let back = self.last().overs.end();
+                 if !back.is_empty() {
++                    self.shadow_invalidate_all();
+                     // SAFETY: the command buffer records outside any render pass and keeps each
+                     // texture, which holds its buffer, until it retires; each image is in its
+                     // home layout between commands.
+@@ -1919,9 +1920,6 @@ impl Building {
+         uses: &[(&Arc<Placement>, Access)],
+         rendering: bool,
+     ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
+-        if uses.iter().any(|(_, access)| access.writes()) {
+-            self.shadow_invalidate_all();
+-        }
+         if !rendering && !self.last().signals.is_empty() {
+             self.split()?;
+         }
+@@ -1936,6 +1934,7 @@ impl Building {
+             .aliased
+             .get_or_insert_with(Box::default);
+         let marks = self.marks.get_or_insert_with(Box::default);
++        marks.invalidate_shadows(uses, &mut self.shadow_clean);
+         Ok(marks.used(uses, segment, part))
+     }
+ 
+@@ -2761,9 +2760,7 @@ impl Building {
+         if copies.is_empty() {
+             return Ok(());
+         }
+-        if !copies.into.is_empty() {
+-            self.shadow_invalidate_all();
+-        }
++        self.shadow_invalidate_all();
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         // SAFETY: the command buffer records outside any render pass and keeps each texture,
+@@ -2845,10 +2842,7 @@ impl Building {
+     /// Clean shadow subresources known to match the attachment image of `hazard` at this point in
+     /// the command buffer.
+     pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
+-        self.shadow_clean
+-            .iter()
+-            .find(|(id, _)| *id == hazard)
+-            .map_or(&[], |(_, areas)| areas.as_slice())
++        self.shadow_clean.for_image(hazard)
+     }
+ 
+     /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
+@@ -2858,33 +2852,23 @@ impl Building {
+         hazard: u32,
+         areas: impl IntoIterator<Item = crate::shadow::Area>,
+     ) {
+-        let mut iter = areas.into_iter().filter(|area| !area.is_empty()).peekable();
+-        if iter.peek().is_none() {
+-            return;
+-        }
+-        let list = if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+-            &mut self.shadow_clean[pos].1
+-        } else {
+-            if self.shadow_clean.len() == 32 {
+-                self.shadow_clean.remove(0);
+-            }
+-            self.shadow_clean.push((hazard, Vec::new()));
+-            &mut self.shadow_clean.last_mut().expect("just pushed").1
+-        };
+-        for area in iter {
+-            crate::shadow::keep(list, area);
+-        }
++        self.shadow_clean.record(hazard, areas);
+     }
+ 
+     /// Invalidates all tracked cross-pass shadow state (e.g. after an event wait or unbound write).
+     pub(crate) fn shadow_invalidate_all(&mut self) {
+-        self.shadow_clean.clear();
++        self.shadow_clean.invalidate_all();
+     }
+ 
+     /// Invalidates all tracked shadow subresources for image `hazard`.
+     pub(crate) fn shadow_invalidate_image(&mut self, hazard: u32) {
+-        if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+-            self.shadow_clean.swap_remove(pos);
++        self.shadow_clean.invalidate_image(hazard);
++    }
++
++    /// Invalidates tracked shadow subresources for every heap texture overlapping `place`.
++    pub(crate) fn shadow_invalidate_placement(&mut self, place: Option<&Arc<Placement>>) {
++        if let Some(place) = place {
++            place.invalidate_linked_shadows(&mut self.shadow_clean);
+         }
+     }
+ 
+@@ -2895,15 +2879,8 @@ impl Building {
+         level: u32,
+         layers: [u32; 2],
+     ) {
+-        if let Some(pos) = self.shadow_clean.iter().position(|(id, _)| *id == hazard) {
+-            let areas = &mut self.shadow_clean[pos].1;
+-            areas.retain(|area| {
+-                area.level != level || area.layers[1] <= layers[0] || layers[1] <= area.layers[0]
+-            });
+-            if areas.is_empty() {
+-                self.shadow_clean.swap_remove(pos);
+-            }
+-        }
++        self.shadow_clean
++            .invalidate_subresource(hazard, level, layers);
+     }
+ 
+     /// A command writes `texture`: invalidates any cross-pass shadow state for its image and,
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 9758b4f9402af9e72035019035c1a4826e455a70..aad4cadefc4ef2885fd1798528934f6257d66cf5 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1706,6 +1706,11 @@ impl ComputeCommandEncoder {
+                         building.shadow_invalidate_image(texture.hazard_id());
+                     }
+                 }
++                for &(id, access, ref texture, ..) in &self.declared {
++                    if access.writes() && texture.is_some() {
++                        building.shadow_invalidate_image(id[0]);
++                    }
++                }
+             }
+             let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
+             let written = accesses.overs(interface, true, true);
+diff --git a/crates/metal2vulkan-runtime/src/hazard.rs b/crates/metal2vulkan-runtime/src/hazard.rs
+index a140f044a0fd5ef9f012984f0aa055b5bb90a3f3..ca2af538bc6a47dc61cf82b3278288f782315c90 100644
+--- a/crates/metal2vulkan-runtime/src/hazard.rs
++++ b/crates/metal2vulkan-runtime/src/hazard.rs
+@@ -226,6 +226,46 @@ impl Ids {
+     }
+ }
+ 
++/// Device-wide counts of linked and unmoved heap placements (`crate::alias`).
++#[derive(Default)]
++pub(crate) struct HeapCounts {
++    linked: AtomicUsize,
++    unmoved: AtomicUsize,
++}
++
++/// A heap's live placements and the device-wide counters they adjust (`crate::alias`).
++pub(crate) struct HeapPlaces {
++    counts: Arc<HeapCounts>,
++    places: Mutex<Places>,
++}
++
++impl HeapPlaces {
++    pub(crate) fn new(counts: &Arc<HeapCounts>) -> Arc<HeapPlaces> {
++        Arc::new(HeapPlaces {
++            counts: Arc::clone(counts),
++            places: Mutex::new(Places::default()),
++        })
++    }
++
++    pub(crate) fn places(&self) -> &Mutex<Places> {
++        &self.places
++    }
++
++    pub(crate) fn linked(&self, gained: bool) {
++        match gained {
++            true => self.counts.linked.fetch_add(1, Relaxed),
++            false => self.counts.linked.fetch_sub(1, Relaxed),
++        };
++    }
++
++    pub(crate) fn unmoved(&self, gained: bool) {
++        match gained {
++            true => self.counts.unmoved.fetch_add(1, Relaxed),
++            false => self.counts.unmoved.fetch_sub(1, Relaxed),
++        };
++    }
++}
++
+ /// A heap's id in the hazard sets, which every resource placed in the heap takes there in place
+ /// of its own: Metal tracks a heap's resources as one ("tracking is done at the granularity of the
+ /// heap", `MTLHeap.h`'s `hazardTrackingMode`), so a write through any of them orders every later
+@@ -235,7 +275,7 @@ pub(crate) struct HeapId {
+     core: Arc<Core>,
+     id: u32,
+     /// Its resources' live placements, whose bytes meeting link them (`crate::alias`).
+-    places: Mutex<Places>,
++    places: Arc<HeapPlaces>,
+ }
+ 
+ impl HeapId {
+@@ -245,7 +285,7 @@ impl HeapId {
+         Arc::new(HeapId {
+             core: Arc::clone(core),
+             id: core.ids.take(),
+-            places: Mutex::new(Places::default()),
++            places: HeapPlaces::new(&core.heap_ids.counts),
+         })
+     }
+ 
+@@ -255,28 +295,9 @@ impl HeapId {
+     }
+ 
+     /// Its resources' placements.
+-    pub(crate) fn places(&self) -> &Mutex<Places> {
++    pub(crate) fn places(&self) -> &Arc<HeapPlaces> {
+         &self.places
+     }
+-
+-    /// A placement of the heap began to take part (`gained`) or ceased to (`crate::alias`).
+-    pub(crate) fn linked(&self, gained: bool) {
+-        let linked = &self.core.heap_ids.linked;
+-        match gained {
+-            true => linked.fetch_add(1, Relaxed),
+-            false => linked.fetch_sub(1, Relaxed),
+-        };
+-    }
+-
+-    /// A texture of the heap was placed unmoved (`gained`), or moved or was released unmoved
+-    /// (`crate::alias`).
+-    pub(crate) fn unmoved(&self, gained: bool) {
+-        let unmoved = &self.core.heap_ids.unmoved;
+-        match gained {
+-            true => unmoved.fetch_add(1, Relaxed),
+-            false => unmoved.fetch_sub(1, Relaxed),
+-        };
+-    }
+ }
+ 
+ impl Drop for HeapId {
+@@ -292,12 +313,7 @@ impl Drop for HeapId {
+ #[derive(Default)]
+ pub(crate) struct HeapIds {
+     state: Mutex<HeapIdState>,
+-    /// The device's heap placements that take part (`crate::alias`): while none does, a command's
+-    /// uses look at no placement.
+-    linked: AtomicUsize,
+-    /// The device's unmoved heap textures (`crate::alias`): while none is, a `useHeap:` looks at no
+-    /// heap.
+-    unmoved: AtomicUsize,
++    counts: Arc<HeapCounts>,
+ }
+ 
+ #[derive(Default)]
+@@ -312,12 +328,12 @@ const HEAP_IDS_PRUNE: usize = 64;
+ impl HeapIds {
+     /// Whether a heap placement of the device has links.
+     pub(crate) fn any_linked(&self) -> bool {
+-        self.linked.load(Relaxed) != 0
++        self.counts.linked.load(Relaxed) != 0
+     }
+ 
+     /// Whether a heap texture of the device is unmoved.
+     pub(crate) fn any_unmoved(&self) -> bool {
+-        self.unmoved.load(Relaxed) != 0
++        self.counts.unmoved.load(Relaxed) != 0
+     }
+ 
+     /// The live heaps in `block`.
+@@ -342,7 +358,7 @@ impl HeapIds {
+         let id = Arc::new(HeapId {
+             core: Arc::clone(core),
+             id: core.ids.take(),
+-            places: Mutex::new(Places::default()),
++            places: HeapPlaces::new(&self.counts),
+         });
+         state.heaps.insert((block, offset), Arc::downgrade(&id));
+         id
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c5933b8e4b5c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -329,8 +329,8 @@ struct Shadowed {
+     /// attachment's format, so that a clear of the shadow with it writes the texels the pass's
+     /// clear wrote (`crate::shadow`); `None` elsewhere.
+     cleared: Option<vk::ClearColorValue>,
+-    /// The pass resolves into the image: each end of its rendering may write it other than as
+-    /// its attachment.
++    /// The pass resolves into the image, or another attachment of the pass overlaps its heap
++    /// bytes: draws or rendering ends may write it other than as its own attachment.
+     resolved: bool,
+     /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
+     /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
+@@ -3006,6 +3006,7 @@ impl RenderCommandEncoder {
+             false,
+         );
+         building.wrote_managed(&**buffer);
++        building.shadow_invalidate_placement(buffer.object().placement());
+         if buffer.is_shared() {
+             building.wrote_host();
+         }
+@@ -3545,8 +3546,24 @@ impl RenderCommandEncoder {
+                         .expect("an attachment a draw reads is one of its pass's");
+                     let a = &target.attachment;
+                     let same = texture.shadow_format() == Some(a.format);
+-                    let resolved = self.pass.resolving
+-                        && (self.pass.resolves()).any(|r| r.attachment.image == a.image);
++                    let aliased =
++                        (TextureObject::object(&target.texture).placement()).is_some_and(|place| {
++                            (self.pass.targets().map(|t| &t.texture))
++                                .chain(
++                                    self.pass
++                                        .resolving
++                                        .then(|| self.pass.resolves().map(|r| &r.texture))
++                                        .into_iter()
++                                        .flatten(),
++                                )
++                                .filter_map(|other| TextureObject::object(other).placement())
++                                .any(|other| {
++                                    !Arc::ptr_eq(place, other) && other.overlaps_texture(hazard)
++                                })
++                        });
++                    let resolved = (self.pass.resolving
++                        && (self.pass.resolves()).any(|r| r.attachment.image == a.image))
++                        || aliased;
+                     let trackable = texture.shadow_trackable() && !resolved;
+                     let held = if trackable {
+                         let building = (self.building.as_deref()).expect(
+@@ -4985,11 +5002,28 @@ impl RenderCommandEncoder {
+             {
+                 building.shadow_invalidate_all();
+             } else if let Some(state) = &self.pipeline {
+-                for &(table, slot, access) in &state.inner.compiled.draws.textures {
++                let draws = &state.inner.compiled.draws;
++                for &(table, slot, access) in &draws.textures {
+                     if access.writes() {
+                         if let Some(texture) = self.tables[table].texture(slot) {
+                             building.shadow_invalidate_image(texture.hazard_id());
++                            building.shadow_invalidate_placement(texture.placement());
++                        }
++                    }
++                }
++                for &(table, slot, access) in &draws.buffers {
++                    if access.writes() {
++                        if let Some(buffer) = self.tables[table].buffer(slot) {
++                            building.shadow_invalidate_placement(buffer.placement());
++                        }
++                    }
++                }
++                for (id, access, texture, _, place) in &self.declared.each {
++                    if access.writes() {
++                        if texture.is_some() {
++                            building.shadow_invalidate_image(id[0]);
+                         }
++                        building.shadow_invalidate_placement(place.as_ref());
+                     }
+                 }
+             }
+@@ -6178,7 +6212,9 @@ impl RenderCommandEncoder {
+         if moves.is_empty() {
+             return Ok(());
+         }
+-        self.shadows_written();
++        for shadowed in &mut self.shadowed {
++            shadowed.held.written();
++        }
+         self.interrupt(false, |building, core| {
+             let command = building.current_command()?;
+             // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
+@@ -6708,7 +6744,11 @@ impl RenderCommandEncoder {
+             building.unseen.memory();
+             return;
+         }
+-        let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
++        let resolves = pass
++            .resolving
++            .then(|| pass.resolves())
++            .into_iter()
++            .flatten();
+         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
+             match texture.bytes_alone() {
+                 Some(placed) => building.unseen.texture(texture.hazard_id(), placed),
+diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
+index da5f194f5e077414e904b4349ea6722a48fde49b..0e3e194790219e29762da8ba517ef4db2ce7c3e3 100644
+--- a/crates/metal2vulkan-runtime/src/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/shadow.rs
+@@ -489,3 +489,66 @@ fn add(areas: &mut Vec<Area>, area: Area) {
+         false => areas.push(area),
+     }
+ }
++
++const CLEAN_IMAGES: usize = 32;
++
++/// Clean shadow subresources known to match their attachment images at the current point in a
++/// command buffer, keyed by image `hazard_id`.
++#[derive(Default)]
++pub(crate) struct Clean {
++    images: Vec<(u32, Vec<Area>)>,
++}
++
++impl Clean {
++    pub(crate) fn is_empty(&self) -> bool {
++        self.images.is_empty()
++    }
++
++    pub(crate) fn for_image(&self, hazard: u32) -> &[Area] {
++        self.images
++            .iter()
++            .find(|(id, _)| *id == hazard)
++            .map_or(&[], |(_, areas)| areas.as_slice())
++    }
++
++    pub(crate) fn record(&mut self, hazard: u32, areas: impl IntoIterator<Item = Area>) {
++        let mut iter = areas.into_iter().filter(|area| !area.is_empty()).peekable();
++        if iter.peek().is_none() {
++            return;
++        }
++        let list = if let Some(pos) = self.images.iter().position(|(id, _)| *id == hazard) {
++            &mut self.images[pos].1
++        } else {
++            if self.images.len() == CLEAN_IMAGES {
++                self.images.remove(0);
++            }
++            self.images.push((hazard, Vec::new()));
++            &mut self.images.last_mut().expect("just pushed").1
++        };
++        for area in iter {
++            keep(list, area);
++        }
++    }
++
++    pub(crate) fn invalidate_all(&mut self) {
++        self.images.clear();
++    }
++
++    pub(crate) fn invalidate_image(&mut self, hazard: u32) {
++        if let Some(pos) = self.images.iter().position(|(id, _)| *id == hazard) {
++            self.images.swap_remove(pos);
++        }
++    }
++
++    pub(crate) fn invalidate_subresource(&mut self, hazard: u32, level: u32, layers: [u32; 2]) {
++        if let Some(pos) = self.images.iter().position(|(id, _)| *id == hazard) {
++            let areas = &mut self.images[pos].1;
++            areas.retain(|area| {
++                area.level != level || area.layers[1] <= layers[0] || layers[1] <= area.layers[0]
++            });
++            if areas.is_empty() {
++                self.images.swap_remove(pos);
++            }
++        }
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..ee3ea3a39c6337ba052c6e9d60e3591e5de8fcc8 100644
+--- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
++++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
+@@ -26,9 +26,13 @@
+ //! - A draw's copies come at the pass's first, after a barrier, or beyond what the shadow holds.
+ //! - The copies' bytes part by read and by moment, each summing to all of them.
+ 
++use crate::alias::{self, Aliased, Homed, Marks, Moved, Placement};
++use crate::hazard::{Access, HeapCounts, HeapPlaces};
+ use crate::shadow::{
+-    clears, own_pixel, parted, ranges, whole, Area, Copied, Held, Moment, Planned,
++    clears, own_pixel, parted, ranges, whole, Area, Clean, Copied, Held, Moment, Planned,
+ };
++use ash::vk::{self, Handle};
++use std::sync::Arc;
+ 
+ /// An area of level 0, layer 0.
+ fn rect(x: [u32; 2], y: [u32; 2]) -> Area {
+@@ -692,3 +696,193 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
+         144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
+     );
+ }
++
++fn test_texture_placement(
++    heap: &Arc<HeapPlaces>,
++    range: std::ops::Range<u64>,
++    hazard: u32,
++) -> Arc<Placement> {
++    let moved = Moved {
++        hazard,
++        own: Homed {
++            image: vk::Image::from_raw(u64::from(hazard)),
++            home: vk::ImageLayout::GENERAL,
++            aspects: vk::ImageAspectFlags::COLOR,
++        },
++        plane: None,
++    };
++    Placement::new_for_test(heap, range.start, range.end, Some(moved))
++}
++
++fn test_buffer_placement(heap: &Arc<HeapPlaces>, range: std::ops::Range<u64>) -> Arc<Placement> {
++    Placement::new_for_test(heap, range.start, range.end, None)
++}
++
++fn apply_heap_uses(
++    marks: &mut Marks,
++    aliased: &mut Aliased,
++    clean: &mut Clean,
++    raw: &[(&Arc<Placement>, Access)],
++) {
++    let linked = alias::uses(raw.iter().map(|&(place, access)| (Some(place), access)));
++    if !linked.is_empty() {
++        marks.invalidate_shadows(&linked, clean);
++        marks.used(&linked, 0, aliased);
++    }
++}
++
++#[test]
++fn non_overlapping_heap_and_standalone_shadows_survive_heap_writes() {
++    let counts = Arc::new(HeapCounts::default());
++    let heap_a = HeapPlaces::new(&counts);
++    let heap_b = HeapPlaces::new(&counts);
++
++    let _blur_old = test_texture_placement(&heap_a, 0..256 * 1024, 10);
++    let blur = test_texture_placement(&heap_a, 0..256 * 1024, 11);
++    let _other_old = test_texture_placement(&heap_a, 256 * 1024..512 * 1024, 20);
++    let other = test_texture_placement(&heap_a, 256 * 1024..512 * 1024, 21);
++    let unlinked = test_texture_placement(&heap_a, 512 * 1024..768 * 1024, 22);
++    let _tex_under_buf = test_texture_placement(&heap_a, 768 * 1024..832 * 1024, 23);
++    let buf = test_buffer_placement(&heap_a, 768 * 1024..832 * 1024);
++    assert!(blur.linked() && !unlinked.linked() && buf.linked());
++
++    let _heap_b_old = test_texture_placement(&heap_b, 0..128 * 1024, 30);
++    let heap_b_tex = test_texture_placement(&heap_b, 0..128 * 1024, 31);
++    let standalone_id = 40;
++
++    let mut marks = Marks::default();
++    let mut aliased = Aliased::default();
++    let mut clean = Clean::default();
++
++    apply_heap_uses(
++        &mut marks,
++        &mut aliased,
++        &mut clean,
++        &[(&blur, Access::Write), (&heap_b_tex, Access::Write)],
++    );
++    clean.record(22, [rect([0, 64], [0, 64])]);
++    clean.record(23, [rect([0, 32], [0, 32])]);
++    clean.record(31, [rect([0, 64], [0, 64])]);
++    clean.record(standalone_id, [rect([0, 128], [0, 128])]);
++
++    let pyramid = whole(0, 5, 0, 1, [144, 144]);
++    let reads: Vec<(Area, bool)> = pyramid.iter().map(|&area| (area, false)).collect();
++
++    for level in 1..5u32 {
++        apply_heap_uses(
++            &mut marks,
++            &mut aliased,
++            &mut clean,
++            &[(&blur, Access::Write)],
++        );
++        clean.invalidate_subresource(11, level, [0, 1]);
++
++        let mut held = Held::seeded(clean.for_image(11));
++        let planned = held.plan(&reads);
++        let planned_levels: Vec<u32> = planned.iter().map(|c| c.area.level).collect();
++        if level == 1 {
++            assert_eq!(planned_levels, vec![0, 1, 2, 3, 4]);
++        } else {
++            assert_eq!(planned_levels, vec![level - 1, level]);
++        }
++        let copied = planned
++            .iter()
++            .map(|c| c.area)
++            .filter(|area| area.level != level);
++        clean.record(11, copied);
++
++        apply_heap_uses(
++            &mut marks,
++            &mut aliased,
++            &mut clean,
++            &[(&other, Access::Write), (&buf, Access::Write)],
++        );
++        assert!(clean.for_image(23).is_empty());
++        assert_eq!(clean.for_image(22), &[rect([0, 64], [0, 64])]);
++        assert_eq!(clean.for_image(31), &[rect([0, 64], [0, 64])]);
++        assert_eq!(clean.for_image(standalone_id), &[rect([0, 128], [0, 128])]);
++        assert!(!clean.for_image(11).is_empty());
++    }
++}
++
++#[test]
++fn overlapping_heap_writes_and_mid_command_buffer_aliases_invalidate_shadows_soundly() {
++    let counts = Arc::new(HeapCounts::default());
++    let heap = HeapPlaces::new(&counts);
++
++    // Start with three non-overlapping heap textures (`linked() == false`).
++    let t_left = test_texture_placement(&heap, 0..256 * 1024, 50);
++    let t_mid = test_texture_placement(&heap, 256 * 1024..512 * 1024, 51);
++    let t_right = test_texture_placement(&heap, 512 * 1024..768 * 1024, 52);
++    assert!(!t_left.linked() && !t_mid.linked() && !t_right.linked());
++
++    let mut marks = Marks::default();
++    let mut aliased = Aliased::default();
++    let mut clean = Clean::default();
++
++    let full = rect([0, 64], [0, 64]);
++    for id in [50, 51, 52, 99] {
++        clean.record(id, [full]);
++    }
++
++    // Mid-command-buffer `makeAliasable` + sub-allocation spanning the boundary of `t_left` and
++    // `t_mid` ([128k, 320k)), leaving `t_right` ([512k, 768k)) and standalone `99` untouched.
++    let bridge_alias = test_texture_placement(&heap, 128 * 1024..320 * 1024, 53);
++    assert!(t_left.linked() && t_mid.linked() && !t_right.linked());
++    assert!(bridge_alias.overlaps_texture(50) && bridge_alias.overlaps_texture(51));
++    assert!(!bridge_alias.overlaps_texture(52));
++
++    // Writing `bridge_alias` invalidates both overlapped textures (`50` and `51`) -> zero stale
++    // shadow reads when `t_left` or `t_mid` is sampled next, while `52` and `99` stay clean.
++    apply_heap_uses(
++        &mut marks,
++        &mut aliased,
++        &mut clean,
++        &[(&bridge_alias, Access::Write)],
++    );
++    assert!(clean.for_image(50).is_empty());
++    assert!(clean.for_image(51).is_empty());
++    assert_eq!(clean.for_image(52), &[full]);
++    assert_eq!(clean.for_image(99), &[full]);
++    assert_eq!(
++        plan(&mut Held::seeded(clean.for_image(50)), &[full]),
++        vec![full]
++    );
++
++    // Even if `t_left` had clean areas recorded before a post-alias write moves `t_left` from
++    // `VK_IMAGE_LAYOUT_UNDEFINED` (`State::Stale`), writing `t_left` discards its whole image first.
++    clean.record(50, [Area { level: 1, ..full }]);
++    apply_heap_uses(
++        &mut marks,
++        &mut aliased,
++        &mut clean,
++        &[(&t_left, Access::Write)],
++    );
++    assert!(clean.for_image(50).is_empty());
++
++    // Now `t_left` is `State::Fresh`; a heap buffer (or texture over a heap buffer exposing its
++    // buffer's placement) overlapping `t_left` reports `overlaps_texture(50)` for same-pass checks
++    // and invalidates `t_left` on direct placement or encoder writes without touching `52` or `99`.
++    clean.record(50, [full]);
++    let overlapping_buf = test_buffer_placement(&heap, 64 * 1024..96 * 1024);
++    assert!(!Arc::ptr_eq(&t_left, &overlapping_buf) && overlapping_buf.overlaps_texture(50));
++    assert!(!overlapping_buf.overlaps_texture(52));
++    overlapping_buf.invalidate_linked_shadows(&mut clean);
++    assert!(clean.for_image(50).is_empty());
++    assert_eq!(clean.for_image(52), &[full]);
++
++    clean.record(50, [full]);
++    apply_heap_uses(
++        &mut marks,
++        &mut aliased,
++        &mut clean,
++        &[(&overlapping_buf, Access::Write)],
++    );
++    assert!(clean.for_image(50).is_empty());
++    assert_eq!(clean.for_image(52), &[full]);
++    assert_eq!(clean.for_image(99), &[full]);
++
++    // Unbound/unknown-range writes (`invalidate_all`) wipe all remaining tracked shadows.
++    clean.invalidate_all();
++    assert!(clean.is_empty());
++}
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..1619bff068e32822af26c2bf08d1173018c258f2 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1502,6 +1502,9 @@ impl Drop for TextureInner {
+         if self.two_plane {
+             core.counters.fall(Gauge::TwoPlaneTextures);
+         }
++        // Drop any heap placement before recycling `self.id` so peer `Link { hazard }` entries are
++        // removed before another texture can take the same id.
++        drop(self.place.take());
+         // A view's id and image are its parent's, which it keeps.
+         if self.view.is_none() {
+             if let Some(named) =
+@@ -2546,8 +2549,19 @@ impl Device {
+         // use in the command stream moves it from undefined, after every command before it, and
+         // no upload does.
+         // A second plane lies past it in the range, and moves with it, to its own home layout.
++        struct TakenId<'a>(&'a Core, Option<u32>);
++        impl Drop for TakenId<'_> {
++            fn drop(&mut self) {
++                if let Some(id) = self.1 {
++                    self.0.ids.give_back(id);
++                }
++            }
++        }
++        let mut taken_id = TakenId(core, Some(core.ids.take()));
++        let hazard = taken_id.1.expect("id just taken");
+         let place = (heap_id.as_ref().zip(heap_at)).map(|(heap, at)| {
+             let moved = Moved {
++                hazard,
+                 own: Homed {
+                     image,
+                     home,
+@@ -2727,7 +2741,7 @@ impl Device {
+             unit: plan.unit,
+             index,
+             word,
+-            id: core.ids.take(),
++            id: taken_id.1.take().expect("id held until TextureInner"),
+             heap: heap_id,
+             place,
+             named,
+@@ -6720,9 +6734,12 @@ impl TextureInner {
+         }
+     }
+ 
+-    /// Its image's placement in its heap, where it was placed in one (`crate::alias`).
++    /// Its placement in its heap, where it or the buffer it lies over was placed in one
++    /// (`crate::alias`).
+     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
+-        self.place.as_ref()
++        self.place
++            .as_ref()
++            .or_else(|| self.named.as_ref()?.buffer.placement())
+     }
+ 
+     /// Its image: its own, or a view's parent's; `None` for a texture buffer.
+@@ -8973,11 +8990,11 @@ pub(crate) trait TextureObject {
+     }
+ 
+     /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
+-    /// texture: not aliased with any overlapping heap placement (`Placement::linked`) and not
+-    /// backed by a buffer.
++    /// texture: its bytes belong to its own image or a tracked heap placement (`Under::Heap`,
++    /// invalidated on overlapping heap writes or undefined layout moves in [`crate::alias`]),
++    /// never a buffer-backed texture or shared surface plane.
+     fn shadow_trackable(&self) -> bool {
+-        !self.object().place.as_ref().is_some_and(|p| p.linked())
+-            && self.backing() != TextureBacking::Buffer
++        self.bytes_alone().is_some()
+     }
+ 
+     /// Whether it reads through a swizzle other than each channel's own.
