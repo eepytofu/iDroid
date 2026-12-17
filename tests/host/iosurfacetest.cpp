@@ -26,7 +26,9 @@
 #include <utility>
 #include <vector>
 
+#include "../../gpu/host/surface_deferred.hpp"
 #include "../../kernel/gpu.h"
+#include "../../kernel/gpu_link.h"
 #include "../../kernel/iosurface.h"
 #include "../../kernel/ipc.h"
 #include "../../kernel/path.h"
@@ -113,7 +115,8 @@ bool surface_ram(int* fd, uint64_t* size) {
   return true;
 }
 bool surface_gone(uint32_t) { return true; }
-void surface_lock(uint32_t, bool) {}
+std::atomic<uint64_t> g_surface_lock_calls{0};
+void surface_lock(uint32_t, bool) { g_surface_lock_calls.fetch_add(1, std::memory_order_relaxed); }
 }  // namespace gpu
 }  // namespace idroid
 
@@ -1745,6 +1748,43 @@ int main() {
           const uint64_t rel_ram[6] = {ram_id};
           iosurface::trap(5, rel_kv);
           iosurface::trap(5, rel_ram);
+        }
+        // Dekker write-lock coordination: IOSurfaceLock(write) before pages_for_gpu sets
+        // kStWriteLocked in the state page (blocking deferral before pixels are touched),
+        // read-only lock leaves it clear, pages_for_gpu arms gpu::surface_lock, and release clears it.
+        {
+          void* ram_map = mmap(nullptr, kRamBytes, PROT_READ | PROT_WRITE, MAP_SHARED, ram_fd, 0);
+          std::vector<uint8_t> wl_made;
+          const bool ok_wl = ram_map != MAP_FAILED && iosurface::method(0, {}, "", &p, out, wl_made) == 0 &&
+                             wl_made.size() >= 0x28;
+          check(ok_wl, "create in-ram surface for Dekker write-lock check");
+          if (ok_wl) {
+            uint64_t wl_pix = 0, wl_alloc = 0, gpu_at = 0, gpu_len = 0;
+            uint32_t wl_id = 0;
+            memcpy(&wl_pix, wl_made.data() + 0x00, 8);
+            memcpy(&wl_id, wl_made.data() + 0x18, 4);
+            memcpy(&wl_alloc, wl_made.data() + 0x20, 8);
+            const auto* ram_bytes = static_cast<const volatile uint8_t*>(ram_map);
+            const uint64_t before_locks = gpu::g_surface_lock_calls.load(std::memory_order_relaxed);
+            const uint64_t ro_lock[6] = {wl_id, 1, 0};
+            const uint64_t rw_lock[6] = {wl_id, 0, 0};
+            const uint64_t rel_wl[6] = {wl_id};
+            check(iosurface::trap(2, ro_lock) == 0 &&
+                      !surface_ram_write_locked(reinterpret_cast<const volatile uint8_t*>(wl_pix - vm::kPage),
+                                                vm::kPage, vm::kPage, gpulink::kSurfaceWriteLockedBackOffset) &&
+                      gpu::g_surface_lock_calls.load(std::memory_order_relaxed) == before_locks,
+                  "read-only lock before pages_for_gpu leaves kStWriteLocked clear and skips gpu::surface_lock");
+            check(iosurface::trap(2, rw_lock) == 0 && iosurface::pages_for_gpu(wl_id, wl_pix, wl_alloc, &gpu_at, &gpu_len) &&
+                      surface_ram_write_locked(ram_bytes, gpu_at, kRamBytes, gpulink::kSurfaceWriteLockedBackOffset),
+                  "write lock before pages_for_gpu sets kStWriteLocked before pixels are touched");
+            check(iosurface::trap(2, rw_lock) == 0 &&
+                      gpu::g_surface_lock_calls.load(std::memory_order_relaxed) == before_locks + 1,
+                  "write lock after pages_for_gpu calls gpu::surface_lock");
+            iosurface::trap(5, rel_wl);
+            check(!surface_ram_write_locked(ram_bytes, gpu_at, kRamBytes, gpulink::kSurfaceWriteLockedBackOffset),
+                  "surface release hole-punch clears kStWriteLocked");
+          }
+          if (ram_map != MAP_FAILED) munmap(ram_map, kRamBytes);
         }
         gpu::g_ram_fd = -1;
         gpu::g_ram_size = 0;

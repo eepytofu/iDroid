@@ -17,6 +17,10 @@ namespace idroid::gpulink {
 inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
 inline constexpr uint32_t kStructMax = 64 * 1024;
+// Bytes before a surface's pixel range in surface RAM (kStatePage - 16) holding ikernel's
+// sticky write-lock flag, paired seq_cst with kStOnGpu so gpu-host never defers a surface
+// that took a CPU write lock before texture creation.
+inline constexpr uint64_t kSurfaceWriteLockedBackOffset = 16;
 
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).

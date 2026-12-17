@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "gpu.h"
+#include "gpu_link.h"
 #include "ipc.h"
 #include "log.h"
 #include "memobj.h"
@@ -46,9 +47,13 @@ constexpr uint64_t kState2 = 0x2000;        // the second shared block (timestam
 constexpr uint64_t kStRegistryId = 0x0, kStSeed = 0xc, kStUseCount = 0x18,
                    kStAttachSeed = 0x20, kStAttachSize = 0x28, kStDisplayable = 0x2d,
                    kStBulk = 0x34;  // the bulk attachments: kBulkAttachments bytes
-// ikernel's own word at the state page's end, which no client reads: nonzero once the GPU was
+// ikernel's own words at the state page's end, which no client reads: kStWriteLocked is set
+// before checking kStOnGpu on a CPU write lock (Dekker pair with pages_for_gpu and gpu-host
+// so a write-locked fresh surface is never deferred); kStOnGpu is nonzero once the GPU was
 // asked to work on the surface in place, so its CPU locks go to the GPU's host.
+constexpr uint64_t kStWriteLocked = kStatePage - gpulink::kSurfaceWriteLockedBackOffset;
 constexpr uint64_t kStOnGpu = kStatePage - 8;
+static_assert(kStWriteLocked + sizeof(uint32_t) <= kStOnGpu);
 
 struct Surface {
   bool used;
@@ -1262,6 +1267,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       uint64_t rid = 0x100001000ull + id;
       memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
       *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
+      word(l, kStWriteLocked)->store(0, std::memory_order_relaxed);
       word(l, kStSeed)->store(1);
       reply(p, id, l, struct_out);
       ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
@@ -1456,7 +1462,10 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       bool read_only = p[1] & 1;
       // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
       // is given, and what a CPU writes under it the GPU reads at its next use.
-      if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
+      if (index == 2) {
+        if (!read_only) word(l, kStWriteLocked)->store(1, std::memory_order_seq_cst);
+        if (word(l, kStOnGpu)->load(std::memory_order_seq_cst)) gpu::surface_lock(id, read_only);
+      }
       uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
@@ -1518,7 +1527,7 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
     if (!s || !s->in_ram) return false;
     s->on_gpu = true;
   }
-  word(l, kStOnGpu)->store(1);
+  word(l, kStOnGpu)->store(1, std::memory_order_seq_cst);
   *at = l.ram_at + kStatePage;
   *pages_length = l.len - kStatePage;
   return true;
@@ -1526,13 +1535,14 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 
 void cpu_reads(uint32_t id) {
   Local l;
-  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
+  if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_seq_cst)) gpu::surface_lock(id, true);
 }
 
 void cpu_writes(uint32_t id) {
   Local l;
   if (!local(id, &l)) return;
-  if (word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, false);
+  word(l, kStWriteLocked)->store(1, std::memory_order_seq_cst);
+  if (word(l, kStOnGpu)->load(std::memory_order_seq_cst)) gpu::surface_lock(id, false);
   word(l, kStSeed)->fetch_add(1);
 }
 
