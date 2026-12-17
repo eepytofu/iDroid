@@ -11,32 +11,39 @@ Block::announce_host_writes(). Submissions therefore re-flushed untouched clean
 lines across whole buffers and 2 MiB blocks on every commit.
 
 Track atom-aligned, coalesced dirty host-write spans per announced Shared block
-(bounded to 64 disjoint intervals before collapsing to their bounding hull):
-- Block::announce_host_writes marks [0, len) dirty on first announcement so any
-  pre-existing host writes flush once on first reach; repeat calls are no-ops.
+(bounded to 64 disjoint intervals on persistent dirty state before collapsing to
+their bounding hull, while keeping each submission's reached ranges exact and
+unbounded so sparse reaches past 64 never drain dirty atoms in untouched gaps):
+- Block::announce_host_writes serializes first-time initialization under the
+  dirty-span lock and publishes announced with Release ordering only after
+  [0, len) is installed as dirty; repeat calls are no-ops.
 - Block::host_writes_done and runtime internal host writes into announced blocks
   (Device::placed_buffer zeroing, unified-memory Managed initial bytes and
   did_modify_range, and in-place linear Texture::replace_region) mark their
-  atom-widened byte spans dirty.
-- Ranges::of keeps unannounced Point::Reach ranges and all Point::Retirement,
-  Point::EventSeen and Point::Staging settles unchanged, while draining only
-  overlapping dirty spans for announced blocks before vkQueueSubmit2 (restoring
-  drained spans if vkFlushMappedMemoryRanges fails).
+  atom-widened byte spans dirty without duplicating notifications.
+- Ranges::of keeps unannounced Point::Reach ranges, non-import use_heap blocks
+  preserved under DriverBug::DeclaredSharedHeapCoherence, and all
+  Point::Retirement, Point::EventSeen and Point::Staging settles unchanged,
+  while draining only overlapping dirty spans for announced blocks before
+  vkQueueSubmit2 (restoring drained spans if vkFlushMappedMemoryRanges fails).
+- Bump RUNTIME_VERSION 2628 -> 2629 for the changed submission coherence
+  behavior.
 
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/blit.rs       |   5 +-
  crates/metal2vulkan-runtime/src/buffer.rs     |  17 +-
- crates/metal2vulkan-runtime/src/coherence.rs  | 381 ++++++++++++++++--
- crates/metal2vulkan-runtime/src/command.rs    |   7 +-
- crates/metal2vulkan-runtime/src/export.rs     |  14 +-
- crates/metal2vulkan-runtime/src/memory.rs     |  37 +-
+ crates/metal2vulkan-runtime/src/coherence.rs  | 535 ++++++++++++++++--
+ crates/metal2vulkan-runtime/src/command.rs    |  21 +-
+ crates/metal2vulkan-runtime/src/export.rs     |  11 +-
+ crates/metal2vulkan-runtime/src/memory.rs     |  50 +-
  crates/metal2vulkan-runtime/src/submit.rs     |  14 +-
- .../src/tests/coherence.rs                    | 163 ++++++++
- .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
- crates/metal2vulkan-runtime/src/texture.rs    |  34 +-
- 10 files changed, 599 insertions(+), 74 deletions(-)
+ .../src/tests/coherence.rs                    | 331 +++++++++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ crates/metal2vulkan-runtime/src/texture.rs    |  39 +-
+ crates/metal2vulkan/src/cache/mod.rs          |   2 +-
+ 11 files changed, 935 insertions(+), 93 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
 index 825e597a06ac01620b1edf244b603ec0fbc747dc..97486d3d2877bc7aabef14e4c930d110ed8e693a 100644
@@ -104,21 +111,22 @@ index bbf9eca4a6e059cbdd81c597e5698acf2315e748..2708b7e842c2478af8279c0c835e007f
          }
          inner.core.work.modify(inner, start, end)
 diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
-index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178549543aa 100644
+index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa41613125ba34 100644
 --- a/crates/metal2vulkan-runtime/src/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/coherence.rs
-@@ -15,7 +15,9 @@
+@@ -15,7 +15,10 @@
  //!   buffer, texture over a buffer, texture placed in a Shared heap's block, heap reached as
  //!   below and block declared read (`CommandBuffer::declare_read_block`), as the commit found
  //!   them ([`Ranges::of`]). This covers host writes made after commit and before the host value
 -//!   a segment waits for. The flush also covers the ranges each Managed copy-in reads
 +//!   a segment waits for; on an announced block ([`Block::announce_host_writes`](crate::Block::announce_host_writes)),
 +//!   only ranges marked dirty by announcement, [`Block::host_writes_done`](crate::Block::host_writes_done)
-+//!   or runtime host writes are drained and flushed. The flush also covers the ranges each Managed copy-in reads
++//!   or runtime host writes are drained and flushed (except non-import `use_heap` blocks kept
++//!   under `DriverBug::DeclaredSharedHeapCoherence`, which flush unconditionally). The flush also covers the ranges each Managed copy-in reads
  //!   (`crate::capture`). Commands on a Managed buffer with a device copy reach that copy.
  //!   Only its copy-ins read its host bytes and its synchronize writes them.
  //! - **Before the host can see the GPU's progress**, the Shared memory a command buffer may write
-@@ -69,14 +71,18 @@
+@@ -69,14 +72,18 @@
  //! at its return, in `shared_flush_nanos` or `shared_invalidate_nanos`.
  
  use crate::device::{lock, Core};
@@ -138,7 +146,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
  /// A range of mapped memory: its allocation, and its first and end bytes there, each a multiple
  /// of the device's `nonCoherentAtomSize` or the allocation's end.
  #[derive(Clone, Copy, Debug)]
-@@ -86,8 +92,8 @@ const ON_STACK: usize = 8;
+@@ -86,8 +93,8 @@ const ON_STACK: usize = 8;
  )]
  pub(crate) struct Range {
      memory: vk::DeviceMemory,
@@ -149,7 +157,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
      #[cfg(feature = "coherence-trace")]
      trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
  }
-@@ -167,6 +173,16 @@ impl Range {
+@@ -167,6 +174,16 @@ impl Range {
          )
      }
  
@@ -166,22 +174,18 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
      fn bytes(self) -> u64 {
          self.end - self.start
      }
-@@ -221,43 +237,205 @@ impl Writes {
+@@ -221,43 +238,276 @@ impl Writes {
      }
  }
  
 +/// Sorted, disjoint, non-adjacent atom-aligned intervals `(start, end)` within one announced
 +/// block's allocation, bounded to [`MAX_DIRTY_SPANS`] entries.
-+#[derive(Clone, Debug, Default)]
-+pub(crate) struct DirtySpans {
++#[derive(Debug, Default)]
++struct DirtySpans {
 +    spans: Vec<(u64, u64)>,
 +}
 +
 +impl DirtySpans {
-+    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
-+        &self.spans
-+    }
-+
 +    fn is_empty(&self) -> bool {
 +        self.spans.is_empty()
 +    }
@@ -277,6 +281,20 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +        self.any.load(Ordering::Acquire)
 +    }
 +
++    /// Publishes `announced` once, after installing `initial` under `spans`'s lock so no
++    /// concurrent caller observes `announced == true` before `[0, len)` is marked dirty.
++    pub(crate) fn announce(&self, announced: &AtomicBool, initial: Option<(u64, u64)>) {
++        let mut spans = lock(&self.spans);
++        if announced.load(Ordering::Acquire) {
++            return;
++        }
++        if let Some((start, end)) = initial {
++            spans.insert(start, end);
++            self.any.store(!spans.is_empty(), Ordering::Release);
++        }
++        announced.store(true, Ordering::Release);
++    }
++
 +    pub(crate) fn mark(&self, start: u64, end: u64) {
 +        if start >= end {
 +            return;
@@ -292,14 +310,55 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +        reached: &[(u64, u64)],
 +        out: &mut Vec<Range>,
 +    ) {
-+        if !self.has_dirty() {
++        if !self.has_dirty() || reached.is_empty() {
 +            return;
 +        }
 +        let mut spans = lock(&self.spans);
 +        for &(start, end) in reached {
++            if spans.is_empty() {
++                break;
++            }
 +            spans.take(memory, start, end, out);
 +        }
 +        self.any.store(!spans.is_empty(), Ordering::Release);
++    }
++}
++
++/// Exact sorted, disjoint, non-adjacent atom-aligned spans `(start, end)` reached by one command
++/// buffer within one announced block (never capped or collapsed to a bounding hull).
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub(crate) struct ReachedSpans {
++    spans: Vec<(u64, u64)>,
++}
++
++impl ReachedSpans {
++    pub(crate) fn as_slice(&self) -> &[(u64, u64)] {
++        &self.spans
++    }
++
++    fn push(&mut self, start: u64, end: u64) {
++        if start >= end {
++            return;
++        }
++        if self.spans.last() == Some(&(start, end)) {
++            return;
++        }
++        let len = self.spans.len();
++        if len >= 64 && len.is_power_of_two() {
++            self.merge();
++        }
++        self.spans.push((start, end));
++    }
++
++    fn merge(&mut self) {
++        self.spans.sort_unstable();
++        self.spans.dedup_by(|next, last| {
++            let meets = next.0 <= last.1;
++            if meets {
++                last.1 = last.1.max(next.1);
++            }
++            meets
++        });
 +    }
 +}
 +
@@ -320,6 +379,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +    unannounced_writes: Writes,
 +    announced_writes: Vec<Announced>,
 +    pub(crate) heaps: Vec<BlockId>,
++    forced_heaps: Vec<BlockId>,
      pub(crate) reach: Option<Arc<Ranges>>,
  }
  
@@ -339,11 +399,33 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +        }
      }
  
-     /// The command buffer declares the heap whose memory is block `heap`.
+-    /// The command buffer declares the heap whose memory is block `heap`.
 -    pub(crate) fn heap(&mut self, heap: crate::memory::BlockId) {
-+    pub(crate) fn heap(&mut self, heap: BlockId) {
-         if !self.heaps.contains(&heap) {
-             self.heaps.push(heap);
+-        if !self.heaps.contains(&heap) {
+-            self.heaps.push(heap);
++    /// The command buffer declares the heap whose memory is `heap`. Under
++    /// `keep_declared_shared_heap_coherence` (`DriverBug::DeclaredSharedHeapCoherence`),
++    /// non-import Shared heaps stay out of `heaps` and go into `forced_heaps` so `Ranges::of`
++    /// keeps full unconditional `Point::Reach` and retirement maintenance even when announced.
++    pub(crate) fn declare_heap(
++        &mut self,
++        heap: &crate::memory::Block,
++        keep_declared_shared_heap_coherence: bool,
++    ) {
++        let is_import = matches!(
++            heap.memory.own,
++            Some(crate::memory::Own::Import {
++                vk_mapped: true,
++                ..
++            })
++        );
++        let id = heap.memory.id;
++        if keep_declared_shared_heap_coherence && !is_import {
++            if !self.forced_heaps.contains(&id) {
++                self.forced_heaps.push(id);
++            }
++        } else if !self.heaps.contains(&id) {
++            self.heaps.push(id);
          }
      }
  }
@@ -358,16 +440,16 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +pub(crate) struct Announced {
 +    pub(crate) id: BlockId,
 +    pub(crate) block: Weak<crate::memory::Block>,
-+    pub(crate) spans: DirtySpans,
++    pub(crate) spans: ReachedSpans,
 +}
 +
 +fn push_announced(list: &mut Vec<Announced>, block: &Arc<crate::memory::Block>, range: Range) {
 +    let id = block.memory.id;
 +    if let Some(entry) = list.iter_mut().find(|entry| entry.id == id) {
-+        entry.spans.insert(range.start, range.end);
++        entry.spans.push(range.start, range.end);
 +    } else {
-+        let mut spans = DirtySpans::default();
-+        spans.insert(range.start, range.end);
++        let mut spans = ReachedSpans::default();
++        spans.push(range.start, range.end);
 +        list.push(Announced {
 +            id,
 +            block: Arc::downgrade(block),
@@ -388,7 +470,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
  }
  
  impl Ranges {
-@@ -281,35 +459,55 @@ impl Ranges {
+@@ -281,35 +531,60 @@ impl Ranges {
          use crate::texture::TextureObject;
          let atom = recorded.atom;
          let mut written = recorded.writes.ranges.clone();
@@ -397,36 +479,38 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 -            .collect();
 +        let mut reached = recorded.unannounced_writes.ranges.clone();
 +        let mut announced = recorded.announced_writes.clone();
-+        let mut push_reach = |block: &Arc<crate::memory::Block>, range: Range| {
-+            if block.is_announced() {
-+                push_announced(&mut announced, block, range);
-+            } else {
-+                reached.push(range);
-+            }
-+        };
++        let mut push_reach =
++            |block: &Arc<crate::memory::Block>, range: Range, unconditional: bool| {
++                if !unconditional && block.is_announced() {
++                    push_announced(&mut announced, block, range);
++                } else {
++                    reached.push(range);
++                }
++            };
 +        for buffer in kept.buffers.iter() {
 +            if let Some(range) = buffer.shared_range(atom) {
-+                push_reach(buffer.held().0, range);
++                push_reach(buffer.held().0, range, false);
 +            }
 +        }
          for block in blocks {
              let declared = recorded.heaps.contains(&block.memory.id);
 -            let range = || Range::of_block(&block.memory, 0, block.memory.len, atom);
++            let forced = recorded.forced_heaps.contains(&block.memory.id);
 +            let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) else {
 +                continue;
 +            };
              if !declared || writes_unbound {
 -                written.extend(range());
 +                written.push(range);
-+                push_reach(block, range);
++                push_reach(block, range, forced);
              } else if reads_unbound {
 -                reached.extend(range());
-+                push_reach(block, range);
++                push_reach(block, range, false);
 +            }
 +        }
 +        for block in read_blocks {
 +            if let Some(range) = Range::of_block(&block.memory, 0, block.memory.len, atom) {
-+                push_reach(block, range);
++                push_reach(block, range, false);
              }
          }
 -        let read_heaps = (read_blocks.iter())
@@ -440,7 +524,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +                if writes_unbound && texture.copied_shared() {
 +                    written.push(range);
 +                }
-+                push_reach(block, range);
++                push_reach(block, range, false);
              }
 -            reached.extend(range);
          }
@@ -452,6 +536,9 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
          merge(&mut reached);
          merge(&mut written);
 -        Some(Ranges { reached, written })
++        for entry in &mut announced {
++            entry.spans.merge();
++        }
 +        Some(Ranges {
 +            reached,
 +            written,
@@ -460,16 +547,18 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
      }
  }
  
-@@ -346,6 +544,8 @@ impl Coherence {
+@@ -346,7 +621,10 @@ impl Coherence {
          Box::new(Recorded {
              atom: self.atom,
              writes: Writes::default(),
 +            unannounced_writes: Writes::default(),
 +            announced_writes: Vec::new(),
              heaps: Vec::new(),
++            forced_heaps: Vec::new(),
              reach: None,
          })
-@@ -389,10 +589,10 @@ impl Coherence {
+     }
+@@ -389,10 +667,10 @@ impl Coherence {
      }
  
      /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
@@ -483,7 +572,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
          }
          // SAFETY: each range is of an allocation the runtime maps whole and keeps while the range
          // is named (a block a command buffer or upload keeps, a staging region, the zero source),
-@@ -404,6 +604,46 @@ impl Coherence {
+@@ -404,6 +682,46 @@ impl Coherence {
          });
          let call = Call::Flush(point);
          core.counters.coherence(call, bytes(ranges), nanos, failed);
@@ -530,7 +619,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
      }
  
      /// Flushes `ranges`, then invalidates them (`vkInvalidateMappedMemoryRanges`), at `point`,
-@@ -570,3 +810,66 @@ mod trace_tests {
+@@ -570,3 +888,136 @@ mod trace_tests {
          assert!(Range::widened(vk::DeviceMemory::null(), 0, 0, 64, 64).is_none());
      }
  }
@@ -596,12 +685,103 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..c17f69ce830d6d7054f07a457ffad178
 +            assert!(out.is_empty());
 +        }
 +    }
++
++    #[test]
++    fn sparse_submission_reach_past_dirty_cap_leaves_gap_pending() {
++        let mem = vk::DeviceMemory::from_raw(11);
++        let mut reached = ReachedSpans::default();
++        // Insert 65 disjoint spans (exceeding `MAX_DIRTY_SPANS`) out of order plus touching runs.
++        for i in (0..=MAX_DIRTY_SPANS as u64).rev() {
++            reached.push(i * 128, i * 128 + 64);
++        }
++        reached.push(0, 64);
++        reached.merge();
++        assert_eq!(reached.as_slice().len(), MAX_DIRTY_SPANS + 1);
++
++        let dirty = Dirty::default();
++        let gaps = [(64, 128), (32 * 128 + 64, 32 * 128 + 128)];
++        for &(s, e) in &gaps {
++            dirty.mark(s, e);
++        }
++        let mut out = Vec::new();
++        dirty.take(mem, reached.as_slice(), &mut out);
++        assert!(out.is_empty(), "intervening gaps must stay pending");
++        assert!(dirty.has_dirty());
++
++        dirty.take(mem, &gaps, &mut out);
++        assert_eq!(spans(&out), gaps);
++        assert!(!dirty.has_dirty());
++    }
++
++    #[test]
++    fn announce_publishes_only_after_initial_dirty_span_is_installed() {
++        let mem = vk::DeviceMemory::from_raw(13);
++        let announced = AtomicBool::new(false);
++        let dirty = Dirty::default();
++        dirty.announce(&announced, Some((0, 4096)));
++        assert!(announced.load(Ordering::Acquire));
++        assert!(dirty.has_dirty());
++
++        let mut out = Vec::new();
++        dirty.take(mem, &[(0, 4096)], &mut out);
++        assert_eq!(spans(&out), [(0, 4096)]);
++        assert!(!dirty.has_dirty());
++
++        // Repeat announcement is a no-op and does not re-dirty a drained block.
++        dirty.announce(&announced, Some((0, 4096)));
++        assert!(!dirty.has_dirty());
++
++        // Concurrent first callers and observers never see `announced == true` while dirty is empty.
++        for _ in 0..64 {
++            let announced = AtomicBool::new(false);
++            let dirty = Dirty::default();
++            std::thread::scope(|s| {
++                let mut threads = Vec::new();
++                for _ in 0..4 {
++                    threads.push(s.spawn(|| {
++                        dirty.announce(&announced, Some((0, 4096)));
++                        assert!(dirty.has_dirty());
++                    }));
++                }
++                threads.push(s.spawn(|| {
++                    while !announced.load(Ordering::Acquire) {
++                        std::hint::spin_loop();
++                    }
++                    assert!(dirty.has_dirty());
++                }));
++                for handle in threads {
++                    handle.join().expect("thread");
++                }
++            });
++        }
++    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..943052de6656206c590e48d2e0ba833c72a9f1c1 100644
+index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..6345cf04fdcca6df7ef646413124607a6414999a 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -2577,7 +2577,8 @@ impl Building {
+@@ -2016,17 +2016,9 @@ impl Building {
+     /// through addresses alone (`crate::coherence`).
+     pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
+         self.keep_block(heap);
+-        let is_import = matches!(
+-            heap.memory.own,
+-            Some(crate::memory::Own::Import {
+-                vk_mapped: true,
+-                ..
+-            })
+-        );
+-        if !self.device.core().keep_declared_shared_heap_coherence || is_import {
+-            if let Some(held) = self.coherence() {
+-                held.heap(heap.memory.id);
+-            }
++        let keep_declared = self.device.core().keep_declared_shared_heap_coherence;
++        if let Some(held) = self.coherence() {
++            held.declare_heap(heap, keep_declared);
+         }
+     }
+ 
+@@ -2577,7 +2569,8 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -611,7 +791,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..943052de6656206c590e48d2e0ba833c
          }
      }
  
-@@ -2591,7 +2592,9 @@ impl Building {
+@@ -2591,7 +2584,9 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -623,7 +803,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..943052de6656206c590e48d2e0ba833c
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/export.rs b/crates/metal2vulkan-runtime/src/export.rs
-index efdc5e51f240a6132298523ee95cbdfc5d3506e4..8fa0eb1d201085ad6d15111aff22bd2335d64b70 100644
+index efdc5e51f240a6132298523ee95cbdfc5d3506e4..d2c587ff5a4406b1e31decc6081ca2cd60d2e6d1 100644
 --- a/crates/metal2vulkan-runtime/src/export.rs
 +++ b/crates/metal2vulkan-runtime/src/export.rs
 @@ -327,6 +327,7 @@ impl Block {
@@ -634,18 +814,14 @@ index efdc5e51f240a6132298523ee95cbdfc5d3506e4..8fa0eb1d201085ad6d15111aff22bd23
      /// The runtime's own host writes into the block (a new buffer's zeroing, a texture's
      /// `replaceRegion` into a buffer's bytes) announce themselves. Every device address of the
      /// block's memory counts as gone out from the start, as its info states it
-@@ -341,15 +342,19 @@ impl Block {
+@@ -341,15 +342,14 @@ impl Block {
          if block.memory.mapping.is_none() || block.memory.exported() {
              return Err(Error::Refused(Refusal::NotHostWritable { block: self.id }));
          }
 -        block
-+        if !block
-             .announced
+-            .announced
 -            .store(true, std::sync::atomic::Ordering::Release);
-+            .swap(true, std::sync::atomic::Ordering::AcqRel)
-+        {
-+            block.mark_dirty(0, block.memory.len);
-+        }
++        block.announce_host_writes();
          Ok(())
      }
  
@@ -657,7 +833,7 @@ index efdc5e51f240a6132298523ee95cbdfc5d3506e4..8fa0eb1d201085ad6d15111aff22bd23
      /// nothing and waits for nothing. Nothing for a block whose writes are not announced, whose
      /// textures take their bytes at every submission.
      ///
-@@ -357,8 +362,9 @@ impl Block {
+@@ -357,8 +357,9 @@ impl Block {
      pub fn host_writes_done(&self, start: u64, end: u64) -> Result<(), Error> {
          crate::command::not_in_scheduled_handler()?;
          let (core, block) = self.held()?;
@@ -669,19 +845,21 @@ index efdc5e51f240a6132298523ee95cbdfc5d3506e4..8fa0eb1d201085ad6d15111aff22bd23
          Ok(())
      }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..0cce25d552130d221db0e2f11847c2e66e3c611b 100644
+index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..b0872dce12bcd957dac8ba44bd7370bcb99e8730 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -742,6 +742,8 @@ pub(crate) struct Block {
+@@ -741,7 +741,9 @@ pub(crate) struct Block {
+     pub(crate) dma_buf: Option<std::os::fd::OwnedFd>,
      /// Of a Shared block whose host writes the consumer announces
      /// ([`crate::Block::announce_host_writes`]): set once, from then on.
-     pub(crate) announced: AtomicBool,
+-    pub(crate) announced: AtomicBool,
++    announced: AtomicBool,
 +    /// Dirty host-written ranges awaiting a `Point::Reach` flush on an announced Shared block.
 +    dirty: crate::coherence::Dirty,
  }
  
  impl Block {
-@@ -759,13 +761,43 @@ impl Block {
+@@ -759,13 +761,54 @@ impl Block {
              #[cfg(unix)]
              dma_buf: None,
              announced: AtomicBool::new(false),
@@ -691,6 +869,17 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..0cce25d552130d221db0e2f11847c2e6
  
 +    pub(crate) fn is_announced(&self) -> bool {
 +        self.announced.load(Ordering::Acquire)
++    }
++
++    pub(crate) fn announce_host_writes(&self) {
++        if self.is_announced() {
++            return;
++        }
++        let initial = self.core.coherence.as_ref().and_then(|coherence| {
++            crate::coherence::Range::of_block(&self.memory, 0, self.memory.len, coherence.atom)
++                .map(|range| (range.start, range.end))
++        });
++        self.dirty.announce(&self.announced, initial);
 +    }
 +
 +    pub(crate) fn has_dirty(&self) -> bool {
@@ -726,7 +915,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..0cce25d552130d221db0e2f11847c2e6
      }
  
      /// A public call handed out a device address of the block's memory, where a shader may write
-@@ -794,6 +826,7 @@ impl Block {
+@@ -794,6 +837,7 @@ impl Block {
              #[cfg(unix)]
              dma_buf: None,
              announced: AtomicBool::new(false),
@@ -734,7 +923,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..0cce25d552130d221db0e2f11847c2e6
          }
      }
  
-@@ -820,6 +853,7 @@ impl Block {
+@@ -820,6 +864,7 @@ impl Block {
              #[cfg(unix)]
              dma_buf: None,
              announced: AtomicBool::new(false),
@@ -742,7 +931,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..0cce25d552130d221db0e2f11847c2e6
          }
      }
  }
-@@ -4193,6 +4227,7 @@ pub(crate) fn sparse_block(
+@@ -4193,6 +4238,7 @@ pub(crate) fn sparse_block(
          #[cfg(unix)]
          dma_buf: None,
          announced: AtomicBool::new(false),
@@ -783,10 +972,10 @@ index 0ee4476029cf84d2f81edbbf66ae7063955a3149..7497d3c279b9a3e4d8e65af9d580c764
          }
          let asked = times::host_time();
 diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
-index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..44e67bd346826773bb5ed92a4f7969384158e862 100644
+index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..9d1307fd1dbbe4b1d957e5f4ec0ba703fa242818 100644
 --- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
-@@ -2051,4 +2051,167 @@ mod on_device {
+@@ -2051,4 +2051,335 @@ mod on_device {
              );
          });
      }
@@ -953,41 +1142,220 @@ index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..44e67bd346826773bb5ed92a4f796938
 +            drop((dropped_buf, dropped));
 +        });
 +    }
++
++    /// Under the view: a clean, announced non-import Shared heap declared under the Mali
++    /// `keep_declared_shared_heap_coherence` workaround (`DriverBug::DeclaredSharedHeapCoherence`)
++    /// still flushes unconditionally on `Point::Reach`, while without the workaround it skips
++    /// clean submission flushes.
++    #[test]
++    fn every_device_opened_under_the_view_flushes_a_clean_announced_heap_under_the_mali_workaround()
++    {
++        let _recording = Recording::start();
++        each_device_under_the_view(Label::CoherenceAnnouncedForcedHeap, |name, _, device, _| {
++            let atom = atom(name, &device);
++            let counters = Seen {
++                name,
++                device: &device,
++            };
++            settled(&device);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let heap = (device.take_block(MemoryClass::Shared, 4096)).expect("heap");
++            let sink_block = (device.take_block(MemoryClass::Private, heap.len)).expect("sink");
++            let sink = (device.new_buffer(sink_block.id, 0, heap.len, None)).expect("sink buf");
++            let whole_buf = (device.new_buffer(heap.id, 0, heap.len, None)).expect("whole buf");
++            heap.announce_host_writes().expect("announce");
++            let cb = queue.command_buffer().expect("cb");
++            let mut enc = cb.blit_command_encoder().expect("enc");
++            (enc.copy_from_buffer_to_buffer(&whole_buf, 0, &sink, 0, heap.len)).expect("drain");
++            enc.end_encoding();
++            run(name, &cb);
++
++            let raw = device.block(heap.id).expect("raw block");
++            assert!(raw.is_announced() && !raw.has_dirty(), "{name}: clean heap");
++            let core = device.core();
++            let coherence = core.coherence.as_ref().expect("coherence");
++            let whole = atoms(heap.offset, heap.len, atom);
++
++            let mut forced = coherence.recording();
++            forced.declare_heap(&raw, true);
++            let forced_ranges = crate::coherence::Ranges::of(
++                &crate::kept::ByKind::default(),
++                &[std::sync::Arc::clone(&raw)],
++                &[],
++                &forced,
++                false,
++                false,
++            )
++            .expect("forced heap must produce unconditional reach and settle");
++            assert!(forced_ranges.announced.is_empty(), "{name}: unconditional");
++            assert_eq!(forced_ranges.reached.len(), 1);
++            assert_eq!(forced_ranges.written.len(), 1);
++            let before = counters.metrics();
++            coherence.flush_reach(core, &[std::sync::Arc::new(forced_ranges)], Vec::new());
++            assert_eq!(
++                calls(&before, &counters.metrics()),
++                [1, whole, 0, 0, 0, whole, 0, 0, 0],
++                "{name}: clean announced heap still flushes whole on Point::Reach under workaround"
++            );
++
++            let mut normal = coherence.recording();
++            normal.declare_heap(&raw, false);
++            assert!(
++                crate::coherence::Ranges::of(
++                    &crate::kept::ByKind::default(),
++                    &[std::sync::Arc::clone(&raw)],
++                    &[],
++                    &normal,
++                    false,
++                    false,
++                )
++                .is_none(),
++                "{name}: idle declared heap takes no call without workaround"
++            );
++            let unbound = crate::coherence::Ranges::of(
++                &crate::kept::ByKind::default(),
++                &[raw],
++                &[],
++                &normal,
++                true,
++                false,
++            )
++            .expect("unbound read tracks announced heap");
++            assert!(unbound.reached.is_empty());
++            assert_eq!(unbound.announced.len(), 1);
++            let before = counters.metrics();
++            coherence.flush_reach(core, &[std::sync::Arc::new(unbound)], Vec::new());
++            assert_eq!(
++                calls(&before, &counters.metrics()),
++                [0; 9],
++                "{name}: clean announced heap skips Point::Reach without workaround"
++            );
++        });
++    }
++
++    /// Under the view: a submission reaching 65 disjoint ranges in one announced block keeps its
++    /// reach exact (never collapsing to a bounding hull), leaving a dirty atom in an intervening
++    /// gap pending until a submission actually reaches that gap.
++    #[test]
++    fn every_device_opened_under_the_view_keeps_sparse_65_range_reaches_exact() {
++        let _recording = Recording::start();
++        const COUNT: u64 = 65;
++        each_device_under_the_view(Label::CoherenceAnnouncedSparse, |name, _, device, _| {
++            let atom = atom(name, &device);
++            let counters = Seen {
++                name,
++                device: &device,
++            };
++            settled(&device);
++            let unit = atom.max(64);
++            let stride = unit * 2;
++            let block = (device.take_block(MemoryClass::Shared, (COUNT * stride).max(65536)))
++                .expect("sparse block");
++            let queue = device.new_command_queue(4).expect("a queue");
++            let sink_block = (device.take_block(MemoryClass::Private, block.len)).expect("sink");
++            let sink = (device.new_buffer(sink_block.id, 0, block.len, None)).expect("sink buf");
++            let rb_block = (device.take_block(MemoryClass::Shared, unit)).expect("rb block");
++            let rb = (device.new_buffer(rb_block.id, 0, unit, None)).expect("rb buf");
++
++            block.announce_host_writes().expect("announce");
++            let whole = (device.new_buffer(block.id, 0, block.len, None)).expect("whole");
++            let cb = queue.command_buffer().expect("cb");
++            let mut enc = cb.blit_command_encoder().expect("enc");
++            (enc.copy_from_buffer_to_buffer(&whole, 0, &sink, 0, block.len)).expect("drain");
++            enc.end_encoding();
++            run(name, &cb);
++            drop(whole);
++
++            let sparse: Vec<Buffer> = (0..COUNT)
++                .map(|i| (device.new_buffer(block.id, i * stride, unit, None)).expect("sparse buf"))
++                .collect();
++            let gap = (device.new_buffer(block.id, unit, unit, None)).expect("gap buf");
++            let want = pattern(unit, 73);
++            write(&gap, &want);
++            block.host_writes_done(unit, unit * 2).expect("dirty gap");
++
++            let before = counters.metrics();
++            let cb = queue.command_buffer().expect("cb");
++            let mut enc = cb.blit_command_encoder().expect("enc");
++            for (i, buf) in sparse.iter().enumerate() {
++                (enc.copy_from_buffer_to_buffer(buf, 0, &sink, i as u64 * unit, unit))
++                    .expect("copy sparse");
++            }
++            enc.end_encoding();
++            run(name, &cb);
++            assert_eq!(
++                calls(&before, &counters.metrics()),
++                [0; 9],
++                "{name}: 65 disjoint reaches must not drain or flush dirty atom in intervening gap"
++            );
++
++            let before = counters.metrics();
++            let cb = queue.command_buffer().expect("cb");
++            let mut enc = cb.blit_command_encoder().expect("enc");
++            (enc.copy_from_buffer_to_buffer(&gap, 0, &sink, 0, unit)).expect("copy gap");
++            enc.end_encoding();
++            run(name, &cb);
++            let gap_atoms = atoms(block.offset + unit, unit, atom);
++            assert_eq!(
++                calls(&before, &counters.metrics()),
++                one_submission(gap_atoms, 0),
++                "{name}: dirty gap atom flushes once when actually reached"
++            );
++
++            let cb = queue.command_buffer().expect("cb");
++            let mut enc = cb.blit_command_encoder().expect("enc");
++            (enc.copy_from_buffer_to_buffer(&sink, 0, &rb, 0, unit)).expect("readback");
++            enc.end_encoding();
++            run(name, &cb);
++            assert_eq!(bytes_of(&rb), want, "{name}: gap bytes reached GPU");
++        });
++    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..468e69788f1cf976d38092671c31f3b484e9d21c 100644
+index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..174f87b3e403e82ccbf7a0ad34c5f7a71ceac306 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -176,6 +176,7 @@ labels! {
+@@ -176,6 +176,9 @@ labels! {
      Chroma422TexturesOverASurfaceBuffer = "chroma_422_textures_over_a_surface_buffer",
      ClearNotes = "clear_notes",
      Coherence = "coherence",
 +    CoherenceAnnounced = "coherence_announced",
++    CoherenceAnnouncedForcedHeap = "coherence_announced_forced_heap",
++    CoherenceAnnouncedSparse = "coherence_announced_sparse",
      CoherenceBlitSource = "coherence_blit_source",
      CoherenceEvent = "coherence_event",
      CoherenceFunctionTable = "coherence_function_table",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..d8bf6fc7892e3fe31d15c895a2c70d6b61d4d61e 100644
+index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..911e472a9aeb732aabb7d30332c4726873dbac15 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7712,13 +7712,11 @@ impl Texture {
+@@ -7705,19 +7705,18 @@ impl Texture {
+                 }
+             }
+             // The image lies in the bytes shaders reach: a Managed buffer's device copy takes the
+-            // rows' span, as `did_modify_range` copies it; any other buffer is the bytes.
++            // rows' span, as `did_modify_range` copies it; any other buffer is the bytes, whose
++            // `did_modify_range` notifies announced-block writes once.
+             let [x, y, _] = region.origin.map(u64::from);
+             let [width, height, _] = region.size.map(u64::from);
+             let texel = u64::from(copy.unit.bytes);
              let start = place.offset + y * place.bytes_per_row + x * texel;
              let span = (height - 1) * place.bytes_per_row + width * texel;
-             let (block, _) = named.buffer.held();
-+            let at = named.buffer.span().start + start;
-             if block.copies_on_events() {
--                let at = named.buffer.span().start + start;
+-            let (block, _) = named.buffer.held();
+-            if block.copies_on_events() {
++            let (block, copy) = named.buffer.held();
++            if copy.is_some() && block.copies_on_events() {
+                 let at = named.buffer.span().start + start;
 -                inner
 -                    .core
 -                    .work
 -                    .private_changed(block.memory.id, (at, at + span));
 +                (inner.core.work).private_changed(block.memory.id, (at, at + span));
++                block.mark_dirty(at, span);
              }
-+            block.mark_dirty(at, span);
              return named.buffer.did_modify_range(start, span);
          }
-         let core = &inner.core;
-@@ -9130,13 +9128,18 @@ pub(crate) trait TextureObject {
+@@ -9130,13 +9129,18 @@ pub(crate) trait TextureObject {
          })
      }
  
@@ -1012,7 +1380,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..d8bf6fc7892e3fe31d15c895a2c70d6b
          }
          if let Body::Image(image) = &self.object().body {
              if let Some(Under::Heap {
-@@ -9144,12 +9147,19 @@ pub(crate) trait TextureObject {
+@@ -9144,12 +9148,19 @@ pub(crate) trait TextureObject {
                  at: Some(at),
              }) = &image._under
              {
@@ -1033,3 +1401,16 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..d8bf6fc7892e3fe31d15c895a2c70d6b
      /// The block of the Shared memory a command that writes it writes: the Shared buffer's it
      /// lies over ([`BufferObject::shared_block`]), or the Shared heap's its image is placed in
      /// (`crate::CommandBuffer::wrote_block`).
+diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
+index 9e9fd34c1139e516fe1267dd0de0df30a0806bb6..a0e4722345380cac28b76dc6f9cee23ae0fb4779 100644
+--- a/crates/metal2vulkan/src/cache/mod.rs
++++ b/crates/metal2vulkan/src/cache/mod.rs
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+ /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
+ /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
+ /// keeps no history.
+-pub const RUNTIME_VERSION: u32 = 2628;
++pub const RUNTIME_VERSION: u32 = 2629;
+ 
+ /// Writes a digest as lowercase hex.
+ pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
