@@ -78,6 +78,9 @@ void unhold(uint32_t id);
 // as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
 // locks go to the GPU's host from here on.
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
+// A locked pixel range already mapped by this process. Unlike pages_for_gpu
+// this is a CPU write, and must not mark the surface as GPU-backed.
+bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);

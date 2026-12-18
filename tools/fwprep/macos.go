@@ -653,13 +653,17 @@ var macDisabledDaemons = map[string]bool{
 // stripped so it only spawns on demand via MachServices instead of launching ~180 idle cloud
 // and AI agents at login.
 var macCoreAgents = map[string]bool{
-	"com.apple.Dock":                                       true,
-	"com.apple.Dock.agent":                                 true,
-	"com.apple.Finder":                                     true,
-	"com.apple.WindowManager":                              true,
-	"com.apple.WindowManager.agent":                        true,
-	"com.apple.SystemUIServer":                             true,
-	"com.apple.SystemUIServer.agent":                       true,
+	"com.apple.Dock":                 true,
+	"com.apple.Dock.agent":           true,
+	"com.apple.Finder":               true,
+	"com.apple.WindowManager":        true,
+	"com.apple.WindowManager.agent":  true,
+	"com.apple.SystemUIServer":       true,
+	"com.apple.SystemUIServer.agent": true,
+	// macOS 27 moved the menu bar's status-item host (including third-party
+	// NSStatusItem scenes) into MenuBarAgent.  Its LaunchAgent is conditional on
+	// MenuBarQFA, which enableMacMenuBarHost keeps enabled.
+	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
 	"com.apple.notificationcenterui":                       true,
@@ -797,7 +801,22 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-10\n"
+const macLaunchdPruneVersion = "mac-11\n"
+
+// enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
+// feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
+// out, the right-side menu bar falls back to a partially working host, and third-party
+// AppKit NSStatusItem scenes never appear.  New roots are seeded in prepareMacOSData;
+// existing roots get the same state when the prune version advances.
+func enableMacMenuBarHost(root string) error {
+	dir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeXMLPlist(filepath.Join(dir, "MenuBar.plist"), map[string]any{
+		"MenuBarQFA": map[string]any{"Enabled": true},
+	})
+}
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -805,6 +824,9 @@ func applyMacLaunchdPruning(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
+	if err := enableMacMenuBarHost(root); err != nil {
+		return err
+	}
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
@@ -1852,6 +1874,39 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
+// The Apps launcher asks Spotlight to show its application browser. This
+// release disables the Spotlight agent when Campo is enabled, but we prune
+// com.apple.campo. Keep the other feature flags and existing Dock layout.
+func enableMacApps(root string) error {
+	path := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	flags := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if _, err := plist.Unmarshal(raw, &flags); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	campo, _ := flags["Campo"].(map[string]any)
+	if campo == nil {
+		campo = map[string]any{}
+	}
+	if campo["Enabled"] == false {
+		return nil
+	}
+	campo["Enabled"] = false
+	flags["Campo"] = campo
+	data, err := plist.Marshal(flags, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
 // ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
@@ -2225,7 +2280,11 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 
+	if err := enableMacApps(root); err != nil {
+		return err
+	}
 	dockApps := [][2]string{
+		{"Apps", "file:///System/Applications/Apps.app"},
 		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
@@ -2278,11 +2337,6 @@ func prepareMacOSData(root string) error {
 	}
 
 	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
-	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
-		"MenuBarQFA": map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
 	if err := writeXMLPlist(filepath.Join(ffDir, "IconServices.plist"), map[string]any{
 		"EnhancedGlass":           map[string]any{"Enabled": false},
 		"debug_placeholder_icons": map[string]any{"Enabled": false},

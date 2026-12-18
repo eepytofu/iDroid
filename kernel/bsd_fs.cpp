@@ -28,6 +28,7 @@
 
 #include "cred.h"
 #include "darwin.h"
+#include "diskimage.h"
 #include "download.h"
 #include "loader.h"
 #include "log.h"
@@ -93,13 +94,101 @@ const Mount kMacMounts[] = {
     {"/System/Volumes/Hardware", "apfs", "/dev/disk0s2s3", 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000 | 0x800000, 0x1000005},
 };
 
+// Volumes attached at run time (disk images, kernel/diskimage.cpp): shared by every
+// process, after the fixed ones in the mount table.
+constexpr int kMaxVolumes = 8;
+struct Volume {
+  // Slot zero is the ejector. The others cover opens, including a blocked
+  // O_SHLOCK and the interval before a new executable is mapped.
+  int32_t access_tid[65];
+  uint64_t generation;
+  bool used;
+  bool pending;  // reserved by an attach still moving its folder in: read-only, not yet listed
+  char on[diskimage::kMountPointMax], from[diskimage::kSourceMax], name[256];  // mount point, f_mntfromname, the volume's own name
+  // The attach a pending slot is the work of (its process: pid and start time): a slot whose
+  // process is gone (killed in the middle) is freed (stale_pending).
+  char token[2 * diskimage::kTokenBytes + 1];  // its attachment's (kMarkAttr), "" for none
+  int32_t owner_pid;
+  uint64_t owner_start;
+  char image[1024];                    // the image's guest path
+  uint32_t flags;
+  int32_t fsid;
+  uint64_t image_dev, image_ino;  // the image file it came from
+  uint64_t size, free;            // the volume's, as the image has it
+};
+struct Volumes {
+  shm::Lock lock;
+  std::atomic<uint32_t> gen;  // changes with every attach and detach
+  std::atomic<int> count;
+  // Reservations (pending slots): while there are any, active_mounts settles the stale ones
+  // (an attach killed after placing its folder) before taking its copy.
+  std::atomic<int> pending;
+  shm::Lock places;  // trap::VolumePlaces
+  // Hidden folders of /Volumes an attach or eject may have left (diskimage::in_hidden_folder):
+  // one more while one makes and fills or deletes its folder, never fewer for one killed in
+  // the middle. While there are any, a descriptor's file is looked at too (is_read_only_fd).
+  std::atomic<int> hidden;
+  uint64_t next_generation;
+  Volume v[kMaxVolumes];
+};
+Volumes* g_volumes = nullptr;
+
+// A thread's copy of the attached volumes, taken under the lock when the generation changes:
+// the Mounts active_mounts hands out point into it, so a detach and another attach in that
+// slot meanwhile change nothing a caller is reading.
+struct VolumeCopy {
+  char on[sizeof Volume::on], from[sizeof Volume::from], name[sizeof Volume::name];
+  uint64_t size, free;
+};
+constexpr int kMaxMounts = 8 + kMaxVolumes;
+thread_local Mount t_mounts[kMaxMounts];
+thread_local VolumeCopy t_volumes[kMaxVolumes];
+thread_local int t_nmounts = -1, t_nvolumes = 0;
+thread_local uint32_t t_mounts_gen;
+thread_local bool t_mounts_ssv;
+
+void settle_stale_locked();  // below, with the volume table's other functions
+
 const Mount* active_mounts(int* count) {
-  if (d::g_macos_ssv) {
-    *count = sizeof kMacMounts / sizeof kMacMounts[0];
-    return kMacMounts;
+  const Mount* fixed = d::g_macos_ssv ? kMacMounts : kMounts;
+  int nfixed = d::g_macos_ssv ? static_cast<int>(sizeof kMacMounts / sizeof kMacMounts[0])
+                              : static_cast<int>(sizeof kMounts / sizeof kMounts[0]);
+  if (!g_volumes || g_volumes->gen.load(std::memory_order_acquire) == 0) {
+    t_nvolumes = 0;
+    *count = nfixed;
+    return fixed;
   }
-  *count = sizeof kMounts / sizeof kMounts[0];
-  return kMounts;
+  if (g_volumes->pending.load(std::memory_order_acquire) > 0) settle_stale_locked();
+  uint32_t gen = g_volumes->gen.load(std::memory_order_acquire);
+  if (t_nmounts < 0 || t_mounts_gen != gen || t_mounts_ssv != d::g_macos_ssv) {
+    int n = 0, nv = 0;
+    for (; n < nfixed; ++n) t_mounts[n] = fixed[n];
+    shm::Hold h(g_volumes->lock);
+    for (const Volume& v : g_volumes->v) {
+      if (!v.used || v.pending || n >= kMaxMounts || nv >= kMaxVolumes) continue;
+      VolumeCopy& c = t_volumes[nv++];
+      memcpy(c.on, v.on, sizeof c.on);
+      memcpy(c.from, v.from, sizeof c.from);
+      memcpy(c.name, v.name, sizeof c.name);
+      c.size = v.size;
+      c.free = v.free;
+      t_mounts[n++] = {c.on, "apfs", c.from, v.flags, v.fsid};
+    }
+    t_nmounts = n;
+    t_nvolumes = nv;
+    t_mounts_gen = g_volumes->gen.load(std::memory_order_acquire);
+    t_mounts_ssv = d::g_macos_ssv;
+  }
+  *count = t_nmounts;
+  return t_mounts;
+}
+
+// The attached volume mounted at m, or null for a fixed mount: from this thread's copy as
+// active_mounts last took it (when m was looked up), not taken again in the middle of a call.
+const VolumeCopy* attached_volume(const Mount& m) {
+  for (int i = 0; i < t_nvolumes; ++i)
+    if (strcmp(t_volumes[i].on, m.on) == 0) return &t_volumes[i];
+  return nullptr;
 }
 
 const Mount& mount_of(const char* guest) {
@@ -133,6 +222,11 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   // TotalDataAvailable negative (TotalDataCapacity - TotalSystemCapacity < 0).
   if (!d::g_macos_ssv && strcmp(m.on, "/") == 0) {
     bfree = blocks;
+  }
+  if (const VolumeCopy* v = attached_volume(m); v && v->size) {
+    // A disk image's volume: the image's size and free space, as a mounted one reports.
+    blocks = v->size / bsize;
+    bfree = bavail = v->free / bsize;
   }
   memcpy(out + 0, &bsize, 4);
   memcpy(out + 4, &iosize, 4);
@@ -353,15 +447,6 @@ int clone_entry(char* src, char* dst, bool own, CloneScratch& scratch, int depth
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
   else d::set_owner(dst, -1, guest.st_uid, guest.st_gid, false, true);
   return 0;
-}
-
-// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
-// with the guest's modes, extended attributes and (unless the caller is to own the copy)
-// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
-// copied. Returns a Darwin errno. Keep the scratch space off unrelated fs_call paths.
-__attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own) {
-  CloneScratch scratch;
-  return clone_entry(src, dst, own, scratch, 0);
 }
 
 uint32_t vnode_type(mode_t m) {
@@ -662,6 +747,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (!d::g_macos_ssv && strcmp(mnt.on, "/") == 0) {
       freeb = total;
     }
+    if (const VolumeCopy* v = attached_volume(mnt); v && v->size) total = v->size, freeb = avail = v->free;
     // Not in the order of their bits: SPACEUSED follows SPACEAVAIL, the three of the top
     // come before FSTYPENAME, and OWNER before FSSUBTYPE (tests/abi/volattr.c finds XNU's
     // order from pairs of them).
@@ -682,6 +768,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x2000: {
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
           if (strcmp(mnt.on, "/System/Volumes/Hardware") == 0) vn = "Hardware";
+          if (const VolumeCopy* v = attached_volume(mnt)) vn = v->name;  // an image's volume: its own name
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
           break;
         }
@@ -841,7 +928,7 @@ constexpr uint32_t kCasBsdFlags = 0xc00c4114;
 struct CasBsdFlags { uint32_t expected, desired, actual; };
 
 Sys change_flags(int held, uint64_t arg, bool cas) {
-  if (d::is_macos_sealed_fd(held)) return Sys::fail(d::EROFS_);
+  if (d::is_read_only_fd(held)) return Sys::fail(d::EROFS_);
   struct stat st;
   if (fstat(held, &st) != 0) return Sys::fail(d::err(errno));
   char file[32];
@@ -867,6 +954,19 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 }
 
 }  // namespace
+
+// clonefile: dst becomes a copy of src, a file, a symbolic link or a whole directory tree,
+// with the guest's modes, extended attributes and (unless the caller is to own the copy)
+// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
+// copied. Returns a Darwin errno. Keep the scratch space off unrelated fs_call paths.
+__attribute__((noinline)) int clone_tree(char (&src)[path::kMax], char (&dst)[path::kMax], bool own) {
+  // Between entries only directory descriptors are open, which do not make
+  // a volume busy. Keep the source reserved across the entire recursive copy.
+  VolumeAccess source(src);
+  if (!source) return d::EBUSY_;
+  CloneScratch scratch;
+  return clone_entry(src, dst, own, scratch, 0);
+}
 
 // Unlink must not let a new inode take a name between staging and rename.
 // Finish interrupted saves first while the original name is still visible
@@ -1158,6 +1258,428 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
 void init_ino_cache() {
   if (!g_ino_cache) g_ino_cache = shm::make<InoCache>();
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
+  if (!g_volumes) g_volumes = new (shm::alloc(sizeof(Volumes))) Volumes();
+  d::g_read_only_folders = read_only_folders;
+  d::g_on_attached_volume = on_attached_volume;
+}
+
+namespace {
+// Whether process pid is there (1, its start time, /proc/PID/stat field 22, in *start: with
+// its pid, which process it is, a pid can be reused), gone (0: no such process, or one that
+// ended and is not reaped yet, a zombie) or cannot be told (-1: /proc could not be read, out
+// of descriptors: taken as there). errno is kept: this runs inside other calls, under the
+// volumes' lock, maybe on the signal stack (a small frame, out of line).
+[[gnu::noinline]] int process_start(int pid, uint64_t* start) {
+  int saved = errno;
+  char p[40], buf[512];
+  snprintf(p, sizeof p, "/proc/%d/stat", pid);
+  int fd;
+  do fd = open(p, O_RDONLY | O_CLOEXEC);
+  while (fd < 0 && errno == EINTR);
+  int r = -1;
+  if (fd < 0) {
+    if (errno == ENOENT || errno == ESRCH) r = 0;
+  } else {
+    ssize_t n;
+    do n = read(fd, buf, sizeof buf - 1);
+    while (n < 0 && errno == EINTR);
+    if (n < 0 && errno == ESRCH) r = 0;
+    close(fd);
+    const char* c = nullptr;
+    if (n > 0) {
+      buf[n] = 0;
+      c = strrchr(buf, ')');  // the name can hold spaces and parentheses
+    }
+    // Field 3 (the state) follows ") ": a zombie (Z) or a dead task (X) is gone.
+    if (c && c[1] == ' ' && (c[2] == 'Z' || c[2] == 'X')) {
+      r = 0;
+    } else if (c) {
+      int field = 2;  // the start time is field 22
+      for (; *c && field < 22; ++c)
+        if (*c == ' ') ++field;
+      char* e = nullptr;
+      uint64_t t = *c ? strtoull(c, &e, 10) : 0;
+      if (e && e != c) {
+        *start = t;
+        r = 1;
+      }
+    }
+  }
+  errno = saved;
+  return r;
+}
+
+// This process's start time, 0 when it could not be read (asked again next time).
+uint64_t self_start() {
+  static uint64_t start = 0;
+  static int pid = 0;
+  int now = getpid();
+  if (pid != now) {  // taken again in a forked child
+    uint64_t t;
+    if (process_start(now, &t) != 1) return 0;
+    start = t;
+    pid = now;
+  }
+  return start;
+}
+
+// A pending slot left by an attach whose process is gone (killed between reserving and
+// publishing or cancelling it). One whose process cannot be told about is kept: freeing a
+// live attach's reservation would let a write into its place. Under the lock.
+bool stale_pending(const Volume& v) {
+  if (!v.used || !v.pending || v.owner_pid <= 0) return false;
+  uint64_t start = 0;
+  if (v.owner_pid == getpid()) {
+    start = self_start();
+  } else {
+    int r = process_start(v.owner_pid, &start);
+    if (r == 0) return true;
+    if (r < 0) return false;
+  }
+  // Its pid taken by another process since (an owner_start of 0: not known, taken as the same).
+  return start && v.owner_start && start != v.owner_start;
+}
+
+void free_slot(Volume& v) {
+  if (v.pending) g_volumes->pending.fetch_sub(1, std::memory_order_acq_rel);
+  v.used = false;
+  g_volumes->count.fetch_sub(1, std::memory_order_acq_rel);
+  g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// A reservation made a volume: mounted, seen by every query.
+void unpend(Volume& v) {
+  v.pending = false;
+  v.owner_pid = 0;
+  g_volumes->pending.fetch_sub(1, std::memory_order_acq_rel);
+  g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+}
+
+// Whether a stale reservation's folder is in place, at its mount point carrying its token: 1
+// yes, 0 no (nothing there, a folder without the mark or with another token), -1 cannot be
+// told (the mark could not be read: EIO, ENOMEM...; asked again at the next check). Out of
+// line (a path on the stack), errno kept.
+[[gnu::noinline]] int placed(const Volume& v) {
+  if (!v.token[0]) return 0;
+  int saved = errno;
+  char host[path::kMax], mark[2 * diskimage::kTokenBytes + 2];
+  int r = 0;
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  if (rl + strlen(v.on) < sizeof host) {
+    snprintf(host, sizeof host, "%.*s%s", static_cast<int>(rl), path::root(), v.on);
+    ssize_t n;
+    do n = lgetxattr(host, diskimage::kMarkAttr, mark, sizeof mark - 1);
+    while (n < 0 && errno == EINTR);
+    if (n >= 0) {
+      mark[n] = 0;
+      r = strcmp(mark, v.token) == 0 ? 1 : 0;
+    } else if (errno == ERANGE) {
+      r = 0;  // longer than a token: not this attachment's mark
+    } else if (errno != ENOENT && errno != ENOTDIR && errno != ENODATA) {
+      r = -1;
+    }
+  }
+  errno = saved;
+  return r;
+}
+
+// A stale reservation (stale_pending): its attach was killed. Before its folder moved into
+// place, nothing is left of it: freed. After, the volume is there (and listed, for the next
+// boot to remove): published, so it is mounted and read-only, and an eject takes it away, as
+// if the attach had ended. One whose mark cannot be read stays reserved (read-only, unseen)
+// until a later check can tell. Under the lock.
+void settle(Volume& v) {
+  int r = placed(v);
+  if (r > 0) unpend(v);
+  else if (r == 0) free_slot(v);
+}
+
+// Every stale reservation settled, before a query: one whose attach was killed after placing
+// its folder is listed and found as the volume it is. Under the lock.
+void settle_stale() {
+  for (Volume& v : g_volumes->v)
+    if (stale_pending(v)) settle(v);
+}
+
+void settle_stale_locked() {
+  shm::Hold h(g_volumes->lock);
+  settle_stale();
+}
+}  // namespace
+
+int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending,
+               const char* token) {
+  if (!g_volumes || strlen(on) >= sizeof Volume::on || strlen(from) >= sizeof Volume::from) return -1;
+  int32_t fsid = -1;
+  {
+    shm::Hold h(g_volumes->lock);
+    for (Volume& v : g_volumes->v) {
+      if (stale_pending(v)) settle(v);
+      // One volume or reservation per mount point: remove_volume finds it alone.
+      if (v.used && strcmp(v.on, on) == 0) return -2;
+    }
+    for (int i = 0; i < kMaxVolumes; ++i) {
+      Volume& v = g_volumes->v[i];
+      if (v.used) continue;
+      v = {};
+      v.generation = ++g_volumes->next_generation;
+      snprintf(v.on, sizeof v.on, "%s", on);
+      snprintf(v.from, sizeof v.from, "%s", from);
+      snprintf(v.name, sizeof v.name, "%s", name);
+      snprintf(v.image, sizeof v.image, "%s", image);
+      v.size = size;
+      v.free = free;
+      v.flags = flags;
+      // An fsid of its own (CarbonCore's FileIDTree aborts on a duplicate), past the fixed ones'.
+      v.fsid = 0x1000010 + i;
+      v.image_dev = image_dev;
+      v.image_ino = image_ino;
+      v.pending = pending;
+      if (token) snprintf(v.token, sizeof v.token, "%s", token);
+      if (pending) {
+        v.owner_pid = getpid();
+        v.owner_start = self_start();
+        g_volumes->pending.fetch_add(1, std::memory_order_acq_rel);
+      }
+      v.used = true;
+      g_volumes->count.fetch_add(1, std::memory_order_acq_rel);
+      fsid = v.fsid;
+      break;
+    }
+    if (fsid >= 0) g_volumes->gen.fetch_add(1, std::memory_order_acq_rel);
+  }
+  return fsid;
+}
+
+bool publish_volume(int32_t fsid) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
+    unpend(v);
+    return true;
+  }
+  return false;
+}
+
+bool cancel_volume(int32_t fsid) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || !v.pending || v.fsid != fsid || v.owner_pid != getpid()) continue;
+    free_slot(v);
+    return true;
+  }
+  return false;
+}
+
+bool remove_volume(const char* on) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || strcmp(v.on, on) != 0) continue;
+    free_slot(v);
+    return true;
+  }
+  return false;
+}
+
+bool under_volumes(const char* host_path) {
+  if (!host_path) return false;
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  return strncmp(host_path, path::root(), rl) == 0 && strncmp(host_path + rl, "/Volumes/", 9) == 0 &&
+         host_path[rl + 9] != 0;
+}
+
+// Taken once per thread: an attach started inside a call that holds it (DiskImageMounter's
+// open of an image, do_open: diskimage::opening) is already covered by it.
+thread_local int t_places_depth = 0;
+
+VolumePlaces::VolumePlaces(const char* host_path) {
+  if (g_volumes && under_volumes(host_path)) {
+    if (t_places_depth++ == 0) g_volumes->places.lock();
+    held_ = true;
+  }
+}
+
+VolumePlaces::VolumePlaces(const char* a, const char* b) {
+  if (g_volumes && (under_volumes(a) || under_volumes(b))) {
+    if (t_places_depth++ == 0) g_volumes->places.lock();
+    held_ = true;
+  }
+}
+
+int pin_volume_path(const char* host_path, char* out, size_t cap, int* err) {
+  if (!g_volumes || !under_volumes(host_path)) return -1;
+  VolumePlaces places(host_path);
+  if (d::is_read_only_host_path(host_path)) {
+    *err = EROFS;
+    return -2;
+  }
+  const char* slash = strrchr(host_path, '/');  // under /Volumes/: never the first
+  char parent[path::kMax];
+  snprintf(parent, sizeof parent, "%.*s", static_cast<int>(slash - host_path), host_path);
+  int dir = open(parent, O_PATH | O_DIRECTORY | O_CLOEXEC);
+  if (dir < 0) {
+    *err = errno;
+    return -2;
+  }
+  // Out of the guest's descriptor numbers (a spawn's file actions place descriptors by number).
+  int high = fcntl(dir, F_DUPFD_CLOEXEC, 2000 /* fileport::kPrivate */);
+  close(dir);
+  if (high < 0) {
+    *err = errno;
+    return -2;
+  }
+  if (snprintf(out, cap, "/proc/self/fd/%d/%s", high, slash + 1) >= static_cast<int>(cap)) {
+    close(high);
+    *err = ENAMETOOLONG;
+    return -2;
+  }
+  return high;
+}
+
+VolumePlaces::VolumePlaces() {
+  if (g_volumes) {
+    if (t_places_depth++ == 0) g_volumes->places.lock();
+    held_ = true;
+  }
+}
+
+VolumePlaces::~VolumePlaces() {
+  if (held_ && --t_places_depth == 0) g_volumes->places.unlock();
+}
+
+void hidden_folder_made() {
+  if (g_volumes) g_volumes->hidden.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void hidden_folder_gone() {
+  if (g_volumes) g_volumes->hidden.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  settle_stale();
+  for (const Volume& v : g_volumes->v) {
+    if (!v.used || v.pending || v.image_dev != image_dev || v.image_ino != image_ino) continue;
+    snprintf(on, cap, "%s", v.on);
+    return true;
+  }
+  return false;
+}
+
+VolumeAccess::VolumeAccess(const char* host_path, Kind kind) {
+  if (!g_volumes || !under_volumes(host_path)) return;
+  const char* guest = host_path + path::root_len();
+  if (guest[-1] == '/') --guest;
+  shm::Hold h(g_volumes->lock);
+  for (int i = 0; i < kMaxVolumes; ++i) {
+    Volume& v = g_volumes->v[i];
+    if (!v.used) continue;
+    size_t len = strlen(v.on);
+    if (strncmp(guest, v.on, len) || (guest[len] && guest[len] != '/')) continue;
+    // A killed thread cannot release its reservation. Reclaim only confirmed
+    // deaths, never a /proc error. Check readers only on eject or saturation.
+    auto live = [](int32_t& tid) {
+      uint64_t start;
+      if (tid && process_start(tid, &start) == 0) tid = 0;
+      return tid != 0;
+    };
+    allowed_ = false;
+    if (live(v.access_tid[0])) return;
+    int slot = 0;
+    if (kind == Kind::Eject) {
+      for (auto& tid : v.access_tid)
+        if (live(tid)) return;
+    } else {
+      const int end = static_cast<int>(std::size(v.access_tid));
+      for (slot = 1; slot < end && v.access_tid[slot]; ++slot) {}
+      if (slot == end) {
+        for (slot = 1; slot < end && live(v.access_tid[slot]); ++slot) {}
+        if (slot == end) return;
+      }
+    }
+    v.access_tid[slot] = gettid();
+    volume_ = i;
+    slot_ = slot;
+    generation_ = v.generation;
+    allowed_ = true;
+    return;
+  }
+}
+
+VolumeAccess::~VolumeAccess() {
+  if (volume_ < 0) return;
+  shm::Hold h(g_volumes->lock);
+  Volume& v = g_volumes->v[volume_];
+  // A forced eject may already have reused this mount slot.
+  if (v.used && v.generation == generation_) v.access_tid[slot_] = 0;
+}
+
+bool is_volume(const char* on) {
+  if (!g_volumes) return false;
+  shm::Hold h(g_volumes->lock);
+  settle_stale();
+  for (const Volume& v : g_volumes->v)
+    if (v.used && !v.pending && strcmp(v.on, on) == 0) return true;
+  return false;
+}
+
+int list_volumes(AttachedVolume* out, int cap) {
+  if (!g_volumes) return 0;
+  int n = 0;
+  shm::Hold h(g_volumes->lock);
+  settle_stale();
+  for (const Volume& v : g_volumes->v) {
+    if (!v.used || v.pending || n >= cap) continue;
+    AttachedVolume& a = out[n++];
+    snprintf(a.on, sizeof a.on, "%s", v.on);
+    snprintf(a.image, sizeof a.image, "%s", v.image);
+    a.fsid = v.fsid;
+    a.size = v.size;
+  }
+  return n;
+}
+
+bool volumes_attached() { return g_volumes && g_volumes->count.load(std::memory_order_acquire) > 0; }
+
+bool read_only_folders() {
+  return g_volumes && (g_volumes->count.load(std::memory_order_acquire) > 0 ||
+                       g_volumes->hidden.load(std::memory_order_acquire) > 0);
+}
+
+bool on_attached_volume(const char* host_path) {
+  if (!host_path) return false;
+  // The volumes' files are under the guest's root, at their mount points. Looked up in the
+  // table itself (not this thread's copy, which a caller in the middle of a call may hold).
+  size_t rl = path::root_len();
+  while (rl > 1 && path::root()[rl - 1] == '/') --rl;
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
+  const char* guest = host_path + rl;
+  // An attach's or eject's hidden folder, whether its process still works on it or not.
+  if (diskimage::in_hidden_folder(guest)) return true;
+  if (!volumes_attached()) return false;
+  shm::Hold h(g_volumes->lock);
+  auto under = [guest](const char* on) {
+    size_t len = strlen(on);
+    return len > 0 && strncmp(guest, on, len) == 0 && (guest[len] == 0 || guest[len] == '/');
+  };
+  for (Volume& v : g_volumes->v) {
+    if (!v.used || !under(v.on)) continue;
+    // A reservation whose attach was cut short: freed, protecting nothing any more, or (its
+    // folder in place) mounted, read-only.
+    if (stale_pending(v)) {
+      settle(v);
+      if (!v.used) continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed) {
@@ -1481,6 +2003,18 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
   return false;
 }
 
+// unmount(2) of an attached disk image's volume: true, with the result in *out, when guest
+// is one. Apart from fs_call, whose one frame every call's locals share: a trap runs on the
+// signal stack, which clonefile's recursion (clone_tree) already uses most of.
+[[gnu::noinline]] bool unmount_attached(const char* guest, uint64_t flags, Sys* out) {
+  if (!guest || !volumes_attached()) return false;
+  char host[path::kMax], on[path::kMax];
+  if (path::resolve(guest, true, host, on) != 0 || !is_volume(on)) return false;
+  int e = diskimage::detach(on, (flags & 0x80000) != 0);  // MNT_FORCE
+  *out = e ? Sys::fail(e) : Sys::ok();
+  return true;
+}
+
 // Returns true if n is one of the calls here, with its result in *out.
 // The mount point of the volume with this fsid (nullptr: none).
 const char* mount_point(int32_t fsid) {
@@ -1687,7 +2221,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_mkdirat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      VolumePlaces places(hp);  // checked and made with no attach placing a volume between
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       uint32_t want = static_cast<uint32_t>(a[isat ? 2 : 1]) & 07777;
       if (mkdir(hp, want | 0700) != 0) { *out = Sys::fail(d::err(errno)); return true; }
       if ((want & 0700) != 0700) d::set_guest_mode(hp, -1, want);
@@ -1712,7 +2247,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      VolumePlaces places(hp2);
+      if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       struct stat st;
       if (lstat(hp2, &st) == 0) { *out = Sys::fail(d::EEXIST_); return true; }
       // Only root keeps the source's owners; anyone else owns the copy.
@@ -1724,7 +2260,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
@@ -1733,7 +2269,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies(hp, proc::cred().euid, proc::cred().egid, true))) { *out = Sys::fail(e); return true; }
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | d::AT_REMOVEDIR_DATALESS_));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
@@ -1753,7 +2289,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      VolumePlaces places(hp, hp2);  // the destination's entry made; with RENAME_SWAP the source's too
+      if (d::is_read_only_host_path(hp) || d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if ((e = d::app_bundle_denies_rename(hp, hp2, proc::cred().euid, proc::cred().egid))) { *out = Sys::fail(e); return true; }
       // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
       unsigned lf = (fl & 0x2 ? 2u : 0u) | (fl & 0x4 ? 1u : 0u);
@@ -1766,7 +2303,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int64_t fd = n == B_symlink ? d::AT_FDCWD_ : static_cast<int64_t>(a[1]);
       if ((e = at(fd, lp, false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      VolumePlaces places(hp);
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(symlink(gstr(target), hp));
       return true;
     }
@@ -1778,8 +2316,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
+      VolumePlaces places(hp2);
+      if (d::is_read_only_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
       if (link(hp, hp2) == 0) *out = Sys::ok();
       else {
         e = path::link_fallback(hp, hp2, errno);
@@ -1792,7 +2331,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // not kept.
       if ((e = at(d::AT_FDCWD_, a[0], true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       int r = 0;
       if (static_cast<int32_t>(a[3]) != -1) r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[3]));
       *out = r ? Sys::fail(r) : Sys::ok();
@@ -1890,13 +2429,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int held;
       if (n == B_futimes) {
         int fd = static_cast<int>(a[0]);
-        if (d::is_macos_sealed_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
+        if (d::is_read_only_fd(fd)) { *out = Sys::fail(d::EROFS_); return true; }
         held = hold_file(fd);
         if (held < 0) { *out = Sys::fail(d::EBADF_); return true; }
       } else {
         if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         held = open(hp, O_PATH | O_CLOEXEC);
         if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
       }
@@ -1917,11 +2456,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_truncate:
       if ((e = path::resolve(gstr(a[0]), true, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = checked_truncate(hp, static_cast<off_t>(a[1]));
       return true;
     case B_ftruncate:
-      if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
       if (is_log_file(static_cast<int>(a[0]))) {
         logf("ikernel: pid %d (%s) truncates the kernel log (fd %d): refused", proc::self_pid(), g_exe_path,
              static_cast<int>(a[0]));
@@ -2063,12 +2602,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifo:
+    case B_mkfifo: {
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      VolumePlaces places(hp);
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       *out = host(mkfifo(hp, static_cast<mode_t>(a[1])));
       return true;
+    }
     case B_pathconf: case B_fpathconf: {
       struct stat st;
       if (n == B_pathconf) {
@@ -2139,7 +2680,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         char link[32], target[8];
         path::format_proc_self_fd(link, sizeof link, held);
         if (readlink(link, target, sizeof target) > 0 && target[0] != '/') *out = Sys::fail(d::EINVAL_);
-        else if (d::is_macos_sealed_fd(held)) *out = Sys::fail(d::EROFS_);
+        else if (d::is_read_only_fd(held)) *out = Sys::fail(d::EROFS_);
         else *out = do_setattrlist(held, a[1], a[2], a[3], a[4]);
         close(held);
         return true;
@@ -2172,7 +2713,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
       if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
       if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+      if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
       // The file itself, held from here to the last change (do_setattrlist).
       int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
       if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
@@ -2332,12 +2873,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int flags = (a[5] & 2) ? XATTR_CREATE : (a[5] & 4) ? XATTR_REPLACE : 0;
       int r;
       if (n == B_fsetxattr) {
-        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fsetxattr(static_cast<int>(a[0]), nm, gp<void>(a[2]), a[3], flags);
       } else {
         if ((e = path::resolve(gstr(a[0]), !(a[5] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[5] & 1) ? lsetxattr(hp, nm, gp<void>(a[2]), a[3], flags)
                        : setxattr(hp, nm, gp<void>(a[2]), a[3], flags);
       }
@@ -2351,13 +2892,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = xattr_name(gstr(a[1]), nm, sizeof nm))) { *out = Sys::fail(e); return true; }
       int r;
       if (n == B_fremovexattr) {
-        if (d::is_macos_sealed_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
+        if (d::is_read_only_fd(static_cast<int>(a[0]))) { *out = Sys::fail(d::EROFS_); return true; }
         r = fremovexattr(static_cast<int>(a[0]), nm);
       } else {
         // (path, name, options): XATTR_NOFOLLOW 0x1 asks for the link itself.
         if ((e = path::resolve(gstr(a[0]), !(a[2] & 1), hp))) { *out = Sys::fail(e); return true; }
         if (sandbox::host_path_denied(hp, true)) { *out = Sys::fail(d::EPERM_); return true; }
-        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        if (d::is_read_only_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
         r = (a[2] & 1) ? lremovexattr(hp, nm) : removexattr(hp, nm);
       }
       if (r < 0 && (errno == ENODATA || errno == ENOTSUP || errno == EOPNOTSUPP)) { *out = Sys::fail(d::ENOATTR_); return true; }
@@ -2485,6 +3026,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok();
       return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
+      // unmount(2) of an attached disk image's volume (Finder's eject, umount, diskutil):
+      // it goes, and its files with it (kernel/diskimage.cpp).
+      if (n == B_unmount && unmount_attached(gstr(a[0]), a[1], out)) return true;
       if (n == B_mount || n == B_unmount)
         ILOG(kMissing, "%s %s: pretended", bsd_name(n), n == B_mount ? gstr(a[1]) : gstr(a[0]));
       else

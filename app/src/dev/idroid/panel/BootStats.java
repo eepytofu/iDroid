@@ -46,11 +46,15 @@ final class BootStats {
 
     synchronized void endRestart() { restarting = false; }
 
+    static boolean decoderFlag(String option) {
+        return "--avc-decoder".equals(option) || "--hevc-decoder".equals(option)
+                || "--vp9-decoder".equals(option) || "--av1-decoder".equals(option);
+    }
+
     // Value-less ikernel flags from kernel/main.cpp; every other option takes one value.
     static int optionWidth(String arg) {
         return "--no-qos-nice".equals(arg) || "--sileo".equals(arg)
-                || "--tweaks".equals(arg) || "--avc-decoder".equals(arg)
-                || "--hevc-decoder".equals(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
+                || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg) ? 1 : 2;
     }
 
     /** Keep developer arguments intact while excluding iPhone-only flags on other guests. */

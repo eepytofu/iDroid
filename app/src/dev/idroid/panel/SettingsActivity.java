@@ -465,7 +465,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         switch (p) {
             case CONTROLS: return current != Device.WATCH;
-            case APPS: return current.ios();
+            case APPS: return current.ios() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
@@ -1052,7 +1052,14 @@ public final class SettingsActivity extends Activity {
         }
 
         // APPS
-        if (available(Page.APPS)) {
+        if (current == Device.MAC) {
+            indexSetting(R.string.mac_dmg,
+                    "mac dmg disk image extract apps hfs apfs 安装 应用 解包 提取 磁盘映像", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+            indexSetting(R.string.files_mac_downloads,
+                    "mac downloads files finder 文件 下载 访达 传输", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+        } else if (available(Page.APPS)) {
             indexSetting(R.string.ipa_pick,
                     "ipa tipa install package 安装 应用 包", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
@@ -1571,6 +1578,13 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_apps);
         Device current = Device.current(this);
         LinearLayout g = group(null);
+        if (current == Device.MAC) {
+            row(g, getString(R.string.mac_dmg), getString(R.string.mac_dmg_detail),
+                    v -> MacApps.choose(this));
+            row(g, getString(R.string.files_mac_downloads), getString(R.string.mac_downloads_detail),
+                    v -> MacApps.downloads(this));
+            return;
+        }
         row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                 v -> InstallActivity.pick(this));
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
@@ -2104,8 +2118,8 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+        if (Installer.busy()) {  // Deletion would wait for the installer worker.
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         java.util.List<Device> installed = new java.util.ArrayList<>();
@@ -2131,8 +2145,8 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
-                    if (Installer.busy()) {  // an IPA came while the dialog was open
-                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                    if (Installer.busy()) {  // Work started while the dialog was open.
+                        android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     deleting = true;
@@ -2823,7 +2837,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (Installer.busy()) {
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (Setup.needed(this)) {
