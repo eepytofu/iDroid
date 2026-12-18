@@ -256,6 +256,83 @@ final class MacDesktop {
         return recommendedDpi(w, h);
     }
 
+    /** Resolves landscape {width, height, ppi} for the local macOS display with an optional width cap (0 = Auto/2560). */
+    static int[] resolveLocalGeometry(int maxWidthCap, int displayW, int displayH, int displayDpi) {
+        int w = Math.max(displayW, displayH);
+        int h = Math.min(displayW, displayH);
+        if (w < 1280 || h < 720) {
+            w = DEFAULT_WIDTH;
+            h = DEFAULT_HEIGHT;
+        }
+        int cap = maxWidthCap > 0 ? Math.max(1280, Math.min(2560, maxWidthCap)) : 2560;
+        if (w > cap) {
+            h = Math.round(h * ((float) cap / w));
+            w = cap;
+        }
+        w &= ~1;
+        h &= ~1;
+        // Caps below 2560 use recommended desktop DPI (<=160 ppi) so CoreDisplay keeps native 1.0x
+        // scaling instead of picking a half-size 2.0x HiDPI mode on high-DPI tablet/phone panels.
+        int ppi = (maxWidthCap > 0 && w < 2560)
+                ? recommendedDpi(w, h)
+                : (displayDpi >= 120 && displayDpi <= 1000 ? displayDpi : 416);
+        return new int[] {w, h, ppi};
+    }
+
+    /**
+     * Resolves macOS panel geometry considering Desktop-on-a-computer precedence and whether an
+     * external monitor is active (the local width cap only applies to the built-in display).
+     */
+    static int[] resolvePanelGeometry(Config cfg, boolean externalDisplay, int localMaxWidthCap,
+                                      int displayW, int displayH, int displayDpi) {
+        if (cfg != null && cfg.enabled) {
+            return resolveGeometry(cfg, displayW, displayH, displayDpi);
+        }
+        return resolveLocalGeometry(externalDisplay ? 0 : localMaxWidthCap, displayW, displayH, displayDpi);
+    }
+
+    /**
+     * Filters local width caps to those that produce distinct, effective dimensions on this display
+     * (always keeping 0 = Auto first, and skipping caps wider than the display's Auto width).
+     */
+    static int[] localResolutionChoiceCaps(int[] allCaps, int displayW, int displayH, int displayDpi) {
+        int[] auto = resolveLocalGeometry(0, displayW, displayH, displayDpi);
+        List<Integer> kept = new ArrayList<>();
+        int lastW = -1, lastH = -1;
+        for (int cap : allCaps) {
+            if (cap <= 0) {
+                kept.add(0);
+                continue;
+            }
+            if (cap > auto[0]) continue;
+            int[] g = resolveLocalGeometry(cap, displayW, displayH, displayDpi);
+            if (g[0] == lastW && g[1] == lastH) continue;
+            kept.add(cap);
+            lastW = g[0];
+            lastH = g[1];
+        }
+        int[] out = new int[kept.size()];
+        for (int i = 0; i < kept.size(); i++) out[i] = kept.get(i);
+        return out;
+    }
+
+    /** Maps a saved width cap to its checked index in {@link #localResolutionChoiceCaps}. */
+    static int selectedLocalResolutionIndex(int[] choiceCaps, int savedCap,
+                                            int displayW, int displayH, int displayDpi) {
+        for (int i = 0; i < choiceCaps.length; i++) {
+            if (choiceCaps[i] == savedCap) return i;
+        }
+        if (savedCap > 0) {
+            int[] savedGeom = resolveLocalGeometry(savedCap, displayW, displayH, displayDpi);
+            for (int i = 0; i < choiceCaps.length; i++) {
+                if (choiceCaps[i] <= 0) continue;
+                int[] g = resolveLocalGeometry(choiceCaps[i], displayW, displayH, displayDpi);
+                if (g[0] == savedGeom[0] && g[1] == savedGeom[1] && g[2] == savedGeom[2]) return i;
+            }
+        }
+        return 0;
+    }
+
     /** Resolves landscape {width, height, ppi} for macOS panel and scrcpy virtual display. */
     static int[] resolveGeometry(Config cfg, int displayW, int displayH, int displayDpi) {
         Preset p = cfg != null && cfg.preset != null ? cfg.preset : Preset.AUTO;

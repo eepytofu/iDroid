@@ -234,8 +234,11 @@ SigFd acquire_sig_fd(const char* guest_path, const proc::ExecImage* img, const F
 }
 
 // The signature of the executable at guest_path, or, given img, of the file a process
-// started from it runs (which may since have been replaced at that path).
-Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
+// started from it runs (which may since have been replaced at that path). Returns nullptr
+// (and sets *err_out to a Linux errno) when the executable cannot be opened, without caching
+// the failure so transient errors like EMFILE do not poison subsequent lookups.
+Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* err_out = nullptr) {
+  if (err_out) *err_out = 0;
   CacheState* cache = ensure_cache();
   const uint32_t h = path_hash(guest_path);
   const FileId ran = img ? FileId{img->dev, img->ino, img->size, img->mtime_ns} : FileId{};
@@ -255,7 +258,9 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
            guest_path, img->host_pid);
   }
   if (sfd.fd < 0) {
-    if (Sig* c = find(cache, h, guest_path, now)) return c;
+    if (now.ino) {
+      if (Sig* c = find(cache, h, guest_path, now)) return c;
+    }
     if (img && img->fd >= 0 && img->host_pid == getpid() && now.ino) {
       sfd = open_image(*img, now);
     }
@@ -264,14 +269,18 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr) {
       if (fd >= 0) {
         sfd = SigFd(fd, true, 0);
         if (fstat(fd, &st) == 0) now = file_id(st);
+      } else {
+        sfd.err = errno;
       }
     }
   }
-  codesign_parse::ParsedSig tmp{};
-  if (sfd.fd >= 0) {
-    codesign_parse::parse_macho_signature(sfd.fd, &tmp, /*eager_cdhash=*/false,
-                                          /*keep_superblob=*/false);
+  if (sfd.fd < 0) {
+    if (err_out) *err_out = sfd.err ? sfd.err : (resolved ? EIO : ENOENT);
+    return nullptr;
   }
+  codesign_parse::ParsedSig tmp{};
+  codesign_parse::parse_macho_signature(sfd.fd, &tmp, /*eager_cdhash=*/false,
+                                        /*keep_superblob=*/false);
   const size_t path_len = strlen(guest_path) + 1;
   const size_t need = align8(path_len) + align8(tmp.ents_len) + align8(tmp.der_len);
   const size_t used = cache->pool_used ? align8(cache->pool_used) : 8u;
@@ -342,6 +351,7 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   const bool self = proc::image_of(proc::self_pid(), own, sizeof own, &img) && strcmp(own, guest_path) == 0;
   Hold lock(g_sig_mu);
   const Sig* s = sig_of(guest_path, self ? &img : nullptr);
+  if (!s) return false;
   const uint8_t* ents = sig_ents(g_state, *s);
   if (!ents || s->parsed.ents_len <= 8) return false;
   char want[200];
@@ -380,17 +390,32 @@ Sys csops(Ctx&, const uint64_t* a) {
   proc::ExecImage img;
   if (!proc::image_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
   switch (ops) {
-    case 0: {  // STATUS: as a hardened, validated platform binary: CS_VALID, HARD, KILL,
-               // RESTRICT, ENFORCEMENT, REQUIRE_LV, ENTITLEMENTS_VALIDATED, DYLD_PLATFORM,
-               // PLATFORM_BINARY, SIGNED (daemons trust entitlements only when validated)
-      uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x4000000 | 0x20000000;
+    case 0: {  // STATUS: platform binaries report CS_PLATFORM_BINARY; third-party apps
+               // (non-empty developer/App Store/sideload Team ID outside immutable system
+               // paths) keep CS_VALID | CS_ENTITLEMENTS_VALIDATED | CS_DYLD_PLATFORM |
+               // CS_SIGNED so securityd/tccd still honor their signed entitlements without
+               // granting Apple platform-binary privileges.
+      uint32_t flags = codesign_parse::kCsBaseFlags | codesign_parse::kCsPlatformBinary;
+      if (!codesign_parse::is_system_binary_path(gpath)) {
+        Hold lock(g_sig_mu);
+        int open_err = 0;
+        const Sig* s = sig_of(gpath, &img, &open_err);
+        if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
+        flags = codesign_parse::status_flags_for(gpath, s->parsed);
+      }
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
       return Sys::ok();
     }
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
       Hold lock(g_sig_mu);
-      Sig* s = sig_of(gpath, &img);
+      int open_err = 0;
+      Sig* s = sig_of(gpath, &img, &open_err);
+      if (!s) {
+        if (open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
+        memset(reinterpret_cast<void*>(uaddr), 0, 20);
+        return Sys::ok();
+      }
       if (!s->parsed.has_cdhash && s->parsed.cd_pending) {
         SigFd sfd = acquire_sig_fd(gpath, &img, s->file);
         auto res = codesign_parse::ensure_cdhash_status(&s->parsed, sfd.fd);
@@ -406,14 +431,18 @@ Sys csops(Ctx&, const uint64_t* a) {
     case 6: {  // PIDOFFSET: Mach-O slice offset inside a fat binary (off_t)
       if (usize < 8) return Sys::fail(d::ERANGE_);
       Hold lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
-      uint64_t off = s->parsed.slice_offset;
+      int open_err = 0;
+      const Sig* s = sig_of(gpath, &img, &open_err);
+      if (!s && open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
+      uint64_t off = s ? s->parsed.slice_offset : 0;
       memcpy(reinterpret_cast<void*>(uaddr), &off, 8);
       return Sys::ok();
     }
     case 10: {  // BLOB: embedded CS_SuperBlob (0xfade0cc0)
       Hold lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
+      int open_err = 0;
+      const Sig* s = sig_of(gpath, &img, &open_err);
+      if (!s) return Sys::fail(d::err(open_err ? open_err : ENOENT));
       if (s->parsed.superblob_len == 0) return Sys::fail(d::ENOENT_);
       if (usize < 8) return Sys::fail(d::ERANGE_);
       if (usize < s->parsed.superblob_len) {
@@ -437,14 +466,22 @@ Sys csops(Ctx&, const uint64_t* a) {
     }
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB
       Hold lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
+      int open_err = 0;
+      const Sig* s = sig_of(gpath, &img, &open_err);
+      if (!s) {
+        if (open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
+        int e = copy_token(nullptr, 0, usize, uaddr);
+        return e ? Sys::fail(e) : Sys::ok();
+      }
       int e = ops == 7 ? copy_token(sig_ents(g_state, *s), s->parsed.ents_len, usize, uaddr)
                        : copy_token(sig_der(g_state, *s), s->parsed.der_len, usize, uaddr);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 11: case 14: {  // IDENTITY, TEAMID
       Hold lock(g_sig_mu);
-      const Sig* s = sig_of(gpath, &img);
+      int open_err = 0;
+      const Sig* s = sig_of(gpath, &img, &open_err);
+      if (!s) return Sys::fail(d::err(open_err ? open_err : ENOENT));
       const char* id = ops == 11 ? s->parsed.ident : s->parsed.team;
       if (!id[0]) return Sys::fail(d::ENOENT_);
       if (usize < 8) return Sys::fail(d::ERANGE_);
@@ -457,8 +494,17 @@ Sys csops(Ctx&, const uint64_t* a) {
       memcpy(reinterpret_cast<uint8_t*>(uaddr) + 8, id, idlen);
       return Sys::ok();
     }
-    case 17: {  // VALIDATION_CATEGORY: platform
-      uint32_t cat = 1;
+    case 17: {  // VALIDATION_CATEGORY: platform (1) for OS/Apple binaries, development (3)
+                // or App Store (4) for third-party binaries carrying a Team ID outside
+                // immutable system paths.
+      uint32_t cat = codesign_parse::kValidationCategoryPlatform;
+      if (!codesign_parse::is_system_binary_path(gpath)) {
+        Hold lock(g_sig_mu);
+        int open_err = 0;
+        const Sig* s = sig_of(gpath, &img, &open_err);
+        if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
+        cat = codesign_parse::validation_category_for(gpath, s->parsed);
+      }
       if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &cat, 4);
       return Sys::ok();
     }

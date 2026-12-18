@@ -50,12 +50,7 @@ final class SendToAndroid {
     private static final FileFilter REGULAR_FILES = File::isFile;
     private static SendToAndroid instance;
 
-    interface Exporter {
-        Uri export(File f);
-    }
-
     private final Context context;
-    private final Exporter exporter;
     private final Map<String, String> sizes = new HashMap<>();  // path: "size time" at the last look
     private final Runnable lookTask = this::look;
     private Handler handler;
@@ -65,13 +60,8 @@ final class SendToAndroid {
     private String sinceKey, doneKey;
     private File lastStorage, sendDir, downloadsDir;
 
-    SendToAndroid(Context c) {
-        this(c, null);
-    }
-
-    SendToAndroid(Context c, Exporter exporter) {
+    private SendToAndroid(Context c) {
         context = c.getApplicationContext();
-        this.exporter = exporter;
     }
 
     static synchronized void start(Context c) {
@@ -166,22 +156,20 @@ final class SendToAndroid {
             Device device = Device.current(context);  // one device for the whole look
             File storage = device.ios() ? IosFiles.localStorage(context, device) : null;
             refreshRoots(IosFiles.rootsState(context, device, storage));
-            if (device.ios()) {
-                if (storage != null) {
-                    if (!storage.equals(lastStorage)) {
-                        lastStorage = storage;
-                        sendDir = new File(storage, FOLDER);
-                        downloadsDir = new File(storage, "Downloads");
-                    }
-                    sendFolder(sendDir);
-                    copyDownloads(device, downloadsDir);
-                } else {
-                    if (watched != null) unwatch();
-                    lastStorage = null;
-                    sendDir = null;
-                    downloadsDir = null;
-                    copyDownloads(device, null);
+            if (SendToAndroidState.shouldUnwatch(watched != null, lastStorage, storage)) unwatch();
+            if (storage != null) {
+                if (!storage.equals(lastStorage)) {
+                    lastStorage = storage;
+                    sendDir = new File(storage, FOLDER);
+                    downloadsDir = new File(storage, "Downloads");
                 }
+                sendFolder(sendDir);
+                copyDownloads(device, downloadsDir);
+            } else {
+                lastStorage = null;
+                sendDir = null;
+                downloadsDir = null;
+                if (device.ios()) copyDownloads(device, null);
             }
         } else {
             refreshRoots(IosFiles.rootsState(context));
@@ -193,10 +181,6 @@ final class SendToAndroid {
             roots = state;
             IosFiles.rootsChanged(context);
         }
-    }
-
-    private Uri exportFile(File f) {
-        return exporter != null ? exporter.export(f) : export(f);
     }
 
     private void sendFolder(File dir) {
@@ -216,7 +200,7 @@ final class SendToAndroid {
             if (f.getName().startsWith(".")) continue;
             if (!settled(f) || !done(f)) continue;  // still being written, or not known to be done
             String v = version(f);
-            Uri u = exportFile(f);
+            Uri u = export(f);
             if (u == null) continue;  // tried again next look
             if (!v.equals(version(f)) || !done(f)) {
                 // Written to while it was copied: the copy is not the file.
@@ -239,7 +223,7 @@ final class SendToAndroid {
      * written, or whose copy failed, keeps it behind, and the copies made past it are kept in
      * "done" so that they are not made again.
      */
-    void copyDownloads(Device d, File dir) {
+    private void copyDownloads(Device d, File dir) {
         if (prefs == null) prefs = context.getSharedPreferences("send-to-android", Context.MODE_PRIVATE);
         if (d != lastDownloadsDevice) {
             lastDownloadsDevice = d;
@@ -271,7 +255,7 @@ final class SendToAndroid {
                 waiting = Math.min(waiting, m);
                 continue;
             }
-            Uri u = exportFile(f);
+            Uri u = export(f);
             if (u == null || !key.equals(f.getName() + "\n" + version(f))) {
                 if (u != null) context.getContentResolver().delete(u, null, null);
                 waiting = Math.min(waiting, m);  // failed or changed: again at a later look
@@ -283,27 +267,11 @@ final class SendToAndroid {
             done.add(key);
             newest = Math.max(newest, m);
         }
-        long mark = waiting == Long.MAX_VALUE ? newest : Math.max(since, Math.min(newest, waiting - 1));
+        long mark = SendToAndroidState.downloadMark(since, newest, waiting);
         Set<String> currentDone = done != null ? done : storedDone;
         // What the mark now covers needs no record.
-        Set<String> kept;
-        if (currentDone.isEmpty()) {
-            kept = Collections.emptySet();
-        } else {
-            kept = new HashSet<>();
-            for (String k : currentDone) {
-                int nl = k.indexOf('\n');
-                if (nl < 0) continue;
-                String[] parts = k.substring(nl + 1).split(" ");
-                if (parts.length == 2) {
-                    try {
-                        if (Long.parseLong(parts[1]) > mark) kept.add(k);
-                    } catch (NumberFormatException ignored) {
-                    }
-                }
-            }
-        }
-        if (mark == since && kept.equals(storedDone)) return;
+        Set<String> kept = SendToAndroidState.pruneDone(mark, currentDone);
+        if (!SendToAndroidState.downloadsChanged(since, mark, storedDone, kept)) return;
         prefs.edit().putLong(sinceKey, mark).putStringSet(doneKey, kept).apply();
     }
 

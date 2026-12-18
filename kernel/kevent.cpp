@@ -124,7 +124,6 @@ struct Kq {
 };
 
 constexpr int kMaxKnotes = 16384;
-constexpr int kMaxKqs = 4096;
 constexpr int kWlHash = 8192;  // power of 2, >= 2 * kMaxKqs
 constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_WL_SYNC_WAKE = 0x8,
                    NOTE_WL_END_OWNERSHIP = 0x20, NOTE_WL_DISCOVER_OWNER = 0x80,
@@ -2317,7 +2316,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   if (which == 375) flags = static_cast<uint32_t>(a[7]);
   if (which == 375) {
     // kevent_id(id, changelist, nchanges, eventlist, nevents, data_out, data_available, flags)
-    int out = 0, first_err = 0;
+    int out = 0;
     KevHold h;
     int wkq = find_workloop(a[0], true);
     if (wkq < 0) return trap::Sys::fail(d::ENOMEM_);
@@ -2334,14 +2333,10 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
             memcpy(&e.ext[3], reinterpret_cast<void*>(ch.ext[1]), 8);  // the value seen
           store(a[3] + static_cast<uint64_t>(out) * 72, 374, e);
           ++out;
-        } else if (!first_err) {
-          first_err = err;
+        } else {
+          return trap::Sys::fail(err);
         }
       }
-    }
-    if (first_err && !out) {
-      ILOG(kMissing, "kevent_id %#llx flags %#x: errno %d", (unsigned long long)a[0], flags, first_err);
-      return trap::Sys::fail(first_err);
     }
     return trap::Sys::ok(static_cast<uint64_t>(out));
   }
@@ -2479,6 +2474,13 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       futex_call(&g_kqs[kq].seq, FUTEX_WAIT_PRIVATE, static_cast<int>(seq), tp);
     }
     g_kqs[kq].waiters.fetch_sub(1, std::memory_order_release);
+    // thread_terminate has interrupted the wait: the thread ends without taking events.
+    if (thread_ending()) {
+      KevHold h;
+      --g_kqs[kq].active_refs;
+      try_reclaim_closed_kq(kq);
+      return trap::Sys::fail(d::EINTR_);
+    }
   }
 }
 

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -752,13 +753,23 @@ var watchCodePatches = []codePatch{
 	{addr: 0x1C3C03CFC, expect: []uint32{0xD503237F}, words: []uint32{0xD65F03C0}},
 }
 
-// macOS 27.2.1 (26B131, MacBookAir10,1): libsystem_malloc's xzone pointer-range reservation
+// macOS 27.2.1 (26B131, MacBookAir10,1).
+const macNativeGlyphAddr = 0x18F2F57EC
+
+// libsystem_malloc's xzone pointer-range reservation
 // probes a fixed 40-bit address (0x7180000000 + 24 GiB), where 39-bit Android hosts map
 // Bionic/linker64/stack, so fixed mach_vm_map returns KERN_NO_SPACE (3). Clearing the
 // strict-abort flag lets libmalloc take its built-in fallback cleanly. Unlike
 // watchCodePatches, this patch is required with and without a GPU and is never restored.
 var macCodePatches = []codePatch{
 	{addr: 0x181E8C00C, expect: []uint32{0x39556108}, words: []uint32{0x52800008}},
+
+	// CoreUI's metric-centred symbol glyphs: use the existing native-size
+	// rasterizer for small glyphs too (mov w26, #0). The 2x bitmap is valid,
+	// but its Core Image downsample returns transparent pixels on the guest
+	// Metal path. IconServices then caches just the coloured enclosure.
+	// Choose the scale before CoreUI computes both the transform and the bounds.
+	{addr: macNativeGlyphAddr, sum: "e10ae31aa3d6786c60df39869a99d9d07b89b7a79a6041fd6940598a83edd1a0", words: []uint32{0x5280001A}},
 }
 
 // The patches of the caches that have their own, by the UUID in the main file's header;
@@ -1463,7 +1474,33 @@ func imageAddresses(main string, names []string) ([]uint64, error) {
 	return at, err
 }
 
-const macCachePatchVersion = "mac-4\n" // mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune; mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin
+// mac-1: libmalloc fallback; mac-2: .resolve/33, umask perms, 8-bit FB, LaunchAgents prune;
+// mac-3: HW cursor (CAUseSWCursor=false); mac-4: admin group darwin; mac-5: native-size CoreUI symbols.
+const macCachePatchVersion = "mac-5\n"
+
+// The index still points at the old, empty symbols after upgrading CoreUI.
+// Drop only the generated indexes before login. IconServices reuses the shared
+// image store, including all the unrelated app icons.
+func clearMacIconIndexes(root string) error {
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	indexes, err := fs.Glob(r.FS(), "private/var/folders/??/*/C/com.apple.iconservices/store.index")
+	if err != nil {
+		return err
+	}
+	var failures []error
+	for _, p := range indexes {
+		if st, err := r.Lstat(p); err == nil && st.Mode().IsRegular() {
+			if err := r.Remove(p); err != nil && !os.IsNotExist(err) {
+				failures = append(failures, err)
+			}
+		}
+	}
+	return errors.Join(failures...)
+}
 
 func refreshMacCachePatches(root string) error {
 	if !isMac(root) {
@@ -1484,14 +1521,29 @@ func refreshMacCachePatches(root string) error {
 		return nil
 	}
 	stamp := filepath.Join(root, "System/Library/Caches/idroid/cache-patches.version")
-	if b, err := os.ReadFile(stamp); err == nil && string(b) == macCachePatchVersion {
+	previous, err := os.ReadFile(stamp)
+	if err == nil && string(previous) == macCachePatchVersion {
 		return nil
 	}
 	if err := patchCache(dir); err != nil {
 		return err
 	}
-	if err := repairMacOSData(root); err != nil {
-		return err
+	// mac-4 already has the data repairs. The icon-only upgrade need not
+	// rewrite preferences or rebuild the launchd directories a second time.
+	if string(previous) != "mac-4\n" {
+		if err := repairMacOSData(root); err != nil {
+			return err
+		}
+	}
+	switch string(previous) {
+	case "", "mac-1\n", "mac-2\n", "mac-3\n", "mac-4\n":
+		// Only invalidate on caches that received the glyph fix. A damaged
+		// icon cache must not prevent a boot or affect other users' indexes.
+		if slices.ContainsFunc(activePatches, func(p codePatch) bool { return p.addr == macNativeGlyphAddr }) {
+			if err := clearMacIconIndexes(root); err != nil {
+				fmt.Fprintf(os.Stderr, "fwprep: cannot refresh macOS icon indexes: %v\n", err)
+			}
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(stamp), 0o755); err != nil {
 		return err

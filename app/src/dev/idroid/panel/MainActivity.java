@@ -54,6 +54,13 @@ public final class MainActivity extends Activity {
     private DisplayManager displayManager;
     private android.os.PowerManager powerManager;
     private Object thermalListener;
+    private boolean powerSave;
+    private int thermalStatus;
+    private boolean hasSyncedRefresh;
+    private int lastRefreshDisplayId;
+    private float lastRefreshModeHz;
+    private float lastRefreshLiveHz;
+    private boolean lastRefreshCapped;
     private int lastDisplayRotationState = -1;
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override public void onDisplayAdded(int displayId) { }
@@ -95,7 +102,15 @@ public final class MainActivity extends Activity {
     @android.annotation.TargetApi(29)
     private void registerThermalListener() {
         if (powerManager == null) return;
-        android.os.PowerManager.OnThermalStatusChangedListener l = status -> syncDisplayRefreshRate();
+        android.os.PowerManager.OnThermalStatusChangedListener l =
+                new android.os.PowerManager.OnThermalStatusChangedListener() {
+                    @Override
+                    public void onThermalStatusChanged(int status) {
+                        if (thermalListener != this) return;
+                        thermalStatus = status;
+                        syncDisplayRefreshRate();
+                    }
+                };
         powerManager.addThermalStatusListener(getMainExecutor(), l);
         thermalListener = l;
     }
@@ -110,15 +125,22 @@ public final class MainActivity extends Activity {
     }
 
     @android.annotation.TargetApi(29)
+    private int currentThermalStatus() {
+        return powerManager != null ? powerManager.getCurrentThermalStatus() : 0;
+    }
+
+    @android.annotation.TargetApi(29)
     private boolean isThermallyThrottled() {
-        return powerManager != null
-                && powerManager.getCurrentThermalStatus() >= android.os.PowerManager.THERMAL_STATUS_MODERATE;
+        return thermalStatus >= android.os.PowerManager.THERMAL_STATUS_MODERATE;
+    }
+
+    private void refreshPowerState() {
+        powerSave = powerManager != null && powerManager.isPowerSaveMode();
+        thermalStatus = Build.VERSION.SDK_INT >= 29 ? currentThermalStatus() : 0;
     }
 
     private boolean isDisplayRateCapped() {
-        if (powerManager == null) return false;
-        return powerManager.isPowerSaveMode()
-                || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
+        return powerSave || (Build.VERSION.SDK_INT >= 29 && isThermallyThrottled());
     }
 
     @SuppressWarnings("deprecation")
@@ -146,9 +168,23 @@ public final class MainActivity extends Activity {
         android.view.Display.Mode mode = d.getMode();
         float modeHz = mode != null ? mode.getRefreshRate() : 0f;
         float liveHz = d.getRefreshRate();
-        if (modeHz > 0f || liveHz > 0f) {
-            DisplayLink.displayRefreshRate(d.getDisplayId(), modeHz, liveHz, isDisplayRateCapped());
-        }
+        if (!(modeHz > 0f || liveHz > 0f)) return;
+        int displayId = d.getDisplayId();
+        boolean capped = isDisplayRateCapped();
+        boolean unchanged = hasSyncedRefresh
+                && displayId == lastRefreshDisplayId
+                && Float.floatToIntBits(modeHz) == Float.floatToIntBits(lastRefreshModeHz)
+                && Float.floatToIntBits(liveHz) == Float.floatToIntBits(lastRefreshLiveHz)
+                && capped == lastRefreshCapped;
+        // Re-check native frame flow when uncapped and liveHz is a valid rate below modeHz,
+        // since silent vendor caps can start while idle and only latch once frames flow.
+        if (unchanged && (capped || !(modeHz > 0f && liveHz >= 30f && liveHz < modeHz))) return;
+        hasSyncedRefresh = true;
+        lastRefreshDisplayId = displayId;
+        lastRefreshModeHz = modeHz;
+        lastRefreshLiveHz = liveHz;
+        lastRefreshCapped = capped;
+        DisplayLink.displayRefreshRate(displayId, modeHz, liveHz, capped);
     }
 
     private Kernel.EndListener end;  // Kernel.onEnd while this activity is the one
@@ -851,7 +887,9 @@ public final class MainActivity extends Activity {
             return;
         }
         resumed = true;
+        refreshPowerState();
         syncMacDisplay();
+        syncDisplayRefreshRate();
         if (quickActions != null) quickActions.setActive(!isInPictureInPictureMode());
         if (mic != null) mic.focus(hasWindowFocus() && !isInPictureInPictureMode());
         if (mac && panel != null) panel.reloadMacPrefs();
@@ -928,6 +966,10 @@ public final class MainActivity extends Activity {
             else displayManager.registerDisplayListener(displayListener, volumeHandler);
         }
         if (Build.VERSION.SDK_INT >= 29) registerThermalListener();
+        android.content.IntentFilter powerSaveFilter = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSaveFilter, android.content.Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(powerSaveMode, powerSaveFilter);
+        refreshPowerState();
         if (orientationLock != null) orientationLock.start();
         android.view.Display startDisplay = currentDisplay();
         lastDisplayRotationState = displayRotationState(startDisplay);
@@ -995,9 +1037,6 @@ public final class MainActivity extends Activity {
         android.content.IntentFilter ringer = new android.content.IntentFilter(android.media.AudioManager.RINGER_MODE_CHANGED_ACTION);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(ringerMode, ringer, android.content.Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(ringerMode, ringer);
-        android.content.IntentFilter powerSave = new android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED);
-        if (Build.VERSION.SDK_INT >= 33) registerReceiver(powerSaveMode, powerSave, android.content.Context.RECEIVER_NOT_EXPORTED);
-        else registerReceiver(powerSaveMode, powerSave);
         if (macExternal != null) macExternal.start();
         if (Device.current(this) == Device.PHONE) motionLink = MotionLink.start(this);
         if (Device.current(this).ios()) LocationLink.start(this);  // while iDroid is in front (where the permission is granted)
@@ -1039,6 +1078,7 @@ public final class MainActivity extends Activity {
     private final android.content.BroadcastReceiver powerSaveMode = new android.content.BroadcastReceiver() {
         @Override
         public void onReceive(android.content.Context context, android.content.Intent intent) {
+            powerSave = powerManager != null && powerManager.isPowerSaveMode();
             syncDisplayRefreshRate();
         }
     };
@@ -1234,6 +1274,9 @@ public final class MainActivity extends Activity {
         link.stop();
         if (homeReady != null) homeReady.stop();
         if (macExternal != null) macExternal.stop();
+        hasSyncedRefresh = false;
+        powerSave = false;
+        thermalStatus = 0;
         link = new PanelLink(panel, this);
         panel.setLink(link);
         super.onStop();

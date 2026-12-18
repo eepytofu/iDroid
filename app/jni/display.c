@@ -237,17 +237,15 @@ static void send_showing(void) {  // g_lock held
   if (sent != (ssize_t)sizeof p) shutdown(g_client, SHUT_RDWR);
 }
 
-enum { kFlowFrames = 6 };
 static struct DisplayRefreshState g_display_state;  // active display refresh selection state (g_client_lock)
 static int64_t g_display_sent_ns;                   // last kDisplayRefresh period sent on g_client (g_client_lock)
-static int64_t g_frame_times[kFlowFrames];          // recent frame arrival timestamps (g_client_lock)
+static int64_t g_frame_times[kDisplayFlowFrames];   // recent frame arrival timestamps (g_client_lock)
 static int g_frame_idx;                             // next slot in g_frame_times (g_client_lock)
 
-// True when frames are arriving continuously (>= kFlowFrames in 250 ms, newest within 100 ms).
 static int frames_flowing_locked(int64_t now_ns) {  // g_client_lock held
-  const int64_t newest = g_frame_times[(g_frame_idx + kFlowFrames - 1) % kFlowFrames];
+  const int64_t newest = g_frame_times[(g_frame_idx + kDisplayFlowFrames - 1) % kDisplayFlowFrames];
   const int64_t oldest = g_frame_times[g_frame_idx];
-  return oldest > 0 && (now_ns - newest) <= 100000000LL && (now_ns - oldest) <= 250000000LL;
+  return display_frames_flowing(oldest, newest, now_ns);
 }
 
 static void send_display_refresh_locked(void) {  // g_client_lock held
@@ -832,7 +830,7 @@ static void serve(int fd) {
       pthread_mutex_lock(&g_client_lock);
       if (had_frame) {
         g_frame_times[g_frame_idx] = t0;
-        g_frame_idx = (g_frame_idx + 1) % kFlowFrames;
+        g_frame_idx = (g_frame_idx + 1) % kDisplayFlowFrames;
       }
       send_display_refresh_locked();
       pthread_mutex_unlock(&g_client_lock);

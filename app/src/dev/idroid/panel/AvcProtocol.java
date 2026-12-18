@@ -204,8 +204,42 @@ final class AvcProtocol {
             if (size < start + 3 || (data[start] & 0x81) != 0 ||
                     (data[start + 1] & 0xf8) != 0 || (data[start + 1] & 7) == 0)
                 throw new IOException("Bad HEVC NAL header");
+        } else {
+            size = stripTrailingNonVcl(data, size);
         }
         return size;
+    }
+
+    // Per ITU-T H.264 7.4.1.2.3, SEI (6), AUD (9), and filler (12) NALs after VCL slices
+    // start a new Annex B access unit. Some AVCC/MP4 streams append a trailing SEI after
+    // an IDR slice, which stalls Samsung Exynos s5p-mfc-dec on the first picture.
+    // Strip only trailing SEI/AUD/filler suffixes that follow the last VCL slice.
+    static int stripTrailingNonVcl(byte[] buf, int len) {
+        boolean seenVcl = false;
+        int trailingStart = -1;
+        int i = 0;
+        while (i + 3 < len) {
+            int sc = 0;
+            if (i + 4 < len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1)
+                sc = 4;
+            else if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+                sc = 3;
+            if (sc == 0) {
+                i++;
+                continue;
+            }
+            int type = buf[i + sc] & 31;
+            if (type >= 1 && type <= 5) {
+                seenVcl = true;
+                trailingStart = -1;
+            } else if (seenVcl && (type == 6 || type == 9 || type == 12)) {
+                if (trailingStart < 0) trailingStart = i;
+            } else {
+                trailingStart = -1;
+            }
+            i += sc + 1;
+        }
+        return trailingStart > 0 ? trailingStart : len;
     }
 
     // The decoder can return older frames while we wait for an input buffer. Register

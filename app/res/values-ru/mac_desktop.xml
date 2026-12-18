@@ -61,6 +61,28 @@
     <string name="mac_desktop_mode_mirror_sdk_desc">Совместимое зеркалирование экрана с вводом SDK для Android 8.0–9</string>
     <string name="mac_desktop_mode_external">Внешний дисплей / DeX</string>
     <string name="mac_desktop_mode_external_desc">Прямое подключение USB-C HDMI/DP, DeX или дисплей рабочего стола разработчика без scrcpy</string>
+    <string name="mac_desktop_video_codec">Видеокодек</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">Более эффективное сжатие сохраняет чёткость текста и плавность градиентов (рекомендуется, если устройство поддерживает этот кодек)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">Совместим с большинством кодировщиков на старых устройствах</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">Самое эффективное сжатие на устройствах с аппаратным кодировщиком AV1</string>
+
+    <string name="mac_desktop_video_bitrate">Битрейт видео</string>
+    <string name="mac_desktop_video_bitrate_24">24 Мбит/с</string>
+    <string name="mac_desktop_video_bitrate_24_desc">Требует меньшей пропускной способности и подходит для беспроводного ADB</string>
+    <string name="mac_desktop_video_bitrate_40">40 Мбит/с</string>
+    <string name="mac_desktop_video_bitrate_40_desc">Баланс между детализацией и чёткостью цветовых переходов (рекомендуется)</string>
+    <string name="mac_desktop_video_bitrate_60">60 Мбит/с</string>
+    <string name="mac_desktop_video_bitrate_60_desc">Высокое качество при разрешении QHD или WQXGA через USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 Мбит/с</string>
+    <string name="mac_desktop_video_bitrate_80_desc">Максимальное качество изображения при подключении по USB</string>
+
+    <string name="mac_desktop_full_range_color">Полный цветовой диапазон BT.709</string>
+    <string name="mac_desktop_full_range_color_on">Запрашивает вывод BT.709 в полном диапазоне (0–255), чтобы цвета не выглядели блеклыми (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">Использует цветовой диапазон и матрицу преобразования цвета, заданные кодировщиком по умолчанию</string>
+
     <string name="mac_desktop_swap_alt_cmd">Поменять Alt ↔ Cmd</string>
     <string name="mac_desktop_swap_alt_cmd_on">Alt действует как Command (⌘), а Meta/Win — как Option (⌥) — удобно на клавиатурах Windows/Linux</string>
     <string name="mac_desktop_swap_alt_cmd_off">Стандартное сопоставление: Alt → Option (⌥), Meta/Win/Cmd → Command (⌘)</string>

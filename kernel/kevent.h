@@ -10,6 +10,8 @@
 
 namespace idroid::kevent {
 
+constexpr int kMaxKqs = 4096;
+
 trap::Sys kqueue_create();
 bool is_kqueue(int fd);
 bool is_internal_fd(int fd);

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../../gpu/host/gpu_perf.hpp"
@@ -542,12 +543,17 @@ void test_frame_thread_names() {
         "the host's service thread and the display relay's");
   for (const char* comm : {"rvg-control", "rvg-refresh", "rvg-ring0-0", "rvg-surfaces-0",
                            "rvg-lane-0", "rvg-queue-0", "rvg-lane", "rvg-queue\n",
-                           "rvg-helper", "rvg-helper\n"}) {
+                           "rvg-helper", "rvg-helper\n", "ImageReader-117", "mali-event-hand"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
     check(GpuPerf::is_frame_thread(comm), comm);
   }
-  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-queuer", "rvg-helpers"}) {
+  for (const char* comm : {"rvg-compile-0", "rvg-views-age", "rvg-shape-age", "rvg-event-waits",
+                           "rvg-queuer", "rvg-helpers"}) {
     check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+    check(!GpuPerf::is_frame_thread(comm), comm);
+  }
+  for (const char* comm : {"mali-utility-wo", "mali-mem-purge", "mali-cmar-backe", "ImageReader"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
     check(!GpuPerf::is_frame_thread(comm), comm);
   }
   check(GpuPerf::is_frame_thread("gpu-client-0"), "guest requests are placed");
@@ -593,10 +599,18 @@ void test_exynos2400_plan() {
   check(plan.why == "the P set is 6 of the 6 CPUs that may run (1959 to 3110 MHz)",
         "and preserves the full hardware frequency range");
 
-  // Narrowed to fewer than four P cores disables pinning temporarily.
+  // Narrowed to three live P cores on a 6-P-core SoC still meets the live floor of three.
   fake.allowed = {7, 8, 9};
   plan = gpu_plan(fake.policies, fake.allowed);
-  check(!plan.has_p_cores, "fewer than four allowed P cores disables pinning");
+  check(plan.has_p_cores && joined(plan.cpus) == "7,8,9",
+        "Exynos 2400e keeps pinning when narrowed to three live P cores");
+
+  // Narrowed to fewer than three live P cores disables pinning temporarily.
+  fake.allowed = {8, 9};
+  plan = gpu_plan(fake.policies, fake.allowed);
+  check(!plan.has_p_cores, "fewer than three allowed P cores disables pinning");
+  check(plan.why == "none (the live P set is 2 of 2 CPUs: fewer than three)",
+        "and reports the live floor");
 
   // Exynos 2500 10-core layout (2E + 5M + 2B + 1X) keeps its 8 P cores with or without E cores.
   fake.policies = exynos2500();
@@ -681,6 +695,524 @@ void test_deferred_scan_after_throttle() {
         "burst thread is pinned once the deferred scan runs");
 }
 
+// The policies of a MediaTek Dimensity 9400 (MT6991): 4x A720 at 2.400 GHz, 3x X4 at 3.300 and
+// one Cortex-X925 at 3.626, each cluster a policy of its own.
+std::vector<GpuPolicy> mt6991() {
+  return {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}, {3626000, {7}}};
+}
+
+void test_mt6991_cpuset_and_hotplug() {
+  // (a) Cpuset excludes prime core 7 while policy7 is present: 4 hardware P cores, 3 live -> 4-6.
+  {
+    GpuPlan full = gpu_plan(mt6991(), {0, 1, 2, 3, 4, 5, 6, 7});
+    check(full.has_p_cores && joined(full.cpus) == "4,5,6,7",
+          "MT6991 full topology pins to all four P cores (4-7)");
+    GpuPlan cpuset = gpu_plan(mt6991(), {0, 1, 2, 3, 4, 5, 6});
+    check(cpuset.has_p_cores && joined(cpuset.cpus) == "4,5,6",
+          "MT6991 with cpuset 0-6 keeps pinning onto the three X4 cores (4-6)");
+    check(cpuset.why == "the P set is 3 of the 7 CPUs that may run (2400 to 3626 MHz)",
+          "and keeps the full hardware frequency span");
+    GpuPlan narrow = gpu_plan(mt6991(), {0, 1, 2, 3, 4, 5});
+    check(!narrow.has_p_cores, "MT6991 narrowed to 0-5 (two live P cores) disables pinning");
+    check(narrow.why == "none (the live P set is 2 of 6 CPUs: fewer than three)",
+          "and names the live P-core floor");
+  }
+
+  // (b) True Linux hotplug: after init() observes policy7 online, cpu7 goes offline and Linux
+  // returns -EBUSY on policy7/cpuinfo_max_freq so sysfs_policies() drops policy7. GpuPerf retains
+  // observed hardware policies across replans, so pinning stays active on 4-6.
+  // (c) Narrowing further to 0-5 (only 2 live P cores) disables pinning and unpins previously
+  // pinned frame threads back onto 0-5 so they do not oversubscribe two cores.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.threads = {{101, "reims-vgpu.wind"}, {102, "gpu-client-0"}};
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(30));
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+          "MT6991 starts pinned to 4-7 with all cores online");
+    check(joined(fake.affinities[101]) == "4,5,6,7" && joined(fake.affinities[102]) == "4,5,6,7",
+          "initial scan pins both frame threads to 4-7");
+
+    // Hotplug cpu7 offline: policy7 disappears from sysfs_policies().
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+          "hotplugging cpu7 offline retains policy7 in observed topology and pins to 4-6");
+    check(joined(fake.affinities[101]) == "4,5,6" && joined(fake.affinities[102]) == "4,5,6",
+          "frame threads are re-pinned to 4-6 across single-core hotplug");
+
+    // Narrow further to 0-5 (only 2 live P cores left): disable pinning and release old pins.
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(!perf.has_p_cores(), "narrowing to 0-5 disables P-core pinning");
+    check(joined(fake.affinities[101]) == "0,1,2,3,4,5" &&
+              joined(fake.affinities[102]) == "0,1,2,3,4,5",
+          "previously pinned frame threads are unpinned onto 0-5");
+
+    // A late thread spawning while unpinned gets render priority only and no set_cpus call.
+    const size_t pins_before = fake.pins.size();
+    fake.threads.push_back({103, "m2v-submit"});
+    fake.now += std::chrono::milliseconds(500);
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before,
+          "new frame thread while unpinned is not handed an affinity mask");
+
+    // Hotplugging cpu6 and cpu7 back online restores 4-7 pinning for all frame threads.
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+          "restoring 0-7 re-enables full 4-7 P-core pinning");
+    check(joined(fake.affinities[101]) == "4,5,6,7" &&
+              joined(fake.affinities[102]) == "4,5,6,7" &&
+              joined(fake.affinities[103]) == "4,5,6,7",
+          "all frame threads are pinned onto 4-7 once restored");
+  }
+
+  // A prime policy already offline before startup cannot be observed from sysfs, so startup
+  // stays unpinned until cpu7 comes online at least once; after that it is remembered across a
+  // later hotplug offline.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    check(!perf.has_p_cores(),
+          "policy7 already offline before startup cannot be observed from sysfs");
+
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7",
+          "once cpu7 comes online, policy7 is observed and pinning enables on 4-7");
+
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    perf.apply_placement();
+    check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+          "a later hotplug offline of cpu7 now remembers policy7 and stays pinned on 4-6");
+  }
+}
+
+void test_small_pcore_topologies_stay_unpinned() {
+  // (d) Genuine 3P+5E topologies (both single-P-cluster and 1+2+5 tri-cluster) stay unpinned.
+  const std::vector<GpuPolicy> three_p_two_cluster = {{1800000, {0, 1, 2, 3, 4}},
+                                                      {2600000, {5, 6, 7}}};
+  const std::vector<GpuPolicy> three_p_tri_cluster = {
+      {1800000, {0, 1, 2, 3, 4}}, {2500000, {5, 6}}, {3000000, {7}}};
+  for (const auto& topo : {three_p_two_cluster, three_p_tri_cluster}) {
+    GpuPlan full = gpu_plan(topo, {0, 1, 2, 3, 4, 5, 6, 7});
+    check(!full.has_p_cores && full.why == "none (the P set is 3 of 8 CPUs: fewer than four)",
+          "genuine 3P+5E topology stays unpinned with all cores allowed");
+    GpuPlan p_only = gpu_plan(topo, {5, 6, 7});
+    check(!p_only.has_p_cores && p_only.why == "none (the P set is 3 of 8 CPUs: fewer than four)",
+          "genuine 3P+5E topology stays unpinned even with E cores excluded");
+  }
+
+  // Genuine 2P+6E topology stays unpinned.
+  const std::vector<GpuPolicy> two_p = {{1800000, {0, 1, 2, 3, 4, 5}}, {2600000, {6, 7}}};
+  GpuPlan two_p_full = gpu_plan(two_p, {0, 1, 2, 3, 4, 5, 6, 7});
+  check(!two_p_full.has_p_cores &&
+            two_p_full.why == "none (the P set is 2 of 8 CPUs: fewer than four)",
+        "genuine 2P+6E topology stays unpinned with all cores allowed");
+  GpuPlan two_p_only = gpu_plan(two_p, {6, 7});
+  check(!two_p_only.has_p_cores &&
+            two_p_only.why == "none (the P set is 2 of 8 CPUs: fewer than four)",
+        "genuine 2P+6E topology stays unpinned even with E cores excluded");
+
+  Fake fake;
+  g = &fake;
+  fake.policies = three_p_tri_cluster;
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.threads = {{101, "reims-vgpu.wind"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  perf.apply_placement();
+  check(!perf.has_p_cores() && fake.nices.size() == 1 && fake.pins.empty(),
+        "3P+5E gets render priority with zero affinity pins");
+}
+
+void test_staged_cpu_recovery_while_unpinned() {
+  Fake fake;
+  g = &fake;
+  fake.policies = mt6991();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+  fake.threads = {{100, "gpu-host"}, {101, "reims-vgpu.wind"}, {102, "gpu-client-0"}};
+  GpuPerf perf(seam_say, test_seams());
+  perf.init();
+  fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(40));
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6",
+        "MT6991 at 0-6 starts pinned to 4-6");
+  check(fake.pins.size() == 2 && joined(fake.affinities[101]) == "4,5,6" &&
+            joined(fake.affinities[102]) == "4,5,6" && fake.affinities.count(100) == 0,
+        "initial 0-6 scan pins only the two frame threads to 4-6");
+
+  // Shrink allowed CPUs to 0-4 (only one live P core), and spawn a new frame thread (103) while
+  // placement is disabled. Previously pinned threads restore to 0-4; 103 stays untouched.
+  fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+  fake.allowed = {0, 1, 2, 3, 4};
+  fake.threads.push_back({103, "m2v-submit"});
+  fake.now += std::chrono::milliseconds(100);
+  perf.apply_placement();
+  check(!perf.has_p_cores(), "shrinking 0-6 to 0-4 disables P-core placement");
+  check(fake.pins.size() == 4 && joined(fake.affinities[101]) == "0,1,2,3,4" &&
+            joined(fake.affinities[102]) == "0,1,2,3,4",
+        "previously pinned workers restore affinity to 0-4");
+  check(fake.affinities.count(103) == 0 && fake.affinities.count(100) == 0,
+        "never-pinned threads receive zero set_cpus calls at 0-4");
+
+  // CPU 5 comes back online (0-5, still only two live P cores so placement stays disabled).
+  // Linux keeps the explicit 0-4 mask on 101 and 102 until GpuPerf refreshes it to 0-5.
+  fake.allowed = {0, 1, 2, 3, 4, 5};
+  fake.now += std::chrono::milliseconds(100);
+  perf.apply_placement();
+  check(!perf.has_p_cores(), "staged expansion 0-4 to 0-5 keeps P-core placement disabled");
+  check(fake.pins.size() == 6 && joined(fake.affinities[101]) == "0,1,2,3,4,5" &&
+            joined(fake.affinities[102]) == "0,1,2,3,4,5",
+        "staged expansion 0-4 to 0-5 refreshes restored masks to 0-5");
+  check(fake.affinities.count(103) == 0 && fake.affinities.count(100) == 0,
+        "never-pinned threads still receive zero set_cpus calls on 0-4 to 0-5");
+
+  // Steady state at 0-5 makes zero redundant set_cpus calls across scan, place_thread, and boost_tid.
+  const size_t pins_at_0_5 = fake.pins.size();
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(perf.place_thread(101, "reims-vgpu.wind"), "steady place_thread at 0-5 succeeds");
+  check(perf.boost_tid(102, -8, true), "steady boost_tid at 0-5 succeeds");
+  check(fake.pins.size() == pins_at_0_5,
+        "steady 0-5 makes zero extra set_cpus calls across scan, place_thread, and boost_tid");
+
+  // Unobserved affinity drift while unpinned at 0-5 (e.g. a fast hotplug bounce) repairs only the
+  // drifted managed thread.
+  fake.affinities[101] = {0, 1, 2, 3};
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  check(fake.pins.size() == pins_at_0_5 + 1 && fake.pins.back().first == 101 &&
+            joined(fake.affinities[101]) == "0,1,2,3,4,5",
+        "drifted restored mask at 0-5 is repaired without touching intact or never-pinned threads");
+
+  // Exiting thread 102 is pruned from managed affinity tracking; reusing tid 102 while still
+  // unpinned does not hand the new thread an affinity mask.
+  fake.threads.erase(fake.threads.begin() + 2);
+  fake.affinities.erase(102);
+  fake.now += std::chrono::milliseconds(500);
+  perf.apply_placement();
+  fake.threads.insert(fake.threads.begin() + 2, {102, "m2v-complete"});
+  fake.allowed = {0, 1, 2, 3, 4};
+  fake.now += std::chrono::milliseconds(100);
+  const size_t pins_before_shrink = fake.pins.size();
+  perf.apply_placement();
+  check(fake.pins.size() == pins_before_shrink + 1 && fake.pins.back().first == 101 &&
+            joined(fake.affinities[101]) == "0,1,2,3,4" && fake.affinities.count(102) == 0 &&
+            fake.affinities.count(103) == 0,
+        "dead tid is pruned so a recycled tid spawned while unpinned is never touched by set_cpus");
+
+  // Full recovery to 0-7 re-enables placement and pins all live frame threads onto 4-7.
+  fake.policies = mt6991();
+  fake.allowed = {0, 1, 2, 3, 4, 5, 6, 7};
+  fake.now += std::chrono::milliseconds(100);
+  perf.apply_placement();
+  check(perf.has_p_cores() && joined(perf.p_cpus()) == "4,5,6,7" &&
+            joined(fake.affinities[101]) == "4,5,6,7" &&
+            joined(fake.affinities[102]) == "4,5,6,7" &&
+            joined(fake.affinities[103]) == "4,5,6,7",
+        "returning to 0-7 pins all frame threads back onto 4-7");
+}
+
+void test_boost_tid_serialized_with_scan() {
+  // Deterministic check: boost_tid holds lock_ across plan selection, set_cpus, and tracking so a
+  // concurrent apply_placement during set_cpus defers via pending_scan_ instead of racing.
+  {
+    static GpuPerf* active_perf = nullptr;
+    static bool raced_scan_attempted = false;
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.threads = {{101, "reims-vgpu.wind"}, {104, "display-link-rx"}};
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(50));
+    auto seams = test_seams();
+    seams.set_cpus = [](int32_t tid, const std::vector<int>& cpus) {
+      const int rc = seam_set_cpus(tid, cpus);
+      if (tid == 104 && active_perf && !raced_scan_attempted) {
+        raced_scan_attempted = true;
+        g->allowed = {0, 1, 2, 3, 4};
+        std::thread([] { active_perf->apply_placement(); }).join();
+      }
+      return rc;
+    };
+    GpuPerf perf(seam_say, seams);
+    perf.init();
+    perf.apply_placement();
+    active_perf = &perf;
+    raced_scan_attempted = false;
+    check(perf.boost_tid(104, -8, true), "direct boost_tid pins display-link-rx under lock");
+    active_perf = nullptr;
+    check(raced_scan_attempted && fake.scans == 1 && perf.has_pending_scan(),
+          "apply_placement racing with boost_tid defers cleanly instead of interleaving");
+
+    // Complete the deferred scan after allowed shrank to 0-4, then expand 0-4 -> 0-5.
+    perf.apply_placement();
+    check(!perf.has_p_cores() && joined(fake.affinities[101]) == "0,1,2,3,4" &&
+              joined(fake.affinities[104]) == "0,1,2,3,4",
+          "deferred scan after boost_tid restores both scanned and boost_tid threads to 0-4");
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    perf.apply_placement();
+    check(joined(fake.affinities[101]) == "0,1,2,3,4,5" &&
+              joined(fake.affinities[104]) == "0,1,2,3,4,5",
+          "subsequent 0-4 to 0-5 expansion refreshes boost_tid thread alongside scanned workers");
+  }
+
+  // Multi-threaded stress across 0-6 -> 0-4 -> 0-5 -> 0-7 transitions between boost_tid and scan.
+  {
+    static std::mutex seam_mu;
+    static Fake shared;
+    shared = Fake{};
+    shared.policies = mt6991();
+    shared.allowed = {0, 1, 2, 3, 4, 5, 6};
+    shared.threads = {{100, "gpu-host"}, {101, "reims-vgpu.wind"}, {104, "display-link-rx"}};
+    shared.now = std::chrono::steady_clock::time_point(std::chrono::seconds(60));
+
+    GpuPerf::Seams seams;
+    seams.policies = []() {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      return shared.policies;
+    };
+    seams.allowed = []() {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      return shared.allowed;
+    };
+    seams.threads = []() {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      ++shared.scans;
+      return shared.threads;
+    };
+    seams.set_nice = [](int32_t tid, int nice_val) {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      shared.nices.push_back({tid, nice_val});
+      return 0;
+    };
+    seams.set_cpus = [](int32_t tid, const std::vector<int>& cpus) {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      shared.pins.push_back({tid, cpus});
+      shared.affinities[tid] = cpus;
+      return 0;
+    };
+    seams.get_cpus = [](int32_t tid, std::vector<int>* cpus) {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      auto it = shared.affinities.find(tid);
+      if (it == shared.affinities.end()) return -1;
+      *cpus = it->second;
+      return 0;
+    };
+    seams.now = []() {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      return shared.now;
+    };
+    struct SayLocked {
+      static void say(const char* fmt, ...) {
+        char line[512];
+        va_list ap;
+        va_start(ap, fmt);
+        vsnprintf(line, sizeof line, fmt, ap);
+        va_end(ap);
+        std::lock_guard<std::mutex> hold(seam_mu);
+        shared.log.push_back(line);
+      }
+    };
+
+    GpuPerf perf(&SayLocked::say, seams);
+    perf.init();
+    perf.apply_placement();
+    check(joined(shared.affinities[101]) == "4,5,6" &&
+              joined(shared.affinities[104]) == "4,5,6",
+          "initial scan pins both frame workers before concurrent churn");
+    const std::vector<int> stages[] = {
+        {0, 1, 2, 3, 4, 5, 6},
+        {0, 1, 2, 3, 4},
+        {0, 1, 2, 3, 4, 5},
+        {0, 1, 2, 3, 4, 5, 6, 7},
+    };
+    std::thread booster([&]() {
+      for (int i = 0; i < 200; ++i) {
+        perf.boost_tid(104, -8, true);
+      }
+    });
+    std::thread scanner([&]() {
+      for (int i = 0; i < 200; ++i) {
+        {
+          std::lock_guard<std::mutex> hold(seam_mu);
+          shared.allowed = stages[i % 4];
+          shared.now += std::chrono::milliseconds(500);
+        }
+        perf.apply_placement();
+      }
+    });
+    booster.join();
+    scanner.join();
+
+    // Settle on staged 0-4 -> 0-5 after concurrent churn and verify consistent final masks.
+    {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      shared.allowed = {0, 1, 2, 3, 4};
+      shared.now += std::chrono::milliseconds(500);
+    }
+    perf.apply_placement();
+    {
+      std::lock_guard<std::mutex> hold(seam_mu);
+      shared.allowed = {0, 1, 2, 3, 4, 5};
+      shared.now += std::chrono::milliseconds(500);
+    }
+    perf.apply_placement();
+    check(joined(shared.affinities[101]) == "0,1,2,3,4,5" &&
+              joined(shared.affinities[104]) == "0,1,2,3,4,5" &&
+              shared.affinities.count(100) == 0,
+          "concurrent boost_tid and apply_placement settle cleanly onto 0-5 after staged recovery");
+  }
+}
+
+void test_managed_affinity_recycled_tids_and_client_rename() {
+  // (1) Managed TIDs recycled as non-frame threads right across an allowed transition or after
+  // direct boost_tid() are unconditionally pruned from managed_affinity_.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.threads = {{101, "reims-vgpu.wind"}};
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(70));
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    perf.apply_placement();
+    check(perf.boost_tid(105, -8, true), "direct boost_tid pins tid 105 at 0-6");
+
+    // Both 101 and 105 exit and are recycled as non-frame threads right as allowed shrinks to 0-4
+    // (which clears boosted_, while 105 was never in boosted_).
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4};
+    fake.threads = {{101, "rvg-compile-0"}, {105, "rvg-compile-1"}};
+    fake.affinities.clear();
+    fake.now += std::chrono::milliseconds(100);
+    const size_t pins_before_nonframe = fake.pins.size();
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before_nonframe,
+          "non-frame threads on recycled tids receive zero set_cpus calls");
+
+    // Recycle 101 and 105 again as frame threads on 0-4 -> 0-5: because the non-frame scan pruned
+    // managed_affinity_, neither new frame thread gets a spurious unpinned set_cpus call.
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.threads = {{101, "m2v-submit"}, {105, "display-link-rx"}};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before_nonframe && fake.affinities.empty(),
+          "managed_affinity_ pruned non-frame recycled tids across allowed change and boost_tid");
+  }
+
+  // (2) Managed TID recycled directly as a different frame thread right before an allowed change
+  // (with no intermediate scan observing the TID absent) drops stale tracking without set_cpus.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.threads = {{101, "reims-vgpu.wind"}, {102, "gpu-client-0"}};
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(80));
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    perf.apply_placement();
+
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(joined(fake.affinities[101]) == "0,1,2,3,4,5" &&
+              joined(fake.affinities[102]) == "0,1,2,3,4,5",
+          "both frame threads refresh to 0-5 before tid 102 exits");
+
+    // Tid 102 exits and is recycled immediately as m2v-complete right before 0-5 -> 0-4.
+    fake.threads[1] = {102, "m2v-complete"};
+    fake.affinities.erase(102);
+    fake.allowed = {0, 1, 2, 3, 4};
+    fake.now += std::chrono::milliseconds(100);
+    const size_t pins_before = fake.pins.size();
+    perf.apply_placement();
+    check(fake.pins.size() == pins_before + 1 && fake.pins.back().first == 101 &&
+              joined(fake.affinities[101]) == "0,1,2,3,4" && fake.affinities.count(102) == 0,
+          "tid recycled as a different frame thread before allowed change gets zero set_cpus calls");
+  }
+
+  // (3) In-place gpu-client-0 -> display-link-rx rename preserves managed_affinity_ both when
+  // renamed at 0-4 before 0-4 -> 0-5 and when renamed at 0-6 before 0-6 -> 0-4.
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.threads = {{104, "gpu-client-0"}};
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(90));
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    check(perf.place_thread(104, "gpu-client-0") && joined(fake.affinities[104]) == "4,5,6",
+          "gpu-client-0 starts pinned on 4-6");
+
+    // Shrink 0-6 -> 0-4, then rename in place to display-link-rx at 0-4 before 0-4 -> 0-5.
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(joined(fake.affinities[104]) == "0,1,2,3,4", "gpu-client-0 restores to 0-4");
+    fake.threads[0].comm = "display-link-rx";
+    check(perf.boost_tid(104, -8, true), "in-place rename to display-link-rx calls boost_tid at 0-4");
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(joined(fake.affinities[104]) == "0,1,2,3,4,5",
+          "display-link-rx renamed at 0-4 keeps managed_affinity_ and refreshes to 0-5");
+  }
+  {
+    Fake fake;
+    g = &fake;
+    fake.policies = mt6991();
+    fake.allowed = {0, 1, 2, 3, 4, 5, 6};
+    fake.threads = {{104, "gpu-client-0"}};
+    fake.now = std::chrono::steady_clock::time_point(std::chrono::seconds(100));
+    GpuPerf perf(seam_say, test_seams());
+    perf.init();
+    check(perf.place_thread(104, "gpu-client-0"), "gpu-client-0 placed at 0-6");
+    fake.threads[0].comm = "display-link-rx";
+    check(perf.boost_tid(104, -8, true) && joined(fake.affinities[104]) == "4,5,6",
+          "in-place rename to display-link-rx at 0-6 stays pinned to 4-6");
+
+    // Shrink 0-6 -> 0-4 and expand 0-4 -> 0-5 after the 0-6 rename.
+    fake.policies = {{2400000, {0, 1, 2, 3}}, {3300000, {4, 5, 6}}};
+    fake.allowed = {0, 1, 2, 3, 4};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(joined(fake.affinities[104]) == "0,1,2,3,4",
+          "display-link-rx renamed at 0-6 is not stranded on 4-6 when shrinking to 0-4");
+    fake.allowed = {0, 1, 2, 3, 4, 5};
+    fake.now += std::chrono::milliseconds(100);
+    perf.apply_placement();
+    check(joined(fake.affinities[104]) == "0,1,2,3,4,5",
+          "display-link-rx renamed at 0-6 refreshes cleanly on 0-4 to 0-5");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -703,6 +1235,11 @@ int main() {
   test_exynos2400_plan();
   test_dynamic_replan_and_cpuset_reset();
   test_deferred_scan_after_throttle();
+  test_mt6991_cpuset_and_hotplug();
+  test_small_pcore_topologies_stay_unpinned();
+  test_staged_cpu_recovery_while_unpinned();
+  test_boost_tid_serialized_with_scan();
+  test_managed_affinity_recycled_tids_and_client_rename();
   printf("%s: %d failure(s)\n", failures ? "FAIL" : "ok", failures);
   return failures != 0;
 }
