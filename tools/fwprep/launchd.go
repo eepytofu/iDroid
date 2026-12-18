@@ -19,7 +19,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v30\n"
+const launchdPruneVersion = "p1-2-v31\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -188,7 +188,6 @@ var launchdDisabledLabels = []string{
 	"com.apple.biomesyncd",
 	"com.apple.videosubscriptionsd",
 	"com.apple.gamed",
-	"com.apple.gamepolicyd",
 	"com.apple.passd",
 	"com.apple.seserviced",
 	"com.apple.frauddefensed",
@@ -358,6 +357,8 @@ var accountServiceLabels = []string{
 //	connections, such as an iAP2 GPS receiver. Keep the Mach services on demand without
 //	starting any of the hardware transports at boot.
 var launchdReenabledLabels = append([]string{
+	// GPUserExperienceProxy needs GamePolicy to complete gamecontrollerd's Home action.
+	"com.apple.gamepolicyd",
 	"com.apple.accessoryd",
 	"com.apple.biomed",
 	"com.apple.searchd",
