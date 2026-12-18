@@ -92,3 +92,4 @@ Retain-fixed-function-two-plane-multiply-outside-inp.patch
 Runtime-recheck-idle-retirement-after-its-unlocked-w.patch
 Use-the-bare-variant-s-blend-state-when-drawing-with.patch
 air-recognize-float3-mad-from-libmpv-s-OpenGL-ES-sha.patch
+Runtime-narrow-pass-home-transitions-and-drop-duplic.patch
