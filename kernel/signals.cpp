@@ -40,6 +40,7 @@
 #include "log.h"
 #include "memobj.h"
 #include "proc.h"
+#include "threads.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -61,7 +62,8 @@ thread_local ThreadHost* g_tls_th = nullptr;
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
-// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal) are excluded.
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal)
+// are excluded.
 static constexpr int kDeliverableDarwinSigs[] = {
     1 /*SIGHUP*/,  2 /*SIGINT*/,   3 /*SIGQUIT*/,  6 /*SIGABRT*/,  13 /*SIGPIPE*/,
     14 /*SIGALRM*/, 15 /*SIGTERM*/, 16 /*SIGURG*/,  18 /*SIGTSTP*/, 19 /*SIGCONT*/,
@@ -78,7 +80,8 @@ static bool is_deliverable_darwin_sig(int dsig) {
 
 static int deliverable_linux_to_darwin(int lsig) {
   if (lsig == SIGSYS || lsig == SIGSEGV || lsig == SIGBUS || lsig == SIGILL ||
-      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal)
+      lsig == SIGTRAP || lsig == SIGFPE || lsig == kDumpSignal || lsig == kSuspendSignal ||
+      lsig == kTerminateSignal)
     return 0;
   int dsig = proc::linux_signal_to_darwin(lsig);
   return is_deliverable_darwin_sig(dsig) ? dsig : 0;
@@ -91,6 +94,7 @@ int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(v
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kTerminateSignal);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&set, lsig);
@@ -109,6 +113,7 @@ static void dump_signal_mask(int how) {
   sigemptyset(&set);
   sigaddset(&set, kDumpSignal);
   sigaddset(&set, kSuspendSignal);
+  sigaddset(&set, kTerminateSignal);
   pthread_sigmask(how, &set, nullptr);
 }
 extern char g_exe_path[1024];
@@ -176,13 +181,32 @@ ThreadHost* live_find(uint32_t port) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE) == port) return th;
   }
-  // task_threads can hand out another name for a thread whose own name was dropped: it
-  // names the same port, whose stable key the thread keeps.
+  // task_threads can hand out another name for a thread whose own name was dropped, and a
+  // right moved through a message (thread_create_running's reply) comes back under a new one:
+  // each names the same port, whose stable key the thread keeps.
   uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
   if (!key) return nullptr;
   for (auto& slot : g_live) {
     ThreadHost* th = slot.load(std::memory_order_acquire);
     if (th && __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE) == key) return th;
+  }
+  return nullptr;
+}
+
+// The live thread whose port has the stable key `key`. A thread's own name can be stale (a
+// thread_create_running thread's is moved away by the reply, and the name can later stand for
+// another port), so only the key says which thread a port is. A thread with no key yet has
+// its own name's, as live_threads derives it.
+ThreadHost* live_find_key(uint64_t key) {
+  for (auto& slot : g_live) {
+    ThreadHost* th = slot.load(std::memory_order_acquire);
+    if (!th) continue;
+    uint64_t k = __atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE);
+    if (!k) {
+      uint32_t own = __atomic_load_n(&th->thread_port, __ATOMIC_ACQUIRE);
+      if (own) k = ipc::kobject_key(own, mig::Kobj::kThread);
+    }
+    if (k == key) return th;
   }
   return nullptr;
 }
@@ -193,18 +217,37 @@ long futex(int32_t* word, int op, int32_t val, const struct timespec* ts = nullp
 
 int32_t load(const int32_t* w) { return __atomic_load_n(w, __ATOMIC_SEQ_CST); }
 
-// Stands still with the guest registers `uc` while the thread is suspended.
+// thread_terminate: the thread ends here, never back in guest code. Its port dies, as
+// bsdthread_terminate's does.
+[[noreturn]] void thread_end(ThreadHost* th) {
+  ipc::kobject_destroy_key(__atomic_load_n(&th->thread_port_key, __ATOMIC_ACQUIRE));
+  __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
+  futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
+  // The main thread: a host leader that exits turns the process into a zombie in /proc.
+  if (gettid() == getpid())
+    for (;;) pause();
+  thread_retire();
+  pthread_exit(nullptr);
+}
+
+// Stands still with the guest registers `uc` while the thread is suspended. Where it would
+// stand, a thread thread_terminate asked to end ends (the request is taken here, so the caller
+// can no longer take it back).
 void park(ThreadHost* th, ucontext_t* uc) {
   int saved = errno;
   for (;;) {
+    int32_t asked = 1;
+    if (__atomic_compare_exchange_n(&th->terminating, &asked, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      thread_end(th);
     th->stopped_uc = uc;
     __atomic_store_n(&th->stopped, 1, __ATOMIC_SEQ_CST);
     futex(&th->stopped, FUTEX_WAKE_PRIVATE, INT32_MAX);
-    for (int32_t c; (c = load(&th->suspend_count)) > 0;) futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
+    for (int32_t c; (c = load(&th->suspend_count)) > 0 && !load(&th->terminating);)
+      futex(&th->suspend_count, FUTEX_WAIT_PRIVATE, c);
     __atomic_store_n(&th->stopped, 0, __ATOMIC_SEQ_CST);
     // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
     // it stays so.
-    if (load(&th->suspend_count) == 0) break;
+    if (load(&th->suspend_count) == 0 && !load(&th->terminating)) break;
   }
   errno = saved;
 }
@@ -547,7 +590,7 @@ inline void call_leave(ThreadHost* th, ucontext_t* uc) {
 }  // namespace
 
 void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
-  if (load(&th->suspend_count) > 0) park(th, uc);
+  if (load(&th->suspend_count) > 0 || load(&th->terminating)) park(th, uc);
 }
 
 int thread_suspend_port(uint32_t port) {
@@ -573,6 +616,68 @@ int thread_suspend_port(uint32_t port) {
   futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
   return 5;  // KERN_FAILURE
 }
+
+int thread_terminate_port(uint32_t port) {
+  ThreadHost* th;
+  int32_t tid;
+  {
+    // Held while the block is looked at: a thread that ends meanwhile keeps its block (no new
+    // thread takes it over), so the request is the thread's that the port names.
+    const uint64_t key = ipc::kobject_key(port, mig::Kobj::kThread);
+    RetiredHold h;
+    th = key ? live_find_key(key) : nullptr;
+    if (!th) return 4;             // KERN_INVALID_ARGUMENT
+    if (th->pthread_made) return 53;  // KERN_DENIED: XNU ends no pthread's thread (workqueue's included)
+    int32_t none = 0;
+    if (!__atomic_compare_exchange_n(&th->terminating, &none, 1, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST))
+      return 37;  // KERN_TERMINATED
+    // Where a suspended thread would stand, it ends instead (one parked already, now).
+    __atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+    futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    tid = th->host_tid;
+  }
+  if (th == g_tls_th) return 0;  // ends as this call returns
+  // Gone, or its block another thread's now: it has ended.
+  auto ended = [&] { return !live_has(th) || th->host_tid != tid || load(&th->stopped); };
+  for (int tries = 0; tries < 500; ++tries) {
+    {
+      RetiredHold h;
+      if (ended()) return 0;
+      // In a system call it stops as the call returns (call_leave), and the signal ends the
+      // wait the call is blocked in; in guest code it stops in the signal's handler. The last
+      // 100 ms send none, so none is still on its way if the request is taken back.
+      int32_t in = 1;
+      __atomic_compare_exchange_n(&th->call_state, &in, 2, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+      if (tries < 450 && syscall(SYS_tgkill, getpid(), tid, kTerminateSignal) != 0 && errno == ESRCH)
+        return 0;
+    }
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  }
+  {
+    RetiredHold h;
+    if (ended()) return 0;
+    int32_t asked = 1;
+    if (__atomic_compare_exchange_n(&th->terminating, &asked, 0, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+      // Taken back: a wait it is in did not end when interrupted. The thread goes on as before.
+      __atomic_fetch_sub(&th->suspend_count, 1, __ATOMIC_SEQ_CST);
+      futex(&th->suspend_count, FUTEX_WAKE_PRIVATE, INT32_MAX);
+      logf("ikernel: thread_terminate: thread %d did not stop in a second", tid);
+      return 5;  // KERN_FAILURE
+    }
+  }
+  // It took the request just now: it is on its way out.
+  for (;;) {
+    {
+      RetiredHold h;
+      if (ended()) return 0;
+    }
+    struct timespec ts = {0, 2 * 1000 * 1000};
+    futex(&th->stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
+  }
+}
+
+bool thread_ending() { return g_tls_th && __atomic_load_n(&g_tls_th->terminating, __ATOMIC_ACQUIRE) != 0; }
 
 int thread_resume_port(uint32_t port) {
   ThreadHost* th = live_find(port);
@@ -939,6 +1044,8 @@ ThreadHost* thread_prepare() {
   th->host_tpidr = tpidr;
   th->host_tid = static_cast<int32_t>(gettid());
   th->suspend_count = 0;
+  th->terminating = 0;
+  th->pthread_made = 0;
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
@@ -1479,10 +1586,11 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     dump_guest_threads(si, uc);
     return;
   }
-  if (sig == kSuspendSignal) {
+  if (sig == kSuspendSignal || sig == kTerminateSignal) {
     // thread_suspend_port: in guest code the thread stands here; in a call the suspender
     // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
-    // the suspender sends again.
+    // the suspender sends again. thread_terminate_port's ends the thread here, and in a call
+    // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
     if (th && vm::in_guest(pc)) stop_if_suspended(th, uc);
     return;
@@ -1717,6 +1825,7 @@ void install_signal_handlers() {
   sigemptyset(&sa.sa_mask);
   for (int s : {SIGSYS, SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE})
     if (sigaction(s, &sa, nullptr) != 0) fatal("sigaction %d", s);
+  if (sigaction(kTerminateSignal, &sa, nullptr) != 0) fatal("sigaction %d", kTerminateSignal);
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   if (sigaction(kSuspendSignal, &sa, nullptr) != 0) fatal("sigaction %d", kSuspendSignal);
@@ -1843,6 +1952,11 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   apply_darwin_mask_to_sigset(dmask, &lmask);
 
   for (;;) {
+    // thread_terminate: the thread ends as this returns.
+    if (th && load(&th->terminating)) {
+      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+      return d::EINTR_;
+    }
     if (__atomic_exchange_n(&g_need_reap_children, 0, __ATOMIC_ACQ_REL) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
          !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
@@ -1859,7 +1973,10 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
       pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
       return d::EINTR_;
     }
-    ::sigsuspend(&lmask);
+    {
+      threads::BlockingGuard bg;
+      ::sigsuspend(&lmask);
+    }
   }
 }
 
@@ -1995,6 +2112,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->has_sigsuspend_restore = 0;
     th->can_restart = 0;
     th->thread_port_key = 0;
+    th->pthread_made = 0;  // the child's one thread is its main thread
   }
 }
 
@@ -2028,6 +2146,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->altstack_size = 0;
     th->altstack_flags = kDarwinSsDisable;
     th->thread_port_key = 0;
+    th->pthread_made = 0;  // the new image's main thread
   }
 }
 

@@ -5,8 +5,10 @@
 // relative paths must resolve to the same canonical guest path that dyld receives.
 //   scripts/test-host.sh
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <cstdarg>
@@ -15,9 +17,11 @@
 #include <cstring>
 #include <string>
 
+#include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
+#include "../../kernel/vm.h"
 
 namespace idroid {
 uint32_t g_log_mask = 0;
@@ -37,6 +41,14 @@ void logf(const char* fmt, ...) {
   abort();
 }
 }  // namespace idroid
+
+namespace idroid::trap {
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  if (!vm::range_in_guest(src, n)) return false;
+  iovec local{dst, n}, remote{reinterpret_cast<void*>(src), n};
+  return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(n);
+}
+}  // namespace idroid::trap
 
 using namespace idroid;
 
@@ -202,6 +214,224 @@ int main() {
   check("image_of long canonical path", proc::image_of(100, img_path, sizeof img_path, &img));
   check_str("image_of long canonical path untruncated", img_path, long_want.c_str());
   check("image_of long canonical path records inode", img.ino != 0);
+
+  // 7. posix_spawn path resolution with PSFA_CHDIR and guest bounds checks.
+  {
+    char hpath[path::kMax] = {};
+    char spath[path::kMax] = {};
+    check("chdir back to / for spawn tests", path::chdir("/") == 0);
+
+    // _posix_spawnattr size, guest-range, and copy_in checks.
+    uint8_t attr_buf[16] = {};
+    check("attr_size 0 ignores attr pointer", proc::read_spawn_attr(0x1000, 0, attr_buf) == 0);
+    check("attr_size below 16 returns EINVAL",
+          proc::read_spawn_attr(vm::kGuestLo, 8, attr_buf) == darwin::EINVAL_);
+    check("null attr with nonzero size returns EFAULT",
+          proc::read_spawn_attr(0, 16, attr_buf) == darwin::EFAULT_);
+    check("out-of-guest attr returns EFAULT",
+          proc::read_spawn_attr(0x1000, 16, attr_buf) == darwin::EFAULT_);
+
+    // Out-of-guest-range and malformed file_actions fail cleanly without dereferencing.
+    check("out-of-guest fa returns EFAULT",
+          proc::resolve_spawn_path("./Demo", 0x1000, 1048, hpath, spath) == darwin::EFAULT_);
+    check("null fa with nonzero size returns EFAULT",
+          proc::resolve_spawn_path("./Demo", 0, 1048, hpath, spath) == darwin::EFAULT_);
+    check("fa_size below header returns EINVAL",
+          proc::resolve_spawn_path("./Demo", vm::kGuestLo, 4, hpath, spath) == darwin::EINVAL_);
+    check("fa_size 0 ignores fa pointer",
+          proc::resolve_spawn_path("/var/containers/Bundle/Application/UUID-1/Demo.app/Demo",
+                                   0x1000, 0, hpath, spath) == 0 &&
+              strcmp(spath, want) == 0);
+
+    // Allocate 2 pages inside guest reservation: first readable, second PROT_NONE guard page.
+    void* fa_mem = nullptr;
+    const size_t fa_map_len = 2 * vm::kPage;
+    const uint64_t hints[] = {vm::kGuestLo, 0x200000000ull, 0x300000000ull, 0x400000000ull};
+    for (uint64_t hint : hints) {
+      void* p = mmap(reinterpret_cast<void*>(hint), fa_map_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+      if (p == MAP_FAILED) continue;
+      if (vm::range_in_guest(reinterpret_cast<uint64_t>(p), fa_map_len)) {
+        fa_mem = p;
+        break;
+      }
+      munmap(p, fa_map_len);
+    }
+    check("allocate guest-range file_actions buffer", fa_mem != nullptr);
+    if (fa_mem) {
+      auto* fa_bytes = static_cast<uint8_t*>(fa_mem);
+      const uint64_t fa_addr = reinterpret_cast<uint64_t>(fa_mem);
+      const uint64_t guard_addr = fa_addr + vm::kPage;
+      check("protect adjacent guard page PROT_NONE",
+            mprotect(reinterpret_cast<void*>(guard_addr), vm::kPage, PROT_NONE) == 0);
+
+      // PROT_NONE pages inside the guest address range fail with EFAULT rather than crashing.
+      check("PROT_NONE attr returns EFAULT",
+            proc::read_spawn_attr(guard_addr, 16, attr_buf) == darwin::EFAULT_);
+      check("PROT_NONE fa header returns EFAULT",
+            proc::resolve_spawn_path("./Demo", guard_addr, 8 + 1040, hpath, spath) == darwin::EFAULT_);
+      {
+        const uint64_t edge_fa = guard_addr - 8;
+        int one = 1;
+        memcpy(reinterpret_cast<void*>(edge_fa), &one, 4);
+        memcpy(reinterpret_cast<void*>(edge_fa + 4), &one, 4);
+        check("fa actions spilling into PROT_NONE page return EFAULT",
+              proc::resolve_spawn_path("./Demo", edge_fa, 8 + 1040, hpath, spath) == darwin::EFAULT_);
+      }
+
+      memset(fa_bytes, 0, 16);
+      short want_flags = 0x40;
+      memcpy(fa_bytes, &want_flags, 2);
+      check("valid guest attr copies prefix",
+            proc::read_spawn_attr(fa_addr, 16, attr_buf) == 0 &&
+                memcmp(attr_buf, &want_flags, 2) == 0);
+      auto set_hdr = [&](int count) {
+        memset(fa_bytes, 0, vm::kPage);
+        memcpy(fa_bytes, &count, 4);
+        memcpy(fa_bytes + 4, &count, 4);
+      };
+      auto set_chdir = [&](int idx, const char* dir) {
+        uint8_t* act = fa_bytes + 8 + static_cast<size_t>(idx) * 1040;
+        int type = 5;
+        memcpy(act, &type, 4);
+        snprintf(reinterpret_cast<char*>(act + 8), 1024, "%s", dir);
+      };
+
+      // Corrupt counts and partial guest-range overlap fail safely.
+      set_hdr(2);
+      check("count exceeding fa_size returns EINVAL",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::EINVAL_);
+      set_hdr(-1);
+      check("negative count returns EINVAL",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::EINVAL_);
+      set_hdr(1);
+      set_chdir(0, "/var/containers/Bundle/Application/UUID-1/Demo.app");
+      const uint64_t saved_hi = vm::g_guest_hi;
+      vm::g_guest_hi = fa_addr + 16;
+      check("action crossing guest_hi returns EFAULT",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::EFAULT_);
+      vm::g_guest_hi = saved_hi;
+
+      // Action counts above the 256-action limit fail explicitly rather than skipping tail actions.
+      {
+        const size_t big_sz = 8 + 257 * 1040;
+        const size_t big_map = (big_sz + vm::kPage - 1) & ~(vm::kPage - 1);
+        void* big = nullptr;
+        for (uint64_t hint : {0x280000000ull, 0x380000000ull, 0x480000000ull}) {
+          void* p = mmap(reinterpret_cast<void*>(hint), big_map, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+          if (p == MAP_FAILED) continue;
+          if (vm::range_in_guest(reinterpret_cast<uint64_t>(p), big_map)) {
+            big = p;
+            break;
+          }
+          munmap(p, big_map);
+        }
+        check("allocate >256-action buffer", big != nullptr);
+        if (big) {
+          auto* b = static_cast<uint8_t*>(big);
+          int count = 257;
+          memcpy(b, &count, 4);
+          memcpy(b + 4, &count, 4);
+          int fchdir_type = 6;
+          memcpy(b + 8 + 256 * 1040, &fchdir_type, 4);
+          check("257 actions with tail FCHDIR returns EINVAL",
+                proc::resolve_spawn_path("./Demo", reinterpret_cast<uint64_t>(big), big_sz,
+                                         hpath, spath) == darwin::EINVAL_);
+          munmap(big, big_map);
+        }
+      }
+
+      // Relative gpath with PSFA_CHDIR resolves in the child's target directory even when absent in parent cwd.
+      set_hdr(1);
+      set_chdir(0, "/var/containers/Bundle/Application/UUID-1/Demo.app");
+      std::vector<uint8_t> snap;
+      check("relative spawn with CHDIR resolves target",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath, &snap) == 0);
+      check("relative spawn with CHDIR returns action snapshot", snap.size() == 1040);
+      check_str("relative spawn with CHDIR canonical path", spath, want);
+      check("relative spawn with CHDIR host binary is executable", access(hpath, X_OK) == 0);
+
+      // Chained relative PSFA_CHDIR actions resolve sequentially against the prior cwd,
+      // and a later absolute PSFA_CHDIR overrides an earlier relative one alongside non-CHDIR actions.
+      check("chdir into /var for chained CHDIR test", path::chdir("/var") == 0);
+      set_hdr(2);
+      set_chdir(0, "containers/Bundle");
+      set_chdir(1, "Application/UUID-1/Demo.app");
+      check("chained relative CHDIR resolves target",
+            proc::resolve_spawn_path("Demo", fa_addr, 8 + 2 * 1040, hpath, spath) == 0);
+      check_str("chained relative CHDIR canonical path", spath, want);
+      set_hdr(3);
+      {
+        int close_type = 1;
+        memcpy(fa_bytes + 8, &close_type, 4);
+      }
+      set_chdir(1, "containers");
+      set_chdir(2, "/var/containers/Bundle/Application/UUID-1/Demo.app");
+      check("mixed actions with absolute CHDIR override resolve target",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 3 * 1040, hpath, spath) == 0);
+      check_str("mixed actions absolute CHDIR canonical path", spath, want);
+      check("chdir back to / after chained CHDIR test", path::chdir("/") == 0);
+
+      // Per-thread __pthread_chdir is used as the initial base for relative PSFA_CHDIR.
+      check("per-thread chdir into /var/containers/Bundle",
+            path::chdir("/var/containers/Bundle", true) == 0);
+      set_hdr(1);
+      set_chdir(0, "Application/UUID-1/Demo.app");
+      check("per-thread cwd + relative CHDIR resolves target",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == 0);
+      check_str("per-thread cwd + relative CHDIR canonical path", spath, want);
+      path::thread_cwd_clear();
+
+      // Unsupported PSFA_FCHDIR fails explicitly instead of resolving in the wrong directory.
+      set_hdr(1);
+      {
+        int fchdir_type = 6;
+        memcpy(fa_bytes + 8, &fchdir_type, 4);
+      }
+      check("PSFA_FCHDIR returns ENOTSUP",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOTSUP_);
+
+      // Invalid PSFA_CHDIR targets fail with matching Darwin errnos before resolving gpath.
+      set_hdr(1);
+      set_chdir(0, "");
+      check("empty CHDIR path returns ENOENT",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOENT_);
+      set_hdr(1);
+      set_chdir(0, "/no/such/dir");
+      check("CHDIR to missing dir returns ENOENT",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOENT_);
+      check("absolute spawn with missing CHDIR also returns ENOENT",
+            proc::resolve_spawn_path("/var/containers/Bundle/Application/UUID-1/Demo.app/Demo",
+                                     fa_addr, 8 + 1040, hpath, spath) == darwin::ENOENT_);
+      set_hdr(1);
+      set_chdir(0, "/var/containers/Bundle/Application/UUID-1/Demo.app/Demo");
+      check("CHDIR to regular file returns ENOTDIR",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOTDIR_);
+      check("empty gpath still reports ENOTDIR from bad CHDIR",
+            proc::resolve_spawn_path("", fa_addr, 8 + 1040, hpath, spath) == darwin::ENOTDIR_);
+      set_hdr(1);
+      {
+        uint8_t* act = fa_bytes + 8;
+        int type = 5;
+        memcpy(act, &type, 4);
+        memset(act + 8, 'a', 1024);
+      }
+      check("unterminated CHDIR path returns ENAMETOOLONG",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENAMETOOLONG_);
+      set_hdr(1);
+      {
+        uint8_t* act = fa_bytes + 8;
+        int type = 0;
+        memcpy(act, &type, 4);
+        memset(act + 14, 'a', 1026);
+      }
+      check("unterminated OPEN path returns ENAMETOOLONG",
+            proc::resolve_spawn_path("./Demo", fa_addr, 8 + 1040, hpath, spath) == darwin::ENAMETOOLONG_);
+
+      munmap(fa_mem, fa_map_len);
+    }
+  }
 
   // Direct cleanup without shelling out through system().
   unlink(long_host.c_str());

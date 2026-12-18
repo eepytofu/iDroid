@@ -48,6 +48,10 @@ inline constexpr int AT_REMOVEDIR_ = 0x80;
 // materialising their dataless contents (Darwin AT_REMOVEDIR_DATALESS).
 inline constexpr int AT_REMOVEDIR_DATALESS_ = 0x100;
 
+// kern.ipc.maxsockbuf: the most a socket buffer holds (XNU's SB_MAX, 8 MiB). A machine with
+// a small mbuf pool lowers it (a 6 MiB Mac in CI); the socket options and the sysctl agree.
+inline constexpr int kSbMax = 8 * 1024 * 1024;
+
 // struct stat64 (Darwin, 144 bytes).
 struct timespec_ { int64_t sec; int64_t nsec; };
 struct stat64_ {

@@ -141,9 +141,9 @@ components.
 
 ### Troubleshooting & bug reports
 
-Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. To share logs for a bug
-report, long-press iDroid's icon → **Settings** → **Share logs** right after the problem
-(before reopening the app, as each boot overwrites the log) and attach the ZIP to a
+Read [KNOWN-ISSUES.md](KNOWN-ISSUES.md) before opening an issue. Right after the problem,
+before reopening the app (each boot overwrites the log), long-press iDroid's icon →
+**Settings** → **Feedback and diagnostics** → **Share logs**. Attach the ZIP to a
 [bug report](https://github.com/tiann/iDroid/issues/new/choose).
 
 ## Documentation

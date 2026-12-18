@@ -8,6 +8,8 @@
 //   scripts/test-host.sh
 #include <poll.h>
 #include <pthread.h>
+#include <semaphore.h>
+#include <cerrno>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,7 +30,27 @@
 #include "../../kernel/signals.h"
 #include "../../kernel/vm.h"
 
+// Used only by the isolated stale-ticket child, before any helper can run.
+static sem_t ticket_entered, ticket_resume, ticket_batch;
+static bool gate_next_helper;
+static void* (*ticket_helper)(void*);
+static void* ticket_arg;
+static std::atomic<int> stale_tickets{0}, marker_tickets{0};
+
+static void ticket_wait(sem_t& sem) {
+  while (sem_wait(&sem))
+    if (errno != EINTR) std::abort();
+}
+
+static void* gated_ticket_helper(void*) {
+  sem_post(&ticket_entered);
+  ticket_wait(ticket_resume);
+  return ticket_helper(ticket_arg);
+}
+
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -48,6 +70,12 @@ void logf(const char* fmt, ...) {
 
 // What kernel/ipc.cpp uses from the rest of ikernel; this test links it with shm.cpp only.
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
+  if (gate_next_helper) {
+    gate_next_helper = false;
+    ticket_helper = fn;
+    ticket_arg = arg;
+    return pthread_create(t, attr, gated_ticket_helper, nullptr);
+  }
   return pthread_create(t, attr, fn, arg);
 }
 static std::atomic<uint64_t> g_test_abs_time{0};
@@ -93,11 +121,19 @@ namespace iosurface {
 void port_gone(uint32_t) {}
 }
 namespace mig {
-bool parse(Request&) { return false; }
-uint64_t serve(trap::Ctx&, Kobj, const Request&, uint8_t*, uint32_t, uint32_t* out_size,
+constexpr uint32_t kTestRequest = 0x7373;
+constexpr uint32_t kTestSize = 4096 + 512;
+bool parse(Request& rq) { return rq.id == kTestRequest; }
+uint64_t serve(trap::Ctx&, Kobj kind, const Request& rq, uint8_t* out, uint32_t cap, uint32_t* out_size,
                uint64_t* reply_notifier) {
   *out_size = 0;
   *reply_notifier = 0;
+  if (kind == Kobj::kIoObject && rq.kobj_data == 42 && cap >= kTestSize) {
+    uint32_t header[6] = {0, kTestSize, 0, 0, 0, rq.id + 100};
+    memcpy(out, header, sizeof header);
+    memset(out + sizeof header, 0x12, kTestSize - sizeof header);
+    *out_size = kTestSize;
+  }
   return 0;
 }
 }  // namespace mig
@@ -469,7 +505,60 @@ static void blocked_receiver_round_trip() {
   cleanup(pid);
 }
 
-int main() {
+// Hold the real watch thread at its entry, then leave an old id queued
+// after replacing its hook and draining its message. A later marker proves
+// that the watcher processed that exact prefix; no timing-based wait is used.
+static bool stale_notification_ticket() {
+  pid_t child = fork();
+  if (child < 0) return false;
+  if (!child) {
+    alarm(10);
+    if (sem_init(&ticket_entered, 0, 0) || sem_init(&ticket_resume, 0, 0) ||
+        sem_init(&ticket_batch, 0, 0)) _exit(2);
+    shm::init();
+    ipc::init(static_cast<int32_t>(getpid()));
+    const uint32_t port = ipc::port_allocate(1), marker = ipc::port_allocate(1);
+    constexpr uint64_t old_cookie = 0x110001, new_cookie = 0x220001, marker_cookie = 0x330001;
+    ipc::set_ready_batch_hook([](const uint64_t* cookies, int count) {
+      bool marker_seen = false;
+      for (int i = 0; i < count; ++i) {
+        if (cookies[i] == new_cookie) ++stale_tickets;
+        if (cookies[i] == marker_cookie) { ++marker_tickets; marker_seen = true; }
+      }
+      if (marker_seen) sem_post(&ticket_batch);
+    });
+    gate_next_helper = true;
+    ipc::set_ready_hook(port, [](uint64_t) {}, old_cookie);
+    ticket_wait(ticket_entered);
+    uint32_t message[] = {20, 24, port, 0, 0, 71};
+    if (ipc::kernel_send(port, 20, reinterpret_cast<uint8_t*>(message), sizeof message)) _exit(3);
+    ipc::clear_ready_hook(port, old_cookie);
+    ipc::set_ready_hook(port, [](uint64_t) {}, new_cookie);
+    uint32_t received[32]{}, bytes = 0;
+    if (ipc::receive_into(port, 2, reinterpret_cast<uint64_t>(received), sizeof received, &bytes) ||
+        bytes != sizeof message || received[5] != message[5]) _exit(4);
+    ipc::set_ready_hook(marker, [](uint64_t) {}, marker_cookie);
+    message[2] = marker;
+    if (ipc::kernel_send(marker, 20, reinterpret_cast<uint8_t*>(message), sizeof message)) _exit(5);
+    sem_post(&ticket_resume);
+    ticket_wait(ticket_batch);
+    const bool ok = !stale_tickets.load() && marker_tickets.load() == 1;
+    if (!ok) fprintf(stderr, "stale ticket callbacks: stale=%d marker=%d\n",
+                     stale_tickets.load(), marker_tickets.load());
+    ipc::clear_ready_hook(port, new_cookie);
+    ipc::clear_ready_hook(marker, marker_cookie);
+    _exit(ok ? 0 : 1);
+  }
+  int status = 0;
+  return waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+int main(int argc, char** argv) {
+  if (argc == 2 && !strcmp(argv[1], "--stale-ticket-only")) {
+    check(stale_notification_ticket(), "a retired ring ticket cannot notify the replacement hook");
+    return failures ? 1 : 0;
+  }
+  check(stale_notification_ticket(), "a retired ring ticket cannot notify the replacement hook");
   shm::init();
   ipc::init(static_cast<int32_t>(getpid()));
   blocked_receiver_wakes();
@@ -2537,6 +2626,28 @@ int main() {
           "xname: MACH_PORT_NULL as the task is MACH_SEND_INVALID_DEST");
     ipc::become_task(me);
     ipc::task_destroy(broker, bpid);
+  }
+
+  // The reply buffer belongs to the kobject handler. Delivery must still
+  // reach the receive phase after that handler returns.
+  {
+    trap::Ctx ctx{};
+    uint32_t buf[mig::kTestSize / 4 + 2]{};
+    ipc::MsgArgs a{};
+    a.options = 1 | 2 | 0x100;  // send, receive, zero timeout
+    a.bits = 19 | (21 << 8);  // COPY_SEND, MAKE_SEND_ONCE
+    a.remote = ipc::kobject_port(mig::Kobj::kIoObject, 42);
+    a.rcv_name = a.local = ipc::port_allocate(1);
+    a.send_size = 24;
+    a.buf = reinterpret_cast<uint64_t>(buf);
+    a.rcv_size = sizeof buf;
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_DATA, "kobject parse error precedes receive");
+    a.id = mig::kTestRequest;
+    bool ok = !ipc::mach_msg(ctx, a) && buf[1] == mig::kTestSize && buf[5] == a.id + 100;
+    for (uint32_t i = 6; i < mig::kTestSize / 4; ++i) ok &= buf[i] == 0x12121212;
+    check(ok, "full kobject reply survives handler return");
+    ipc::port_deallocate(a.remote);
+    ipc::port_destruct(a.local, 0, 0);
   }
 
   if (failures) {

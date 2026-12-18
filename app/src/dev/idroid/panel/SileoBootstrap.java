@@ -305,11 +305,33 @@ final class SileoBootstrap {
         return false;
     }
 
+    private static boolean parentInsideRoot(File dst, File destRoot, String rootCanon) throws IOException {
+        for (File cur = dst.getParentFile(); cur != null; cur = cur.getParentFile()) {
+            if (Files.exists(cur.toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                if (Files.isSymbolicLink(cur.toPath()) && !Files.exists(cur.toPath())) {
+                    return false;
+                }
+                String canon = cur.getCanonicalPath();
+                if (!canon.equals(rootCanon) && !canon.startsWith(rootCanon + File.separator)) {
+                    return false;
+                }
+            }
+            if (cur.equals(destRoot)) return true;
+        }
+        return false;
+    }
+
     private static void mkdirs0755(File dir, File stopAt, ModeSetter modes) throws IOException {
         if (dir == null) return;
+        String stopCanon = stopAt.getCanonicalPath();
         if (!dir.isDirectory()) dir.mkdirs();
         for (File d = dir; d != null; d = d.getParentFile()) {
-            if (d.isDirectory()) modes.setMode(d, 0755, true);
+            if (d.isDirectory()) {
+                String canon = d.getCanonicalPath();
+                if (canon.equals(stopCanon) || canon.startsWith(stopCanon + File.separator)) {
+                    modes.setMode(d, 0755, true);
+                }
+            }
             if (d.equals(stopAt)) break;
         }
     }
@@ -356,12 +378,15 @@ final class SileoBootstrap {
             }
 
             File dst = new File(destRoot, name);
-            if (hasParentTraversal(name) || !dst.getPath().startsWith(destRoot.getPath() + File.separator)) {
+            if (hasParentTraversal(name)
+                    || !dst.getPath().startsWith(destRoot.getPath() + File.separator)
+                    || !parentInsideRoot(dst, destRoot, rootCanon)) {
                 skipTarPayload(in, size);
                 continue;
             }
 
             if (type == '5') {
+                if (Files.isSymbolicLink(dst.toPath())) Files.deleteIfExists(dst.toPath());
                 mkdirs0755(dst, destRoot, modes);
                 if (mode > 0) modes.setMode(dst, mode, true);
                 skipTarPayload(in, size);

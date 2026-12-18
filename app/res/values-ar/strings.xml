@@ -190,6 +190,8 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">الإعدادات</string>
+    <string name="settings_search_hint">البحث في الإعدادات</string>
+    <string name="settings_search_empty">لا توجد إعدادات مطابقة</string>
     <string name="settings_version">الإصدار %1$s</string>
     <string name="settings_update">التحقق من وجود تحديثات</string>
     <string name="settings_beta">الإصدارات التجريبية</string>
@@ -202,6 +204,11 @@
     <string name="settings_language_guest">لغة النظام الضيف</string>
     <string name="settings_language_guest_system">اتباع Android</string>
     <string name="settings_language_guest_note">يستخدم النظام الضيف هذه اللغة عند الإقلاع القادم.</string>
+    <string name="settings_appearance">المظهر</string>
+    <string name="settings_theme">السمة</string>
+    <string name="theme_system">حسب إعدادات النظام</string>
+    <string name="theme_light">فاتح</string>
+    <string name="theme_dark">داكن</string>
     <string name="settings_device">الجهاز</string>
     <string name="settings_cat_display">العرض والرسوميات</string>
     <string name="settings_cat_controls">التنقل والإدخال</string>
@@ -379,6 +386,8 @@
     <string name="settings_sileo_confirm">تفعيل Sileo؟</string>
     <string name="settings_sileo_enable">تفعيل</string>
     <string name="settings_sileo_warning">للاستخدام التعليمي فقط. Sileo متوقف افتراضيًا. في أول إقلاع بعد التفعيل يُثبَّت Sileo وProcursus. إعادة التفعيل تستخدم البيئة الموجودة دون استعادة الحزم المحذوفة. لا تثبّت إلا الحزم الموثوقة، فهي قادرة على تشغيل سكربتات وتعديل ملفات النظام الضيف.\n\nيتطلب حقن التعديلات (tweaks) مفتاح تفعيل منفصلًا وأداة حقن مثبَّتة. إيقاف Sileo يُبقي الحزم والأيقونات المثبَّتة.</string>
+    <string name="settings_sileo_downloading">جارٍ تنزيل Sileo وبيئة Procursus الأساسية… %1$d%%</string>
+    <string name="settings_sileo_download_failed">تعذّر تنزيل Sileo وبيئة Procursus الأساسية. سيظل Sileo معطّلًا.\n\n%1$s</string>
     <string name="settings_tweaks">تفعيل حقن التعديلات</string>
     <string name="settings_tweaks_detail">تحميل التعديلات المثبَّتة في SpringBoard وتطبيقات النظام الضيف عند الإقلاع القادم</string>
     <string name="settings_tweaks_confirm">تفعيل حقن التعديلات؟</string>

@@ -66,6 +66,28 @@
     <string name="mac_desktop_mode_external">شاشة خارجية / DeX</string>
     <string name="mac_desktop_mode_external_desc">اتصال مباشر عبر USB-C HDMI/DP أو DeX أو شاشة سطح المكتب للمطورين دون scrcpy</string>
 
+    <string name="mac_desktop_video_codec">ترميز الفيديو</string>
+    <string name="mac_desktop_video_codec_h265">H.265 (HEVC)</string>
+    <string name="mac_desktop_video_codec_h265_desc">ضغط أكثر كفاءة لنصوص أوضح وتدرجات لونية أدق (يُنصح به إذا كان مدعومًا)</string>
+    <string name="mac_desktop_video_codec_h264">H.264 (AVC)</string>
+    <string name="mac_desktop_video_codec_h264_desc">الأوسع توافقًا مع برامج الترميز في الأجهزة القديمة</string>
+    <string name="mac_desktop_video_codec_av1">AV1</string>
+    <string name="mac_desktop_video_codec_av1_desc">أعلى كفاءة ضغط على الأجهزة التي تدعم ترميز AV1 عتاديًا</string>
+
+    <string name="mac_desktop_video_bitrate">معدل البت للفيديو</string>
+    <string name="mac_desktop_video_bitrate_24">24 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_24_desc">يستهلك نطاقًا تردديًا أقل، ويناسب اتصال ADB اللاسلكي</string>
+    <string name="mac_desktop_video_bitrate_40">40 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_40_desc">توازن بين دقة التفاصيل ووضوح الألوان (يُنصح به)</string>
+    <string name="mac_desktop_video_bitrate_60">60 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_60_desc">جودة عالية بدقة QHD أو WQXGA عبر USB</string>
+    <string name="mac_desktop_video_bitrate_80">80 ميغابت/ثانية</string>
+    <string name="mac_desktop_video_bitrate_80_desc">أعلى جودة للصورة عبر USB</string>
+
+    <string name="mac_desktop_full_range_color">ألوان BT.709 بالنطاق الكامل</string>
+    <string name="mac_desktop_full_range_color_on">يطلب إخراج ألوان BT.709 بالنطاق الكامل من 0 إلى 255 للحد من بهتان الألوان (color-range=1, color-standard=1)</string>
+    <string name="mac_desktop_full_range_color_off">يستخدم إعدادات برنامج الترميز الافتراضية لنطاق الألوان ومصفوفتها</string>
+
     <string name="mac_desktop_swap_alt_cmd">تبديل Alt ↔ Cmd</string>
     <string name="mac_desktop_swap_alt_cmd_on">يعمل Alt كمفتاح Command (⌘) ويعمل Meta/Win كمفتاح Option (⌥) — مفيد مع لوحات مفاتيح Windows/Linux</string>
     <string name="mac_desktop_swap_alt_cmd_off">التعيين القياسي: Alt → Option (⌥)، وMeta/Win/Cmd → Command (⌘)</string>

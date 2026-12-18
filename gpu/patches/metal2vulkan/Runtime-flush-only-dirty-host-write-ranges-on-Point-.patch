@@ -26,7 +26,7 @@ unbounded so sparse reaches past 64 never drain dirty atoms in untouched gaps):
   Point::Retirement, Point::EventSeen and Point::Staging settles unchanged,
   while draining only overlapping dirty spans for announced blocks before
   vkQueueSubmit2 (restoring drained spans if vkFlushMappedMemoryRanges fails).
-- Bump RUNTIME_VERSION 2628 -> 2629 for the changed submission coherence
+- Bump RUNTIME_VERSION 2630 -> 2631 for the changed submission coherence
   behavior.
 
 Upstream-Status: Pending
@@ -41,9 +41,9 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  crates/metal2vulkan-runtime/src/submit.rs     |  14 +-
  .../src/tests/coherence.rs                    | 331 +++++++++++
  .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
- crates/metal2vulkan-runtime/src/texture.rs    |  39 +-
+ crates/metal2vulkan-runtime/src/texture.rs    |  47 +-
  crates/metal2vulkan/src/cache/mod.rs          |   2 +-
- 11 files changed, 935 insertions(+), 93 deletions(-)
+ 11 files changed, 939 insertions(+), 97 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/blit.rs b/crates/metal2vulkan-runtime/src/blit.rs
 index 825e597a06ac01620b1edf244b603ec0fbc747dc..97486d3d2877bc7aabef14e4c930d110ed8e693a 100644
@@ -111,7 +111,7 @@ index bbf9eca4a6e059cbdd81c597e5698acf2315e748..2708b7e842c2478af8279c0c835e007f
          }
          inner.core.work.modify(inner, start, end)
 diff --git a/crates/metal2vulkan-runtime/src/coherence.rs b/crates/metal2vulkan-runtime/src/coherence.rs
-index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa41613125ba34 100644
+index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..b36902566f86a0697cd89cf5bc062a834818bd54 100644
 --- a/crates/metal2vulkan-runtime/src/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/coherence.rs
 @@ -15,7 +15,10 @@
@@ -126,7 +126,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
  //!   (`crate::capture`). Commands on a Managed buffer with a device copy reach that copy.
  //!   Only its copy-ins read its host bytes and its synchronize writes them.
  //! - **Before the host can see the GPU's progress**, the Shared memory a command buffer may write
-@@ -69,14 +72,18 @@
+@@ -71,14 +74,18 @@
  //! at its return, in `shared_flush_nanos` or `shared_invalidate_nanos`.
  
  use crate::device::{lock, Core};
@@ -146,7 +146,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
  /// A range of mapped memory: its allocation, and its first and end bytes there, each a multiple
  /// of the device's `nonCoherentAtomSize` or the allocation's end.
  #[derive(Clone, Copy, Debug)]
-@@ -86,8 +93,8 @@ const ON_STACK: usize = 8;
+@@ -88,8 +95,8 @@ const ON_STACK: usize = 8;
  )]
  pub(crate) struct Range {
      memory: vk::DeviceMemory,
@@ -157,7 +157,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
      #[cfg(feature = "coherence-trace")]
      trace: [u64; 3], // original range count, original bytes, atom-aligned bytes
  }
-@@ -167,6 +174,16 @@ impl Range {
+@@ -169,6 +176,16 @@ impl Range {
          )
      }
  
@@ -174,7 +174,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
      fn bytes(self) -> u64 {
          self.end - self.start
      }
-@@ -221,43 +238,276 @@ impl Writes {
+@@ -223,43 +240,276 @@ impl Writes {
      }
  }
  
@@ -470,7 +470,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
  }
  
  impl Ranges {
-@@ -281,35 +531,60 @@ impl Ranges {
+@@ -283,35 +533,60 @@ impl Ranges {
          use crate::texture::TextureObject;
          let atom = recorded.atom;
          let mut written = recorded.writes.ranges.clone();
@@ -547,7 +547,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
      }
  }
  
-@@ -346,7 +621,10 @@ impl Coherence {
+@@ -348,7 +623,10 @@ impl Coherence {
          Box::new(Recorded {
              atom: self.atom,
              writes: Writes::default(),
@@ -558,7 +558,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
              reach: None,
          })
      }
-@@ -389,10 +667,10 @@ impl Coherence {
+@@ -391,10 +669,10 @@ impl Coherence {
      }
  
      /// Flushes `ranges` (`vkFlushMappedMemoryRanges`) at `point`, counted and timed; nothing for
@@ -572,7 +572,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
          }
          // SAFETY: each range is of an allocation the runtime maps whole and keeps while the range
          // is named (a block a command buffer or upload keeps, a staging region, the zero source),
-@@ -404,6 +682,46 @@ impl Coherence {
+@@ -406,6 +684,46 @@ impl Coherence {
          });
          let call = Call::Flush(point);
          core.counters.coherence(call, bytes(ranges), nanos, failed);
@@ -619,7 +619,7 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
      }
  
      /// Flushes `ranges`, then invalidates them (`vkInvalidateMappedMemoryRanges`), at `point`,
-@@ -570,3 +888,136 @@ mod trace_tests {
+@@ -572,3 +890,136 @@ mod trace_tests {
          assert!(Range::widened(vk::DeviceMemory::null(), 0, 0, 64, 64).is_none());
      }
  }
@@ -757,10 +757,10 @@ index 34fdda2b29477434dac3a1a2d9697789124f3e01..3c8508f20038c6fa1e0b398566aa4161
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..6345cf04fdcca6df7ef646413124607a6414999a 100644
+index 7ddd2461b433da79454684d06f5b65bc66ec081c..5c3eddcf1c4f3d6093b04be622ea8ed14fbdf3e6 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -2016,17 +2016,9 @@ impl Building {
+@@ -2017,17 +2017,9 @@ impl Building {
      /// through addresses alone (`crate::coherence`).
      pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
          self.keep_block(heap);
@@ -781,7 +781,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..6345cf04fdcca6df7ef646413124607a
          }
      }
  
-@@ -2577,7 +2569,8 @@ impl Building {
+@@ -2578,7 +2570,8 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -791,7 +791,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..6345cf04fdcca6df7ef646413124607a
          }
      }
  
-@@ -2591,7 +2584,9 @@ impl Building {
+@@ -2592,7 +2585,9 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -972,10 +972,10 @@ index 0ee4476029cf84d2f81edbbf66ae7063955a3149..7497d3c279b9a3e4d8e65af9d580c764
          }
          let asked = times::host_time();
 diff --git a/crates/metal2vulkan-runtime/src/tests/coherence.rs b/crates/metal2vulkan-runtime/src/tests/coherence.rs
-index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..9d1307fd1dbbe4b1d957e5f4ec0ba703fa242818 100644
+index ae4337093146c473c8d788d14f3dc4d67c298404..974515012177b8a510b712c4ef2cad7a52d2f421 100644
 --- a/crates/metal2vulkan-runtime/src/tests/coherence.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/coherence.rs
-@@ -2051,4 +2051,335 @@ mod on_device {
+@@ -2135,4 +2135,335 @@ mod on_device {
              );
          });
      }
@@ -1312,7 +1312,7 @@ index 3706bcdaedaf87e831ea875c66d50c3ccf2803cd..9d1307fd1dbbe4b1d957e5f4ec0ba703
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..174f87b3e403e82ccbf7a0ad34c5f7a71ceac306 100644
+index 326b5755564ab8896096628d3e337a7f73f5c441..c38ff147c0ddb401d19f801d9f2a1e56eb0f37da 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -176,6 +176,9 @@ labels! {
@@ -1326,10 +1326,10 @@ index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..174f87b3e403e82ccbf7a0ad34c5f7a7
      CoherenceEvent = "coherence_event",
      CoherenceFunctionTable = "coherence_function_table",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..911e472a9aeb732aabb7d30332c4726873dbac15 100644
+index c0cb9bc927ede464a6868241c81f30c443a6995e..0de879e222c731bdde86cdfd83afb5da3f699143 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7705,19 +7705,18 @@ impl Texture {
+@@ -7862,19 +7862,18 @@ impl Texture {
                  }
              }
              // The image lies in the bytes shaders reach: a Managed buffer's device copy takes the
@@ -1355,7 +1355,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..911e472a9aeb732aabb7d30332c47268
              }
              return named.buffer.did_modify_range(start, span);
          }
-@@ -9130,13 +9129,18 @@ pub(crate) trait TextureObject {
+@@ -9287,11 +9286,15 @@ pub(crate) trait TextureObject {
          })
      }
  
@@ -1374,13 +1374,33 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..911e472a9aeb732aabb7d30332c47268
 +        atom: u64,
 +    ) -> Option<(&Arc<crate::memory::Block>, crate::coherence::Range)> {
          if let Some(named) = &self.object().named {
+             let has_second_plane = self.object().planes.is_some()
+                 || self.object().two_plane
+@@ -9300,17 +9303,18 @@ pub(crate) trait TextureObject {
+                     .view
+                     .as_ref()
+                     .is_some_and(|view| view.parent.planes.is_some());
+-            if !has_second_plane {
+-                if let Body::Image(image) = &self.object().body {
++            let range = match (!has_second_plane, &self.object().body) {
++                (true, Body::Image(image)) => {
+                     let len = match named.form {
+                         Form::InPlace => image.bytes,
+                         Form::Copied(_) => u64::from(self.object().descriptor.height)
+                             .saturating_mul(named.place.bytes_per_row),
+                     };
+-                    return named.buffer.shared_span(named.place.offset, len, atom);
++                    named.buffer.shared_span(named.place.offset, len, atom)
+                 }
+-            }
 -            return named.buffer.shared_range(atom);
-+            let range = named.buffer.shared_range(atom)?;
++                _ => named.buffer.shared_range(atom),
++            }?;
 +            return Some((named.buffer.held().0, range));
          }
          if let Body::Image(image) = &self.object().body {
              if let Some(Under::Heap {
-@@ -9144,12 +9148,19 @@ pub(crate) trait TextureObject {
+@@ -9318,12 +9322,19 @@ pub(crate) trait TextureObject {
                  at: Some(at),
              }) = &image._under
              {
@@ -1402,15 +1422,15 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..911e472a9aeb732aabb7d30332c47268
      /// lies over ([`BufferObject::shared_block`]), or the Shared heap's its image is placed in
      /// (`crate::CommandBuffer::wrote_block`).
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 9e9fd34c1139e516fe1267dd0de0df30a0806bb6..a0e4722345380cac28b76dc6f9cee23ae0fb4779 100644
+index 73cf70ef3a428867ededef46e33c7296b8029baa..393372e68cb31a1dbc307168317505c67aaca07e 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2628;
-+pub const RUNTIME_VERSION: u32 = 2629;
+-pub const RUNTIME_VERSION: u32 = 2630;
++pub const RUNTIME_VERSION: u32 = 2631;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

@@ -11,8 +11,10 @@ import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.RouteInfo;
 import android.os.Build;
+import android.system.Os;
 import android.util.Log;
 
+import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -23,7 +25,11 @@ import java.net.InetAddress;
 import java.nio.channels.FileChannel;
 import java.nio.channels.FileLock;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 
@@ -41,6 +47,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     private FileLock publisherLock;
     private Network defaultNetwork;
     private final LinkedHashSet<Network> vpnNetworks = new LinkedHashSet<>();
+    private final HashMap<Network, NetworkCapabilities> capabilities = new HashMap<>();
 
     private final ConnectivityManager.NetworkCallback vpnCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) {
@@ -59,10 +66,19 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
             }
         }
 
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+            synchronized (NetworkLink.class) {
+                if (current != NetworkLink.this || !vpnNetworks.contains(network)) return;
+                capabilities.put(network, caps);
+                refreshAll();
+            }
+        }
+
         @Override public void onLost(Network network) {
             synchronized (NetworkLink.class) {
                 if (current != NetworkLink.this) return;
                 vpnNetworks.remove(network);
+                capabilities.remove(network);
                 refreshAll();
             }
         }
@@ -133,6 +149,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
     @Override public void onAvailable(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
+            if (!network.equals(defaultNetwork)) capabilities.remove(network);
             defaultNetwork = network;
             refreshAll();
         }
@@ -146,10 +163,19 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         }
     }
 
+    @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities caps) {
+        synchronized (NetworkLink.class) {
+            if (current != this || !network.equals(defaultNetwork)) return;
+            capabilities.put(network, caps);
+            refreshAll();
+        }
+    }
+
     @Override public void onLost(Network network) {
         synchronized (NetworkLink.class) {
             if (current != this) return;
             if (network.equals(defaultNetwork)) defaultNetwork = null;
+            capabilities.remove(network);
             refreshAll();
         }
     }
@@ -158,28 +184,33 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return Build.VERSION.SDK_INT < 33 || r.getType() == RouteInfo.RTN_UNICAST;
     }
 
-    // True when lp carries a usable IPv4 default route (0.0.0.0/0) or the standard split-default
-    // pair (0.0.0.0/1 + 128.0.0.0/1) covering the entire IPv4 address space.
+    // Usable IPv4 prefixes can describe a full default with /0, two /1s,
+    // four /2s, or a mixture. Merge their coverage rather than special-casing /1.
     private static boolean hasFullV4Default(LinkProperties lp) {
         if (lp == null) return false;
-        boolean lowHalf = false;
-        boolean highHalf = false;
+        List<long[]> ranges = new ArrayList<>();
         for (RouteInfo r : lp.getRoutes()) {
             if (!isUsableRoute(r)) continue;
             if (!(r.getDestination().getAddress() instanceof Inet4Address)) continue;
-            if (r.isDefaultRoute()) return true;
-            if (r.getDestination().getPrefixLength() == 1) {
-                int first = r.getDestination().getAddress().getAddress()[0] & 0xff;
-                if (first == 0) lowHalf = true;
-                else if (first == 128) highHalf = true;
-                if (lowHalf && highHalf) return true;
-            }
+            int prefix = r.getDestination().getPrefixLength();
+            if (prefix == 0) return true;
+            byte[] bytes = r.getDestination().getAddress().getAddress();
+            long start = 0;
+            for (byte b : bytes) start = (start << 8) | (b & 0xff);
+            ranges.add(new long[] {start, start + (1L << (32 - prefix))});
+        }
+        ranges.sort((left, right) -> Long.compare(left[0], right[0]));
+        long end = 0;
+        for (long[] range : ranges) {
+            if (range[0] > end) return false;
+            end = Math.max(end, range[1]);
+            if (end == (1L << 32)) return true;
         }
         return false;
     }
 
-    private List<LinkProperties> collectOrderedLinkProperties() {
-        List<LinkProperties> out = new ArrayList<>();
+    private List<LinkSnapshot> collectOrderedLinkProperties() {
+        List<LinkSnapshot> out = new ArrayList<>();
         LinkedHashSet<Network> seen = new LinkedHashSet<>();
         // Active full-tunnel IPv4 VPNs take precedence over the underlying physical default
         // network so TUN addresses and VPN-scoped DNS resolvers lead without leaking to IMS/MMS.
@@ -191,7 +222,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 LinkProperties lp = cm.getLinkProperties(vpn);
                 if (hasFullV4Default(lp)) {
                     seen.add(vpn);
-                    out.add(lp);
+                    out.add(snapshot(vpn, lp));
                 }
             } catch (RuntimeException ignored) {
             }
@@ -205,12 +236,59 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                 LinkProperties lp = cm.getLinkProperties(def);
                 if (lp != null) {
                     seen.add(def);
-                    out.add(lp);
+                    out.add(snapshot(def, lp));
                 }
             } catch (RuntimeException ignored) {
             }
         }
         return out;
+    }
+
+    private static final class LinkSnapshot {
+        final LinkProperties properties;
+        final int flags;
+        LinkSnapshot(LinkProperties properties, int flags) {
+            this.properties = properties;
+            this.flags = flags;
+        }
+    }
+
+    private LinkSnapshot snapshot(Network network, LinkProperties properties) {
+        int value = indexBits(properties.getInterfaceName());
+        // The delivered callback is authoritative; a synchronous query inside
+        // that callback can still return the preceding capabilities.
+        try { value |= flags(capabilities.containsKey(network)
+                ? capabilities.get(network) : cm.getNetworkCapabilities(network)); }
+        catch (RuntimeException ignored) { }
+        return new LinkSnapshot(properties, value);
+    }
+
+    // network-v4 uses the transport bits and host index from tiann/iDroid #1685.
+    // Cost is independent of transport, including on VPNs and metered Wi-Fi.
+    private static int flags(NetworkCapabilities caps) {
+        if (caps == null) return 0;
+        int value = 4 | 32;  // transport known, cost known
+        boolean unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                || (Build.VERSION.SDK_INT >= 30 &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_TEMPORARILY_NOT_METERED));
+        if (!unmetered) value |= 64;
+        if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) value |= 2;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) value |= 8;
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) value |= 16;
+        }
+        return value;
+    }
+
+    private static int indexBits(String name) {
+        if (name == null) return 0;
+        try {
+            int index = Os.if_nametoindex(name);
+            return index > 0 && index <= 0xffffff ? index << 8 : 0;
+        } catch (SecurityException hidden) {
+            return 0;  // The route remains usable when Android hides the interface.
+        }
     }
 
     // Select the default gateway for a LinkProperties that already satisfies hasFullV4Default().
@@ -240,14 +318,17 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         return halfGateway != null ? halfGateway : new byte[4];
     }
 
-    // One 16-byte record per IPv4 address (address, mask, gateway, has_default in network byte order).
+    // 16-byte IPv4 records: address, mask, gateway, flags (bit 0: default), all network order.
     private void refreshAll() {
-        List<LinkProperties> allProps = collectOrderedLinkProperties();
+        List<LinkSnapshot> snapshots = collectOrderedLinkProperties();
+        List<LinkProperties> allProps = new ArrayList<>();
+        for (LinkSnapshot snapshot : snapshots) allProps.add(snapshot.properties);
         File tmp = new File(file.getParentFile(), "network-v4.tmp");
         try {
             LinkedHashSet<Integer> writtenAddrs = new LinkedHashSet<>();
             try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
-                for (LinkProperties properties : allProps) {
+                for (LinkSnapshot snapshot : snapshots) {
+                    LinkProperties properties = snapshot.properties;
                     boolean hasDefault = hasFullV4Default(properties);
                     byte[] gateway = hasDefault ? selectDefaultGateway(properties.getRoutes()) : new byte[4];
                     for (LinkAddress a : properties.getLinkAddresses()) {
@@ -261,7 +342,7 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         out.write(addrBytes);
                         out.writeInt(mask);
                         out.write(gateway);
-                        out.writeInt(hasDefault ? 1 : 0);
+                        out.writeInt(snapshot.flags | (hasDefault ? 1 : 0));
                     }
                 }
             }
@@ -285,7 +366,8 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
         File dns = new File(file.getParentFile(), "network-dns");
         File tmp = new File(file.getParentFile(), "network-dns.tmp");
         try {
-            try (DataOutputStream out = new DataOutputStream(new FileOutputStream(tmp))) {
+            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+            try (DataOutputStream out = new DataOutputStream(bytes)) {
                 if (allProps != null && !allProps.isEmpty()) {
                     LinkProperties primary = allProps.get(0);
                     if (!privateDnsActive(primary)) {
@@ -318,6 +400,18 @@ final class NetworkLink extends ConnectivityManager.NetworkCallback {
                         }
                     }
                 }
+            }
+            byte[] next = bytes.toByteArray();
+            // A duplicate callback must not lose a valid publication to a failed
+            // staging write. Compare the file itself: absence is not an empty policy.
+            try {
+                if (Files.isRegularFile(dns.toPath(), LinkOption.NOFOLLOW_LINKS) && dns.length() == next.length
+                        && Arrays.equals(next, Files.readAllBytes(dns.toPath()))) return;
+            } catch (IOException ignored) {
+                // An unreadable publication still needs replacing.
+            }
+            try (FileOutputStream out = new FileOutputStream(tmp)) {
+                out.write(next);
             }
             if (!tmp.renameTo(dns)) throw new IOException("Cannot publish DNS servers");
         } catch (IOException e) {

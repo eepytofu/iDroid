@@ -190,6 +190,8 @@
 
     <!-- The settings (SettingsActivity), from a long press on the app's icon. -->
     <string name="settings_title">Pengaturan</string>
+    <string name="settings_search_hint">Cari pengaturan</string>
+    <string name="settings_search_empty">Tidak ada pengaturan yang cocok</string>
     <string name="settings_version">Versi %1$s</string>
     <string name="settings_update">Periksa pembaruan</string>
     <string name="settings_beta">Build beta</string>
@@ -202,6 +204,11 @@
     <string name="settings_language_guest">Bahasa sistem tamu</string>
     <string name="settings_language_guest_system">Ikuti Android</string>
     <string name="settings_language_guest_note">Sistem tamu akan menggunakan bahasa ini saat dimulai berikutnya.</string>
+    <string name="settings_appearance">Tampilan</string>
+    <string name="settings_theme">Tema</string>
+    <string name="theme_system">Ikuti sistem</string>
+    <string name="theme_light">Terang</string>
+    <string name="theme_dark">Gelap</string>
     <string name="settings_device">Perangkat</string>
     <string name="settings_cat_display">Tampilan dan grafis</string>
     <string name="settings_cat_controls">Navigasi dan input</string>
@@ -292,6 +299,7 @@
     <string name="settings_gpu_driver">Driver GPU</string>
     <string name="settings_gpu_driver_auto">Otomatis</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_gpu_driver_system">Driver sistem</string>
     <string name="settings_turnip_mode">Mode GPU Turnip</string>
     <string name="settings_turnip_detail">%1$s</string>
