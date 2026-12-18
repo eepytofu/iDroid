@@ -94,7 +94,7 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data);
 bool audit_session_has_port(int32_t asid);
 // A send right to the one port of the registry entry `node` (kernel/iokit.cpp's index); returns
 // its name, which a task that has one already keeps.
-uint32_t io_object_port(uint32_t node);
+uint32_t io_object_port(uint64_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
 // The same for the thread port of kobject_key `key`, whatever names it has now.
@@ -218,7 +218,10 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 // Create the initial notifier right in the kernel. kernel_send transfers it with
 // the registration reply. The watcher holds a weak key.
 uint64_t io_interest_create(uint32_t wake_port, uint64_t service_node);
+// Matching notifications carry the iterator itself, without a provider descriptor.
+uint64_t io_matching_create(uint32_t wake_port, uint32_t iterator);
 void io_interest_cancel(uint64_t key);
+bool io_interest_alive(uint64_t key);
 bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_t size);
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.

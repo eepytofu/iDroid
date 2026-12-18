@@ -56,7 +56,9 @@ HOST_TESTS="
   fileporttest
   sensorstest
   msgtest
+  psettest
   memobjtest
+  memobjsparsetest
   memobjsnapshotpintest
   memobjsharedsnapshottest
   identitytest
@@ -85,6 +87,7 @@ HOST_TESTS="
   videosurfacetest
   plainformtest
   panelreadtest
+  displaysockettest
   regiontest
   akstest
   acmtest
@@ -109,6 +112,7 @@ HOST_TESTS="
   mmaptailtest
   workqueue_pending
   sandboxtest
+  keventactivetest
 "
 
 have_prebuilt_tests() {
@@ -181,7 +185,7 @@ if [ -x "$CXX" ]; then
     spawn "$CXX" $KFLAGS -static -Wl,--gc-sections "$@" -o "build/host/$out"
   }
   link_test locktest       tests/host/locktest.cpp "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/bsd_lock.o" "$OBJ/proc.o" "$OBJ/darwin.o"
-  link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
+  link_test proclifecycle  -Wl,--wrap=waitid -Wl,--wrap=waitpid -Wl,--wrap=wait4 tests/host/proclifecycle.cpp "$OBJ/fileport.o" "$OBJ/kevent.o" "$OBJ/commpage.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test procsignaltest -Wl,--wrap=kill tests/host/procsignaltest.cpp "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o" "$OBJ/log.o"
   link_test waittest       tests/host/waittest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test semtest        tests/host/semtest.cpp "$OBJ/sem.o" "$OBJ/shm.o"
@@ -204,7 +208,9 @@ if [ -x "$CXX" ]; then
   link_test machotest      tests/host/machotest.cpp
   link_test loaderheadertest tests/host/loaderheadertest.cpp
   link_test msgtest        tests/host/msgtest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test psettest       tests/host/psettest.cpp "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjtest     tests/host/memobjtest.cpp "$OBJ/memobj.o" "$OBJ/shm.o" "$OBJ/counter.o"
+  link_test memobjsparsetest tests/host/memobjsparsetest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjsnapshotpintest tests/host/memobjsnapshotpintest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test memobjsharedsnapshottest tests/host/memobjsharedsnapshottest.cpp "$OBJ/shm.o" "$OBJ/counter.o"
   link_test identitytest   tests/host/identitytest.cpp "$OBJ/identity.o" "$OBJ/path.o" "$OBJ/darwin.o"
@@ -235,6 +241,7 @@ if [ -x "$CXX" ]; then
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
+  link_test displaysockettest tests/host/displaysockettest.cpp
   link_test regiontest     tests/host/regiontest.cpp
   link_test akstest        tests/host/akstest.cpp
   link_test acmtest        tests/host/acmtest.cpp
@@ -258,6 +265,7 @@ if [ -x "$CXX" ]; then
   link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
   link_test sandboxtest    tests/host/sandboxtest.cpp
+  link_test keventactivetest tests/host/keventactivetest.cpp
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -283,6 +291,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     -Wl,--wrap=unlink tests/host/socktest.cpp kernel/bsd_net.cpp kernel/shm.cpp kernel/counter.cpp kernel/darwin.cpp -o build/host/socktest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/memobjsparsetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/memobjsparsetest.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/memobjsparsetest
 fi
 # The route serializer uses the arm64 trap headers; run it with the native host tests.
 if [ "$TARGET" = local ] && [ ! -x build/host/netiftest ]; then
@@ -318,6 +331,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/msgtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/msgtest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/msgtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/psettest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    tests/host/psettest.cpp kernel/ipc.cpp kernel/shm.cpp kernel/counter.cpp -o build/host/psettest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/proccredtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -427,6 +444,10 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/panelreadtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/panelreadtest.cpp -o build/host/panelreadtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/displaysockettest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++17 -O2 -Wall -Wextra -Werror \
+    tests/host/displaysockettest.cpp -o build/host/displaysockettest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/regiontest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -551,6 +572,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/sandboxtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/sandboxtest.cpp -o build/host/sandboxtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/keventactivetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -static -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/keventactivetest.cpp -o build/host/keventactivetest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 if [ "$TARGET" = local ] && [ ! -x build/host/workqtest ]; then

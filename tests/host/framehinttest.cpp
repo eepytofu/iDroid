@@ -171,6 +171,44 @@ void test_frame_policy() {
   check(fake.scans == 2 && fake.sets == 0, "refresh at two seconds with no change to the session");
 }
 
+void test_reporter_moves() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103, 104, 105};
+  fake.window = {105};
+  fake.self = 101;
+  fake.refuse_above = fake.cap = 3;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  fake.self = 104;
+  second(hint);
+  check(fake.sets == 0, "a reporter handoff respects the scan interval");
+  second(hint);
+  check(fake.sets == 1 && fake.set_to.back() == std::vector<int32_t>({104, 105, 101}),
+        "a different reporter joins the capped set without changing the process roster");
+  fake.refuse_above = 0;
+  fake.self = 103;
+  for (int i = 0; i < 6; ++i) second(hint);
+  check(fake.sets == 2 && fake.closes == 0 && fake.reports.size() == 9,
+        "a refused reporter update keeps reporting without retrying every scan");
+}
+
+void test_reporter_after_worker_rename() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103, 104};
+  fake.self = 101;
+  fake.refuse_above = fake.cap = 3;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  fake.workers = {102};
+  fake.self = 104;
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to.back() == std::vector<int32_t>({104, 101, 103}),
+        "renaming a selected worker allows an equal-sized reporter handoff");
+}
+
 void test_cap_after_refusal() {
   Fake fake;
   g = &fake;
@@ -729,6 +767,8 @@ int main() {
   test_frame_policy();
   test_timeout_samples();
   test_thread_cap();
+  test_reporter_moves();
+  test_reporter_after_worker_rename();
   test_placement_snapshot();
   test_cap_after_refusal();
   test_refused_then_smaller();

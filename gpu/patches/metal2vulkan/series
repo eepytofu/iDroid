@@ -89,5 +89,7 @@ Preserve-feedback-loop-fallback-alongside-ordered-in.patch
 Keep-render-pass-self-dependencies-identical-across-.patch
 Keep-INPUT_ATTACHMENT-usage-on-attachment-views-when.patch
 Retain-fixed-function-two-plane-multiply-outside-inp.patch
+Runtime-recheck-idle-retirement-after-its-unlocked-w.patch
 Use-the-bare-variant-s-blend-state-when-drawing-with.patch
+air-recognize-float3-mad-from-libmpv-s-OpenGL-ES-sha.patch
 Runtime-request-high-global-queue-priority.patch

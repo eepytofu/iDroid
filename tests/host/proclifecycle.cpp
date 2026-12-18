@@ -73,6 +73,13 @@ extern "C" pid_t __wrap_waitpid(pid_t pid, int* status, int options) {
   if (interrupt_wait > 0 && result == interrupt_wait) raise(SIGKILL);
   return result;
 }
+// wait4 collects with the child's rusage (-Wl,--wrap=wait4): the same stop.
+extern "C" pid_t __real_wait4(pid_t, int*, int, struct rusage*);
+extern "C" pid_t __wrap_wait4(pid_t pid, int* status, int options, struct rusage* ru) {
+  pid_t result = __real_wait4(pid, status, options, ru);
+  if (interrupt_wait > 0 && result == interrupt_wait) raise(SIGKILL);
+  return result;
+}
 
 // Host waitid() is wrapped (-Wl,--wrap=waitid): fail the next collecting waitid (P_PID,
 // WNOHANG, no WNOWAIT: the stray path) with a chosen errno.

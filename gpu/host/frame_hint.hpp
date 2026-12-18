@@ -43,7 +43,8 @@
 // preferred order is tried truncated, and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
-// retry only when the full set changes, including after a refusal. API 34 can update a live
+// retry on a changed roster or a new reporter outside the accepted set. A refused handoff
+// keeps the old session without retrying that reporter each scan. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
 //
 // Some phones' power HALs have no hint sessions at all. Their service reports a preferred
@@ -406,7 +407,20 @@ class FrameHint {
 
   void update_threads(int64_t now, std::vector<int32_t> all, const Thread* snapshot) {
     threads_at_ = now;
-    if (all.empty() || all == all_) return;
+    if (all.empty()) return;
+    const int32_t self = seams_.self();
+    const bool new_reporter = self != reporter_;
+    reporter_ = self;
+    if (all == all_) {
+      if (!session_ || !new_reporter || !seams_.set_threads ||
+          std::binary_search(tids_.begin(), tids_.end(), self) ||
+          !std::binary_search(all.begin(), all.end(), self)) return;
+      // A different connection can report frames without changing the roster.
+      // Retain the accepted size and old session if the hint service refuses.
+      auto classified = classify_eligible(all, snapshot);
+      if (tids_.size() <= classified.size()) try_threads(preferred(classified), tids_.size());
+      return;
+    }
     all_ = std::move(all);
     std::vector<ClassifiedThread> classified = classify_eligible(all_, snapshot);
     if (classified.empty()) return;
@@ -527,6 +541,7 @@ class FrameHint {
   void* session_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   std::vector<int32_t> all_;   // this process's, as last read
+  int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
