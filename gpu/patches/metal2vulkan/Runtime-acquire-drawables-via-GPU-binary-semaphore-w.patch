@@ -1,0 +1,513 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 00:34:37 +0000
+Subject: [PATCH] Runtime: acquire drawables via GPU binary semaphore waits
+
+Wait on drawable acquire binary semaphores on GPU and keep waits on OOM.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |  57 +++++-
+ crates/metal2vulkan-runtime/src/submit.rs     |  28 ++-
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../metal2vulkan-runtime/src/tests/present.rs | 182 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    |  70 +++++--
+ 5 files changed, 313 insertions(+), 25 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb0dc44eba 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -30,7 +30,7 @@ use crate::visibility::{Queries, Query};
+ use ash::vk;
+ use std::ops::Range;
+ use std::sync::atomic::Ordering::Relaxed;
+-use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+ 
+ /// `MTLCommandBuffer`.
+@@ -206,6 +206,8 @@ pub(crate) struct CbInner {
+     pub(crate) queue: Arc<QueueInner>,
+     /// Its tag ([`CommandBuffer::set_tag`]), read at its commit.
+     tag: AtomicU64,
++    /// Whether any segment carrying an `acquire_drawable` binary wait passed `vkQueueSubmit2`.
++    pub(crate) binary_waits_submitted: AtomicBool,
+     /// The pipeline states its encoders set, for the fault report (`crate::fault::Recent`).
+     binds: Binds,
+     state: Mutex<CbState>,
+@@ -381,6 +383,8 @@ pub(crate) struct Building {
+     /// What the encoders counted since the last one ended, added to the device's counters as each
+     /// ends ([`CommandBuffer::close_encoder`]).
+     tally: Tally,
++    /// Drawables acquired by `acquire_drawable`, with `from_present`, for uncommitted drop rollback.
++    acquires: Vec<(Texture, bool)>,
+     /// The drawables it presents, each with the consumer's semaphore its end signals
+     /// ([`CommandBuffer::present_drawable`]).
+     presents: Vec<(Texture, vk::Semaphore)>,
+@@ -543,6 +547,7 @@ fn nothing_for_the_gpu(segments: &[Segment]) -> bool {
+     (segments.iter()).all(|segment| {
+         segment.command.is_none()
+             && segment.waits.is_empty()
++            && segment.binary_waits.is_empty()
+             && segment.signals.is_empty()
+             && segment.binary.is_empty()
+     })
+@@ -568,6 +573,8 @@ impl Gpu {
+ #[derive(Default)]
+ pub(crate) struct Segment {
+     pub(crate) waits: Vec<(Arc<EventInner>, u64)>,
++    /// Consumer binary acquire semaphores waited on before this segment's commands.
++    pub(crate) binary_waits: Vec<(vk::Semaphore, vk::PipelineStageFlags2)>,
+     pub(crate) command: Option<vk::CommandBuffer>,
+     /// At most one per event, the highest value.
+     pub(crate) signals: Vec<(Arc<EventInner>, u64)>,
+@@ -662,6 +669,7 @@ impl CommandBuffer {
+             inner: Arc::new(CbInner {
+                 queue,
+                 tag: AtomicU64::new(0),
++                binary_waits_submitted: AtomicBool::new(false),
+                 binds: Binds::default(),
+                 state: Mutex::new(CbState {
+                     status: CommandBufferStatus::NotEnqueued,
+@@ -722,6 +730,7 @@ impl CommandBuffer {
+                         host_written: false,
+                         vertex: Vec::new(),
+                         tally: Tally::default(),
++                        acquires: Vec::new(),
+                         presents: Vec::new(),
+                         marks: None,
+                         shadow_clean: Vec::new(),
+@@ -870,6 +879,47 @@ impl CommandBuffer {
+         })
+     }
+ 
++    /// Acquires `texture` on the GPU, waiting on `wait` (`COLOR_ATTACHMENT_OUTPUT | TRANSFER`) and
++    /// transitioning it into home at the head of the current segment.
++    ///
++    /// # Safety
++    /// `wait` is an acquire binary semaphore for `texture` living until command buffer completion.
++    pub unsafe fn acquire_drawable(
++        &self,
++        texture: &Texture,
++        wait: vk::Semaphore,
++    ) -> Result<(), Error> {
++        let stage =
++            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::TRANSFER;
++        self.building(|b| {
++            if !texture.is_of(b.device.core()) {
++                return Err(Error::Refused(Refusal::OtherDevice));
++            }
++            if (b.gpu.segments.iter().flat_map(|s| &s.binary_waits)).any(|&(w, _)| w == wait) {
++                return Err(Error::Refused(Refusal::DrawableSemaphoreRepeated));
++            }
++            let from_present = texture.turn_acquire()?;
++            let command = b
++                .current()
++                .inspect_err(|_| texture.unacquire(from_present))?;
++            let barrier = [texture.acquire_barrier(from_present)];
++            let dep = vk::DependencyInfo::default().image_memory_barriers(&barrier);
++            // SAFETY: `command` records outside a render pass; `texture` is kept until retirement.
++            unsafe { b.device.core().device.cmd_pipeline_barrier2(command, &dep) };
++            b.tally.count(Metric::OtherBarriers);
++            b.keep_texture(texture);
++            b.last().binary_waits.push((wait, stage));
++            b.acquires.push((texture.clone(), from_present));
++            Ok(())
++        })
++    }
++
++    /// Whether a segment carrying an [`acquire_drawable`](Self::acquire_drawable) binary wait was
++    /// passed to a succeeded `vkQueueSubmit2` (including an OOM withdrawal retry).
++    pub fn binary_waits_submitted(&self) -> bool {
++        self.inner.binary_waits_submitted.load(Ordering::Acquire)
++    }
++
+     /// `addScheduledHandler:`: runs on the submit thread once the command buffer is scheduled,
+     /// before its submission goes to the driver, or for one that ends without running once it
+     /// ends, before it retires. For one that presents a drawable
+@@ -3311,6 +3361,7 @@ impl Drop for CbInner {
+             device,
+             gpu,
+             stamps,
++            acquires,
+             presents,
+             ..
+         }) = state.building.take().map(|building| *building)
+@@ -3319,6 +3370,10 @@ impl Drop for CbInner {
+             for (drawable, _) in &presents {
+                 drawable.unpresent();
+             }
++            // Drawables acquired by this uncommitted command buffer revert to their prior turn.
++            for (drawable, from_present) in acquires.iter().rev() {
++                drawable.unacquire(*from_present);
++            }
+             let core = device.core();
+             let Gpu {
+                 trace,
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e9a5cc13c 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -963,6 +963,8 @@ pub(crate) struct Staged {
+     pub(crate) segment: Option<(u64, usize)>,
+     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
+     pub(crate) moves: Vec<vk::ImageMemoryBarrier2<'static>>,
++    /// Command buffer whose `acquire_drawable` binary waits are carried in `waits`.
++    pub(crate) binary_wait_cb: Option<Arc<CbInner>>,
+     /// Drain the queue after submitting this segment (Qualcomm Adreno compute->vertex BDA sync).
+     pub(crate) drain_after: bool,
+ }
+@@ -2807,7 +2809,10 @@ impl WorkState {
+                 }
+             }
+         }
+-        let staged = stage(segment, at, &mut group.watch);
++        let mut staged = stage(segment, at, &mut group.watch);
++        if !segment.binary_waits.is_empty() {
++            staged.binary_wait_cb = Some(Arc::clone(&entry.cb));
++        }
+         if let Some((.., since)) =
+             (fifo.held_since).take_if(|&mut (seq, next, _)| (seq, next) == at)
+         {
+@@ -3195,7 +3200,7 @@ fn ready(segment: &Segment) -> bool {
+ /// with it. It names its command buffer, numbered `seq`, each event whose signal it counted with
+ /// the value that event had submitted before, and its moves in place (`crate::alias`), for a
+ /// withdrawal ([`withdraw`]).
+-fn stage(
++pub(crate) fn stage(
+     segment: &Segment,
+     (seq, index): (u64, usize),
+     watch: &mut Vec<Arc<EventInner>>,
+@@ -3209,6 +3214,13 @@ fn stage(
+         drain_after: segment.compute_wrote,
+         ..Staged::default()
+     };
++    staged
++        .waits
++        .extend(segment.binary_waits.iter().map(|&(w, s)| {
++            vk::SemaphoreSubmitInfo::default()
++                .semaphore(w)
++                .stage_mask(s)
++        }));
+     if let Some(part) = &segment.aliased {
+         staged.moves.clone_from(&part.moves);
+     }
+@@ -4326,7 +4338,12 @@ fn call(
+     }
+     let met_free = Some(met_free);
+     result
+-        .map(|()| fence != vk::Fence::null())
++        .map(|()| {
++            for cb in part.iter().filter_map(|s| s.binary_wait_cb.as_ref()) {
++                cb.binary_waits_submitted.store(true, Ordering::Release);
++            }
++            fence != vk::Fence::null()
++        })
+         .map_err(|result| (result, Timed { nanos, met_free }))
+ }
+ 
+@@ -4335,8 +4352,9 @@ fn call(
+ /// alone: each segment of one loses its commands, its event signals and the consumer's binary
+ /// semaphores it signals, and keeps its progress signal, as every segment of the runtime's keeps
+ /// its commands (uploads, copy-ins, makings, hand-overs, the moves the checks found owed,
+-/// `crate::alias::stage`) and its progress signal. A segment of the guest's submits no wait of
+-/// its own ([`stage`]), so the waits each keeps are the runtime's. Where a withdrawn segment's
++/// `crate::alias::stage`) and its progress signal. Withdrawn segments keep `staged.waits` intact
++/// (runtime waits and `acquire_drawable` binary waits, so the empty retry unsignals them). Where a
++/// withdrawn segment's
+ /// commands moved heap textures from undefined in place, a command buffer of the runtime's,
+ /// recorded here into `settles`, takes its place and makes those moves: its staging marked those
+ /// textures moved (`crate::alias`). Each event signal withdrawn is undone, the last first: its
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..58e05aee2397b8df0a97a0ba4041798f6919a8f6 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -851,6 +851,7 @@ labels! {
+     PointSizeNote = "point_size_note",
+     PoolReach = "pool_reach",
+     Present = "present",
++    PresentAsyncAcquire = "present_async_acquire",
+     PresentHeadless = "present_headless",
+     PresentHoldsSubmissions = "present_holds_submissions",
+     PresentInputViews = "present_input_views",
+diff --git a/crates/metal2vulkan-runtime/src/tests/present.rs b/crates/metal2vulkan-runtime/src/tests/present.rs
+index 535381fb2e8cc36400f2ac1e398012892004d198..31cc02464d6431e45a5e18d5032af9c2296f2716 100644
+--- a/crates/metal2vulkan-runtime/src/tests/present.rs
++++ b/crates/metal2vulkan-runtime/src/tests/present.rs
+@@ -1571,4 +1571,186 @@ mod on_device {
+             });
+         });
+     }
++
++    fn submit_sem(device: &Device, sem: vk::Semaphore, wait: bool) {
++        let s = [vk::SemaphoreSubmitInfo::default()
++            .semaphore(sem)
++            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
++        let (w, sig): (&[_], &[_]) = if wait { (&s, &[]) } else { (&[], &s) };
++        let info = [vk::SubmitInfo2::default()
++            .wait_semaphore_infos(w)
++            .signal_semaphore_infos(sig)];
++        let vk = &device.raw().device;
++        device
++            .with_present_queue(|q| unsafe {
++                vk.queue_submit2(q, &info, vk::Fence::null())?;
++                wait.then(|| vk.queue_wait_idle(q)).transpose()
++            })
++            .unwrap();
++    }
++
++    #[test]
++    fn every_device_acquires_a_drawable_on_the_gpu_and_handles_oom() {
++        each_device(Label::PresentAsyncAcquire, |name, _, device| {
++            device.grant_indices(IndexClass::Texture, 4096, 3).unwrap();
++            let (counters, raw) = (device.counters(), device.raw());
++            let (acq, extra, ready) = (semaphore(&device), semaphore(&device), semaphore(&device));
++            let (mut arena, queue) = (Arena::new(&device), device.new_command_queue(4).unwrap());
++            let init = queue.command_buffer().unwrap();
++            init.record_for_test(&[], |_, _| {}).unwrap();
++            init.commit().unwrap();
++            finished(name, &init);
++            let stages = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT
++                | vk::PipelineStageFlags2::TRANSFER;
++            let (info, desc) = (swapchain(USAGE), descriptor(TextureUsage::RENDER_TARGET));
++            let stand_in = StandIn::new(&device, &info);
++            let drawable =
++                unsafe { device.new_drawable_texture(&desc, Some(4096), stand_in.image, &info) }
++                    .unwrap();
++            let plain = device.new_texture_for_views(&desc).unwrap();
++            let probe = queue.command_buffer().unwrap();
++            unsafe {
++                let try_acq = |tex, sem| refusal(name, probe.acquire_drawable(tex, sem));
++                assert_eq!(try_acq(&plain, acq), Refusal::NotDrawable);
++                probe.acquire_drawable(&drawable, acq).unwrap();
++                assert_eq!(try_acq(&drawable, acq), Refusal::DrawableSemaphoreRepeated);
++                assert_eq!(try_acq(&drawable, extra), Refusal::DrawableAcquired);
++                probe.present_drawable(&drawable, ready).unwrap();
++            }
++            assert!(!probe.binary_waits_submitted());
++            drop((probe, plain));
++            let out = arena.buffer();
++            let p = Presenting {
++                name,
++                device: &device,
++                drawable: &drawable,
++                image: stand_in.image,
++                ready,
++                out: &out,
++            };
++            let waiting = &device.core().work.waiting_infos;
++            let waits = || waiting.lock().unwrap_or_else(PoisonError::into_inner);
++            let has_acq = |w: &[(vk::Semaphore, _)]| w.contains(&(acq, stages));
++            let c0 = ClearColor::new(0.2, 0.6, 0.0, 1.0);
++            let px0 = [0u8, 153, 51, 255].repeat(32);
++            for (clear, from) in [(Some(c0), Presenter::Thread), (None, Presenter::Handler)] {
++                settled(&device);
++                submit_sem(&device, acq, false);
++                waits().clear();
++                let before = counters.metrics();
++                let cb = queue.command_buffer().unwrap();
++                unsafe { cb.acquire_drawable(&drawable, acq) }.unwrap();
++                p.frame(cb.clone(), clear, from);
++                let after = counters.metrics();
++                assert!(cb.binary_waits_submitted());
++                assert_eq!(after.upload_barriers, before.upload_barriers);
++                assert_eq!(after.submissions - before.submissions, 1);
++                assert_eq!(after.barriers - before.barriers, 3);
++                assert!(waits().iter().any(|(c, w)| c.is_some() && has_acq(w)));
++                assert_eq!(texels(&out), px0, "{name}");
++            }
++            submit_sem(&device, acq, false);
++            let oom = queue.command_buffer().unwrap();
++            unsafe { oom.acquire_drawable(&drawable, acq) }.unwrap();
++            pass(&oom, &drawable, Some(c0));
++            unsafe { oom.present_drawable(&drawable, ready) }.unwrap();
++            waits().clear();
++            device.core().fail_submits.store(2, Ordering::Relaxed);
++            oom.commit().unwrap();
++            oom.wait_until_scheduled().unwrap();
++            finished(name, &oom);
++            assert_eq!(oom.error(), Some(crate::CommandBufferError::OutOfMemory));
++            assert!(oom.binary_waits_submitted());
++            assert!(waits()
++                .last()
++                .is_some_and(|(c, w)| c.is_none() && has_acq(w)));
++            // Re-signal and consume `acq` so validation proves OOM withdrawal unsignalled it.
++            submit_sem(&device, acq, false);
++            submit_sem(&device, acq, true);
++
++            // Pre-acquire blocked abandonment leaves `acq` unsubmitted (`binary_waits_submitted == false`).
++            let (gate, sig) = (
++                device.new_shared_event().unwrap(),
++                device.new_shared_event().unwrap(),
++            );
++            let stand_in_pre = StandIn::new(&device, &info);
++            let d_pre = unsafe {
++                device.new_drawable_texture(&desc, Some(4097), stand_in_pre.image, &info)
++            }
++            .unwrap();
++            submit_sem(&device, acq, false);
++            let q_pre = device.new_command_queue(4).unwrap();
++            let cb_pre = q_pre.command_buffer().unwrap();
++            cb_pre.encode_wait_for_event(gate.as_event(), 1).unwrap();
++            unsafe {
++                cb_pre.acquire_drawable(&d_pre, acq).unwrap();
++                cb_pre.present_drawable(&d_pre, ready).unwrap();
++            }
++            cb_pre.commit().unwrap();
++            q_pre.abandon();
++            finished(name, &cb_pre);
++            assert_eq!(cb_pre.error(), Some(crate::CommandBufferError::NotRun));
++            assert!(!cb_pre.binary_waits_submitted());
++            // `acq` was never submitted, so consuming it directly succeeds without hanging.
++            submit_sem(&device, acq, true);
++
++            // Post-acquire partial-segment abandonment: segment 0 submits and consumes `acq`,
++            // then segment 1 is blocked on `gate` and abandoned (`NotRun`).
++            let stand_in_post = StandIn::new(&device, &info);
++            let d_post = unsafe {
++                device.new_drawable_texture(&desc, Some(4098), stand_in_post.image, &info)
++            }
++            .unwrap();
++            submit_sem(&device, acq, false);
++            let q_post = device.new_command_queue(4).unwrap();
++            let cb_post = q_post.command_buffer().unwrap();
++            unsafe { cb_post.acquire_drawable(&d_post, acq) }.unwrap();
++            cb_post.encode_signal_event(sig.as_event(), 1).unwrap();
++            cb_post.encode_wait_for_event(gate.as_event(), 1).unwrap();
++            unsafe { cb_post.present_drawable(&d_post, ready) }.unwrap();
++            cb_post.commit().unwrap();
++            assert!(sig
++                .wait_until_signaled_value(1, Duration::from_secs(5))
++                .unwrap());
++            q_post.abandon();
++            finished(name, &cb_post);
++            assert_eq!(cb_post.error(), Some(crate::CommandBufferError::NotRun));
++            assert!(cb_post.binary_waits_submitted());
++            // Re-signal and consume `acq` so validation proves segment 0 already unsignalled it.
++            submit_sem(&device, acq, false);
++            submit_sem(&device, acq, true);
++
++            drop((drawable, oom, d_pre, cb_pre, d_post, cb_post));
++            unsafe {
++                stand_in.destroy(&device);
++                stand_in_pre.destroy(&device);
++                stand_in_post.destroy(&device);
++                for s in [acq, extra, ready] {
++                    raw.device.destroy_semaphore(s, None);
++                }
++            }
++            within("views", || counters.gauges().textures == 0);
++        });
++    }
++}
++
++#[test]
++fn segment_binary_waits_lower_into_staged_waits_and_split_submit_infos() {
++    use ash::vk::{self, Handle};
++    let acq = vk::Semaphore::from_raw(0x1234);
++    let stages =
++        vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::TRANSFER;
++    let mk = |raw, waits, seq| {
++        let mut seg = crate::command::Segment::default();
++        (seg.command, seg.binary_waits) = (Some(vk::CommandBuffer::from_raw(raw)), waits);
++        crate::submit::stage(&seg, (seq, 0), &mut Vec::new())
++    };
++    let parts = [
++        mk(0x1111, Vec::new(), 0),
++        mk(0x5678, vec![(acq, stages)], 1),
++    ];
++    let w = &parts[1].waits[0];
++    assert!(parts[1].waits.len() == 1 && (w.semaphore, w.value, w.stage_mask) == (acq, 0, stages));
++    let merged = crate::submit::infos(&parts);
++    assert!(merged.len() == 2 && merged[0].waits.is_empty() && merged[1].waits[0].semaphore == acq);
+ }
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c5de6d086f0d79269c5caec897e7bd2f27f27984 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -7893,32 +7893,64 @@ impl Texture {
+     /// last presented, and waited for the acquire's fence; its swapchain is not destroyed. These
+     /// are Vulkan's rules on a swapchain's image, which the runtime cannot check.
+     pub unsafe fn drawable_acquired(&self) -> Result<(), Error> {
++        let (from_present, core) = (self.turn_acquire()?, &self.inner.core);
++        core.work
++            .home(core, self.inner.imaged())
++            .inspect_err(|_| self.unacquire(from_present))
++    }
++
++    /// Advances a drawable's turn from `New | Engine` to `Acquired`, returning `from_present`.
++    pub(crate) fn turn_acquire(&self) -> Result<bool, Error> {
+         let drawable = self
+             .inner
+             .image_of()
+             .and_then(|image| image.drawable.as_ref())
+             .ok_or(Error::Refused(Refusal::NotDrawable))?;
+-        let before = {
+-            let mut turn = lock(&drawable.turn);
+-            let before = *turn;
+-            let from_present = match before {
+-                Turn::New => false,
+-                Turn::Engine => true,
+-                Turn::Acquired | Turn::Presenting => {
+-                    return Err(Error::Refused(Refusal::DrawableAcquired))
+-                }
+-            };
+-            // Before the move is owed: the submit thread reads it as it records the move.
+-            drawable.from_present.store(from_present, Ordering::Relaxed);
+-            *turn = Turn::Acquired;
+-            before
++        let mut turn = lock(&drawable.turn);
++        let from_present = match *turn {
++            Turn::New => false,
++            Turn::Engine => true,
++            Turn::Acquired | Turn::Presenting => {
++                return Err(Error::Refused(Refusal::DrawableAcquired));
++            }
+         };
+-        let core = &self.inner.core;
+-        let homed = core.work.home(core, self.inner.imaged());
+-        if homed.is_err() {
+-            *lock(&drawable.turn) = before;
++        drawable.from_present.store(from_present, Ordering::Relaxed);
++        *turn = Turn::Acquired;
++        Ok(from_present)
++    }
++
++    /// Restores a drawable's turn after an uncommitted acquire or a failed upload enqueue.
++    pub(crate) fn unacquire(&self, from_present: bool) {
++        let prev = if from_present {
++            Turn::Engine
++        } else {
++            Turn::New
++        };
++        if let Some(d) = self.inner.image_of().and_then(|i| i.drawable.as_ref()) {
++            *lock(&d.turn) = prev;
+         }
+-        homed
++    }
++
++    /// Layout barrier for `CommandBuffer::acquire_drawable`: `UNDEFINED`/`PRESENT_SRC_KHR` -> home.
++    pub(crate) fn acquire_barrier(&self, from_present: bool) -> vk::ImageMemoryBarrier2<'static> {
++        use vk::{ImageLayout as L, PipelineStageFlags2 as S};
++        let img = self.inner.imaged();
++        let old = if from_present {
++            L::PRESENT_SRC_KHR
++        } else {
++            L::UNDEFINED
++        };
++        vk::ImageMemoryBarrier2::default()
++            .src_stage_mask(S::COLOR_ATTACHMENT_OUTPUT | S::TRANSFER)
++            .src_access_mask(vk::AccessFlags2::NONE)
++            .dst_stage_mask(S::ALL_COMMANDS)
++            .dst_access_mask(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
++            .old_layout(old)
++            .new_layout(img.home)
++            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
++            .image(img.image)
++            .subresource_range(whole(img.aspects))
+     }
+ 
+     /// `gpuResourceID`: its index and the translator's `TextureWord` of its pixel format and

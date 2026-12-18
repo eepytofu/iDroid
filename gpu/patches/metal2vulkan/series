@@ -94,3 +94,4 @@ Use-the-bare-variant-s-blend-state-when-drawing-with.patch
 air-recognize-float3-mad-from-libmpv-s-OpenGL-ES-sha.patch
 Runtime-keep-split-fetches-in-pass-across-disjoint-d.patch
 Runtime-honour-scissor-bounds-for-final-scratch-disc.patch
+Runtime-acquire-drawables-via-GPU-binary-semaphore-w.patch
