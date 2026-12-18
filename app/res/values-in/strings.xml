@@ -238,6 +238,7 @@
     <string name="settings_audio_effects_off">Jalur latensi rendah (bawaan), menjaga nada dering dan getaran tetap sinkron</string>
     <string name="settings_camera">Kamera iPhone</string>
     <string name="settings_camera_detail">Nonaktifkan untuk mengurangi penggunaan memori dan GPU saat kamera tidak diperlukan. Berlaku saat iOS dimulai berikutnya.</string>
+    <string name="bluetooth_permission_off">Untuk menemukan perangkat Bluetooth di iOS, izinkan akses Perangkat di sekitar di izin aplikasi iDroid pada Android, lalu aktifkan kembali Bluetooth di iOS.</string>
     <string name="camera_permission_off">Izinkan akses kamera untuk iDroid di Pengaturan aplikasi Android.</string>
     <string name="camera_wide">Utamakan ultralebar</string>
     <string name="camera_wide_detail">Gunakan sudut terlebar saat kamera belakang iPhone dibuka lagi. Label zoom di iOS tetap sama.</string>

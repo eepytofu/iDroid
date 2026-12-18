@@ -314,7 +314,7 @@ index 305f7e1f1a5d843504e38344e0e4f318b89bd131..dd5940e2e822c07ba64791fefb4a5925
          Reach::Commands => (
              vk::PipelineStageFlags2::ALL_COMMANDS,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e38f35716 100644
+index 23f491a6310d9a239946d45d1e18028503d12356..aaae1c90e3ef87c41fc5c777a49be5d3af46bacf 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -18,13 +18,12 @@
@@ -348,7 +348,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
  };
  use crate::pipeline::{FieldValue, PUSH_STAGES, address_word};
  use crate::record::{Reach, memory_barrier};
-@@ -1452,15 +1451,18 @@ fn begin(
+@@ -1456,15 +1455,18 @@ fn begin(
              } else {
                  t.attachment.home
              };
@@ -373,7 +373,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
      }
      // Each marked plane's stand-in (`crate::pass::StandIn`) moves from undefined: to the transfer
      // destination layout where the pass loads the plane into it, else to the attachment layout
-@@ -1473,12 +1475,9 @@ fn begin(
+@@ -1477,12 +1479,9 @@ fn begin(
          };
          s.barrier(vk::ImageLayout::UNDEFINED, to)
      }));
@@ -389,7 +389,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
      // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
      if planes_in {
          // SAFETY: `command` is the current segment's, recording outside any rendering.
-@@ -1537,10 +1536,9 @@ fn begin(
+@@ -1541,10 +1540,9 @@ fn begin(
              .dst_access_mask(earlier[0].dst_access_mask)
      }));
      let device = &core.device;
@@ -403,7 +403,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
          // SAFETY: the command buffer records outside any render pass and keeps each attachment's
          // texture until it retires; each attachment is in its home layout between commands,
          // which the barrier moves to the layout the pass names, or leaves it in as it moves the
-@@ -1549,7 +1547,7 @@ fn begin(
+@@ -1553,7 +1551,7 @@ fn begin(
              device.cmd_pipeline_barrier2(
                  command,
                  &vk::DependencyInfo::default()
@@ -412,7 +412,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
                      .image_memory_barriers(&away),
              );
          }
-@@ -6922,17 +6920,30 @@ impl RenderCommandEncoder {
+@@ -6940,17 +6938,30 @@ impl RenderCommandEncoder {
              building.count(Metric::RenderingsNotBegun);
          }
          let core = &*self.core;
@@ -447,7 +447,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
              .chain(
                  moved
                      .iter()
-@@ -6940,11 +6951,14 @@ impl RenderCommandEncoder {
+@@ -6958,11 +6969,14 @@ impl RenderCommandEncoder {
              )
              .collect();
          if self.pass.resolving {
@@ -467,7 +467,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
          }
          // Each stand-in the pass stores from moves to the transfer source layout, for its copy
          // into the plane: a barrier of the general layout alone under unified image layouts.
-@@ -6974,26 +6988,29 @@ impl RenderCommandEncoder {
+@@ -6992,26 +7006,29 @@ impl RenderCommandEncoder {
                  building.count(Metric::Resolves);
              }
          }
@@ -502,10 +502,10 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e
          // A resolve into a resolve image copies its render area into the buffer's bytes, at the
          // texture's pitch, after the barrier that moved the image home; the barrier that orders
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..98c9b7f4e930d600005b9369b3e6b53e97078c8a 100644
+index 712b0af34765655b87b4463e647c086b1908a56a..6aaaa805b33a2d2b07c00541bf2c3e7b322ff2a2 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -761,6 +761,8 @@ labels! {
+@@ -762,6 +762,8 @@ labels! {
      NarrowClamps = "narrow_clamps",
      NarrowConversions = "narrow_conversions",
      NarrowFloats = "narrow_floats",

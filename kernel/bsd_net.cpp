@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -4061,6 +4062,7 @@ uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
 void net_fd_closed(int fd) {
+  bluetooth::audio::closed(fd);
   set_inert_ctl(fd, false);
   ctl_close(fd);
   meta_close(fd);
@@ -4323,6 +4325,8 @@ Sys resolve4(const uint64_t* a) {
 }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
+  if (n >= B___nexus_open && n <= B___channel_set_opt)
+    return bluetooth::audio::call(g_exe_path, n, a, out);
   int fd = a[0];
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;

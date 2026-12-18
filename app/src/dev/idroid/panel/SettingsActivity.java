@@ -2826,13 +2826,13 @@ public final class SettingsActivity extends Activity {
         if (restartingMac) return;
         cfg.enabled = true;
         MacDesktopPrefs.save(this, cfg);
-        final String desiredSpec = MacDesktop.panelSpec(Device.macPanelGeometry(this));
         final android.content.Context app = getApplicationContext();
+        final String desiredSpec = Kernel.effectiveMacPanelSpec(app);
         new Thread(() -> {
             final String runningSpec = Kernel.probeRunningMacPanelSpec(app);
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                if (runningSpec == null || runningSpec.equals(desiredSpec)) {
+                if (!BootStats.macDesktopRestartNeeded(runningSpec, desiredSpec)) {
                     openMainActivity();
                     return;
                 }
