@@ -39,6 +39,12 @@ emulation:
   - Code from another project (under a GPL-3.0-compatible license) keeps its copyright and
     license notice, and the commit states where it came from.
 - **DCO sign-off.** Every commit must include a `Signed-off-by:` trailer (`git commit -s`).
+- **@-mention the maintainer only when needed.** Every pull request is read and reviewed,
+  and a mention does not move it ahead. Mention the maintainer only for a disagreement (e.g.
+  with the automated review or another contributor), a decision that is theirs to make, or
+  coordination across pull requests or issues, and say in that comment what is needed. Not
+  in a title, a description, or a commit message, and not to ask for a review or a merge;
+  fill in `.github/PULL_REQUEST_TEMPLATE.md` instead.
 - **Match XNU and firmware behavior.** Judge changes by what the firmware actually does.
   Behavior that differs from XNU needs a clear reason. Vendor- or device-specific switches
   on product paths need evidence that a general fix is not possible.
@@ -73,7 +79,7 @@ emulation:
 | `scripts/` | Build, deploy, boot, test, and symbolication scripts (`device.sh` defines `IDROID_TARGET`) |
 | `tests/` | `tests/guest/` (arm64e iOS self-checking tests), `tests/abi/` (programs run on both XNU and ikernel, whose records must agree) and `tests/host/` (ikernel unit tests on device) |
 | `docs/` | Developer documentation (`architecture.md`, `building.md`, `development.md`, `gpu/`) |
-| `site/` | Project website ([idroid.run](https://idroid.run/)) |
+| `site/` | Project website ([idroid.run](https://idroid.run/)), built by `scripts/build-site.py` (English and `/zh/`, download page and release notes from GitHub's releases) |
 | `spikes/` | Host capability probes (`p0probe.c`) and Camera2 stream smoke test (`camera/`) |
 | `work/`, `build/` | Git-ignored working files (firmware, rootfs, `work/src/` reference repos) and build outputs |
 
@@ -96,6 +102,7 @@ scripts/build-installer.sh          # IPA installer, Maps widget, share/Files, s
 scripts/build-location.sh           # location daemon -> build/guest-location
 scripts/build-apk.sh                # Android APK -> build/apk/idroid.apk
 scripts/build-guest.sh              # tests/guest -> build/guest (needs iOS SDK)
+scripts/build-site.py               # idroid.run -> build/site (python3 -m http.server -d build/site)
 
 # Test & debug
 scripts/test-guest.sh [test...]     # self-checking guest + host tests

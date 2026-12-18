@@ -5,6 +5,8 @@
 // invalid guest pointers, and valid 1-word / 2-word / 5-word OID copies.
 // Also exercises the production KERN_PROCARGS2 reply with exact-byte, capacity,
 // access-control and invalid-pointer checks.
+// And the piece-by-piece answers of sysctl.name and sysctl.oidfmt (write_pieces), against
+// XNU's lengths for every short buffer.
 //   scripts/test-host.sh
 #include <cstdint>
 #include <cstdio>
@@ -125,6 +127,59 @@ void check_procargs() {
 
 }  // namespace
 
+// sysctl.name ({0, 1, oid}) and sysctl.oidfmt ({0, 4, oid}) answers (sysctl_reply.h
+// name_pieces, write_pieces), for hw.ncpu, against what XNU answers (macOS 27.3): each
+// piece (a name's component, dot and NUL; a format's kind, then its string with its NUL)
+// is written whole or not at all, the first that does not fit is ENOMEM, and the length
+// given back is that of what was written.
+void check_name_and_format() {
+  using idroid::trap::sysctl_detail::Piece;
+  using idroid::trap::sysctl_detail::name_pieces;
+  using idroid::trap::sysctl_detail::write_pieces;
+  auto copy_in = [](void* dst, uint64_t src, size_t n) { memcpy(dst, reinterpret_cast<const void*>(src), n); return true; };
+  auto copy_out = [](uint64_t dst, const void* src, size_t n) { memcpy(reinterpret_cast<void*>(dst), src, n); return true; };
+  Piece name[25];
+  const size_t name_count = name_pieces("hw.ncpu", name, 25);
+  check(name_count == 4 && name[0].size == 2 && name[1].size == 1 && name[2].size == 4 && name[3].size == 1,
+        "hw.ncpu is the pieces hw . ncpu NUL");
+  check(name_pieces("hw.ncpu", name, 3) == 0, "a name with more pieces than room is none");
+  const uint32_t kind = 0x80000002u;
+  const Piece format[2] = {{&kind, 4}, {"I", 2}};
+  struct Want { size_t cap; int err; uint64_t len; };
+  const Want name_wants[] = {{1, d::ENOMEM_, 0}, {2, d::ENOMEM_, 2}, {3, d::ENOMEM_, 3}, {4, d::ENOMEM_, 3},
+                             {6, d::ENOMEM_, 3}, {7, d::ENOMEM_, 7}, {8, 0, 8}, {9, 0, 8}};
+  const Want format_wants[] = {{1, d::ENOMEM_, 0}, {3, d::ENOMEM_, 0}, {4, d::ENOMEM_, 4},
+                               {5, d::ENOMEM_, 4}, {6, 0, 6}, {9, 0, 6}};
+  for (int which : {1, 4}) {
+    const Piece* pieces = which == 1 ? name : format;
+    const size_t count = which == 1 ? name_count : 2;
+    const Want* wants = which == 1 ? name_wants : format_wants;
+    const size_t nwants = which == 1 ? sizeof name_wants / sizeof *name_wants : sizeof format_wants / sizeof *format_wants;
+    const char* what_of = which == 1 ? "name" : "format";
+    for (size_t i = 0; i < nwants; ++i) {
+      char buf[16];
+      memset(buf, '#', sizeof buf);
+      uint64_t len = wants[i].cap;
+      int e = write_pieces(reinterpret_cast<uint64_t>(buf), reinterpret_cast<uint64_t>(&len), pieces, count, copy_in,
+                           copy_out);
+      char what[96];
+      snprintf(what, sizeof what, "%s of hw.ncpu into %zu bytes: errno %d, length %llu", what_of, wants[i].cap,
+               wants[i].err, (unsigned long long)wants[i].len);
+      bool ok = e == wants[i].err && len == wants[i].len && buf[wants[i].len] == '#';
+      if (which == 1) ok = ok && !memcmp(buf, "hw.ncpu", wants[i].len < 7 ? wants[i].len : 7);
+      check(ok, what);
+    }
+    uint64_t len = 0;
+    char what[96];
+    snprintf(what, sizeof what, "%s of hw.ncpu: the size asked", what_of);
+    check(write_pieces(0, reinterpret_cast<uint64_t>(&len), pieces, count, copy_in, copy_out) == 0 &&
+              len == (which == 1 ? 8u : 6u), what);
+    char buf[16];
+    snprintf(what, sizeof what, "%s of hw.ncpu: a buffer without a length is ENOMEM", what_of);
+    check(write_pieces(reinterpret_cast<uint64_t>(buf), 0, pieces, count, copy_in, copy_out) == d::ENOMEM_, what);
+  }
+}
+
 int main() {
   auto make_copy_in = [](GuestMem* m) {
     return [m](void* dst, uint64_t src, size_t n) -> bool {
@@ -218,6 +273,7 @@ int main() {
   }
 
   check_procargs();
+  check_name_and_format();
   if (failures) return 1;
   printf("all sysctltest checks passed\n");
   return 0;

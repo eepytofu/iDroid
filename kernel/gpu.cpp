@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1043,21 +1044,66 @@ void event_signal(uint64_t name, uint64_t value) { display_call(gpulink::kEventS
 
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
-                                 uint64_t signal_name, uint64_t signal_value) {
+                                 uint64_t signal_name, uint64_t signal_value, uint32_t swap,
+                                 uint64_t not_before_ns) {
+  // A host from before the swap's id and time takes the request without them (gpu_link.h's
+  // ask_swap): its swaps are then shown as they were before, with no times told of them.
+  static std::atomic<bool> g_plain_swaps{false};
   uint64_t out = 0;
-  const int32_t result = display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name,
-                                                       wait_value, timeout_ms, signal_name, signal_value}, &out);
+  bool plain = g_plain_swaps.load(std::memory_order_relaxed);
+  const int32_t result = gpulink::ask_swap(
+      [&](bool whole) {
+        out = 0;
+        if (whole)
+          return display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value, timeout_ms,
+                                               signal_name, signal_value, swap, not_before_ns},
+                              &out);
+        return display_call(gpulink::kSwap, {surface, since_ns, period_ns, wait_name, wait_value, timeout_ms,
+                                             signal_name, signal_value},
+                            &out);
+      },
+      kIOReturnBadArgument, &plain);
+  if (plain && !g_plain_swaps.exchange(true, std::memory_order_relaxed))
+    logf("ikernel: the GPU's host takes a swap without its id and time: an older one, which tells no swap's time");
   if (result == kIOReturnUnsupported) return gpulink::SwapResult::Separate;
   // A lost reply may follow a completed present. Do not replay it.
   // The caller must retire its registered front before any recovery RPC.
   return gpulink::swap_reply(result == 0, out);
 }
 
-bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns) {
+void frame_thread(bool compositor) {
+  if (g_host.empty()) return;
+  // A connection of its own: the display's is the swap thread's alone, and this is asked once
+  // a thread.
+  const int fd = dial();
+  if (fd < 0) return;
+  plain_call(fd, gpulink::kFrameThread, {static_cast<uint64_t>(syscall(SYS_gettid)), compositor ? 1ull : 0ull});
+  ::close(fd);
+}
+
+bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t period_ns, uint32_t swap,
+                     uint64_t not_before_ns) {
   uint64_t out = 0;
-  const bool shown = display_call(gpulink::kPresent, {surface, since_ns, period_ns}, &out) == 0;
+  const bool shown =
+      display_call(gpulink::kPresent, {surface, since_ns, period_ns, swap, not_before_ns}, &out) == 0;
   if (copied) *copied = shown && out == 1;
   return shown;
+}
+
+int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback) {
+  if (g_host.empty()) return -1;
+  if (*link < 0) *link = dial();
+  if (*link < 0) return -1;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kShown;
+  rq.in[rq.scalars_in++] = timeout_ms;
+  if (feedback) rq.in[rq.scalars_in++] = feedback;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  if (!exchange(*link, rq, nullptr, rp, bytes)) return -1;
+  if (rp.result != 0) return -2;
+  return gpulink::read_shown(rp, out, max);
 }
 
 bool surface_ram(int* fd, uint64_t* size) {

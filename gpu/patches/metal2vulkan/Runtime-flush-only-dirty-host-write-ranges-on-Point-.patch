@@ -1314,7 +1314,7 @@ index ae4337093146c473c8d788d14f3dc4d67c298404..974515012177b8a510b712c4ef2cad7a
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index d1fe2954430b00147ea15a90d750447b58d29eca..e68cd1d8199deeeaa84a2c6b91e93b0707a6dfd1 100644
+index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..4f8c1e56b8f27d27c94b3b5f982591a021713141 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -176,6 +176,9 @@ labels! {
