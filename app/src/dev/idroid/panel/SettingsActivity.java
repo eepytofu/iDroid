@@ -87,7 +87,7 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
-                if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+                if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
                 if (PanelView.PAD_ZOOM.equals(key) && page == Page.CONTROLS) render();  // the switch follows the panel's zoom button
@@ -113,8 +113,7 @@ public final class SettingsActivity extends Activity {
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.CONTROLS && macTouchDetail != null) {
-            boolean trackpad = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.MAC_TRACKPAD, false);
-            macTouchDetail.setText(trackpad ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
+            macTouchDetail.setText(MacTouchMode.get(getSharedPreferences("panel", MODE_PRIVATE)).label);
         }
     }
 
@@ -1041,7 +1040,7 @@ public final class SettingsActivity extends Activity {
             }
             if (current == Device.MAC) {
                 indexSetting(R.string.settings_mac_touch,
-                        "trackpad touch input mac 触控板 触屏 鼠标", Page.CONTROLS,
+                        "trackpad touch mouse input mac 触控板 触屏 鼠标", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_keyboard_button,
                         "keyboard ime input modifier 键盘 输入法 按键", Page.CONTROLS,
@@ -1552,19 +1551,9 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String label = getString(R.string.settings_mac_touch);
-            String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
             LinearLayout input = group(null);
-            macTouchDetail = row(input, label,
-                    modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
-                        int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
-                        ui.choose(label, modes, currentSelected, which -> {
-                            boolean wantTrackpad = which == 1;
-                            if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
-                            prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
-                            render();
-                        });
-                    });
+            macTouchDetail = row(input, getString(R.string.settings_mac_touch),
+                    getString(MacTouchMode.get(prefs).label), v -> MacTouchMode.choose(ui, prefs));
             boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
             ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
                     getString(R.string.settings_mac_keyboard_button_detail), kbButton,
@@ -1573,7 +1562,8 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
-            ui.footer(input, getString(R.string.settings_mac_touch_external));
+            ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
+                    getString(R.string.settings_mac_touch_external));
         }
     }
 

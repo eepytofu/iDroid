@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -530,6 +531,171 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
   return reinterpret_cast<uint32_t*>(addr);
 }
 
+static void test_trackpad_scroll(const uint32_t* pointer) {
+  using Input = hostlink::Input;
+  uint64_t now = 3'000'000'000;
+  auto contact = [&](uint32_t finger, uint32_t phase, float x = .5f, float y = .5f, bool same_sample = false) {
+    if (!same_sample) now += 8'000'000;
+    hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = finger, .b = phase,
+                             .x = x, .y = y, .time_ns = now});
+  };
+  uint32_t offset = pointer[2];
+  // The queue carries a size word, a 28-byte header and a 28-byte scroll report.
+  auto scrolled = [&](int x, int y, double distance = -1.0) {
+    int32_t dx = 0, dy = 0;
+    const uint32_t end = pointer[2];
+    while (offset < end) {
+      const uint32_t* entry = pointer + 3 + offset / 4;
+      offset += 4 + entry[0];
+      if (entry[0] != 56 || entry[9] != 6) return false;
+      dx += static_cast<int32_t>(entry[12]);
+      dy += static_cast<int32_t>(entry[13]);
+    }
+    if (distance >= 0 && std::abs((dx * x + dy * y) * 40.0 / 65536 - distance) > 0.01)
+      return false;
+    return offset == end && (dx > 0) - (dx < 0) == x && (dy > 0) - (dy < 0) == y;
+  };
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .5002f, .5003f);
+  contact(1, 1, .5002f, .5003f);
+  expect("two-finger tap tolerates small motion", pointer[2], offset);
+  contact(0, 2);
+  contact(1, 2);
+  const uint32_t* button = pointer + 3 + offset / 4;
+  expect("two-finger tap is still a secondary click", button[1 + (28 + 40) / 4], 2);
+  offset = pointer[2];
+
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f);
+  expect("the first contact alone does not emit half a scroll", pointer[2], offset);
+  contact(1, 1, .55f, .5f, true);
+  expect("horizontal scroll tracks both fingers at the Mac wheel scale",
+         scrolled(-1, 0, identity::get().panel_width * .05), 1);
+  contact(1, 1, .55f, .45f);
+  contact(0, 1, .55f, .5f, true);
+  expect("scroll follows the centroid when only the second finger moves",
+         scrolled(0, 1, identity::get().panel_height * .025), 1);
+  contact(1, 2);
+  contact(0, 1, .65f, .4f);
+  contact(0, 2);
+  expect("lifting one finger ends scrolling without a click", pointer[2], offset);
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(1, 3);
+  contact(0, 2);
+  expect("a cancelled contact suppresses the right click", pointer[2], offset);
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 0, .b = 1, .x = .5f, .y = .45f});
+  expect("an untimestamped contact scrolls on arrival", scrolled(0, 1), 1);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 1, .b = 1, .x = .5f, .y = .55f});
+  expect("a later untimestamped movement cannot cancel the first", scrolled(0, -1), 1);
+  contact(0, 2);
+  contact(1, 2);
+  offset = pointer[2];
+  for (float step : {3.f, 16.f}) {
+    contact(0, 0);
+    contact(1, 0);
+    for (int i = 1; i <= 5; ++i) {
+      float dx = i * step / identity::get().panel_width;
+      contact(1, 1, .5f + dx);
+      contact(0, 1, .5f - dx, .5f, true);
+    }
+    contact(0, 2);
+    contact(1, 2);
+    expect("a pinch neither scrolls nor right-clicks", pointer[2], offset);
+    offset = pointer[2];
+  }
+  iokit::g_touch_rotate = 90;
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .53f, .54f);
+  contact(1, 1, .53f, .54f, true);
+  contact(0, 2);
+  contact(1, 2);
+  expect("diagonal scrolling follows display rotation", scrolled(1, -1), 1);
+  iokit::g_touch_rotate = 0;
+
+  // A two-finger gesture often follows a tap to focus the document. The
+  // contacts arrive separately; do not inject a second primary click.
+  auto masks = [&](std::initializer_list<uint32_t> expected) {
+    const uint32_t end = pointer[2];
+    uint32_t at = offset;
+    offset = end;
+    for (auto mask : expected) {
+      if (at + 4 + 28 + 48 > end) return false;
+      const uint32_t* entry = pointer + 3 + at / 4;
+      if (entry[9] != 17 || entry[1 + (28 + 40) / 4] != mask) return false;
+      at += 4 + entry[0];
+    }
+    return at == end;
+  };
+  auto tap = [&] { contact(0, 0); contact(0, 2); };
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 1, .5002f);
+  contact(1, 0);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a secondary tap just after focus never presses the primary button", masks({2, 0}), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .5f, .45f);
+  contact(1, 2);
+  contact(0, 2);
+  expect("scrolling immediately after a tap does not double-click", scrolled(0, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f, .45f);
+  contact(1, 1, .55f, .45f, true);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a diagonal scroll after focus emits just one wheel report",
+         pointer[2] == offset + 60 && scrolled(-1, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 3);
+  expect("cancelling a second tap does not click", masks({}), 1);
+  tap();
+  tap();
+  expect("a deliberate double tap still clicks twice", masks({1, 0, 1, 0}), 1);
+  now += 400'000'000;
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 1, .5002f);
+  contact(0, 1, .55f);
+  contact(0, 2, .55f);
+  expect("tap-and-drag presses before motion and releases on lift", masks({1, 1, 0}), 1);
+  contact(0, 0);
+  now += 400'000'000;
+  contact(0, 1, .55f);
+  contact(0, 3, .55f);
+  expect("a cancelled long-press drag releases the primary button", masks({1, 1, 0}), 1);
+
+  // Android reports back and forward alongside the three ordinary buttons.
+  // A mouse disconnect must not release another connection's primary drag.
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 1});
+  offset = pointer[2];
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 8 | 16 | 32});
+  const uint32_t* side = pointer + 3 + offset / 4;
+  expect("both side buttons have HID children", side[1 + 24 / 4], 3);  // header event_count
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 16});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 4});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
+  expect("side buttons preserve a drag, ignore unknown bits and release on unplug", masks({25, 17, 1, 0}), 1);
+}
+
 static void test_touch_startup() {
   using Input = hostlink::Input;
   uint64_t pointer_conn, touch_conn;
@@ -587,6 +753,7 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+  test_trackpad_scroll(pointer);
 
   const uint32_t saved = g_log_mask;
   for (bool trace : {false, true}) {
@@ -898,6 +1065,12 @@ static void test_aks_ref_key_dispatch() {
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
   constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+  static constexpr uint8_t kAksTestKey[aks::kMasterKeySize] = {
+      0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+      0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+  };
+  aks::set_master_key_for_test(kAksTestKey);
 
   std::string match, type;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
@@ -1057,6 +1230,18 @@ static void test_aks_ref_key_dispatch() {
                logged.find("AppleKeyStore type 0 selector 11") != std::string::npos &&
                logged.find("AppleKeyStore type 0 selector 43") != std::string::npos,
            1);
+    expect("AKS selector 10 wraps 16B key to 24B ciphertext without leaking plaintext",
+           unwrap_in.size() == 24 &&
+               memmem(unwrap_in.data(), unwrap_in.size(), wrap_secret, sizeof wrap_secret) == nullptr,
+           1);
+    expect("AKS selector 11 rejects mismatched keybag handle",
+           call_method(aks_conn, 11, {1, 10}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret, kBadArg);
+    expect("AKS selector 10 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 10, {0, aks::kKeyClassAkpu, 0}, wrap_secret, sizeof wrap_secret, 128, 1).ret,
+           kNotFound);
+    expect("AKS selector 11 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 11, {0, aks::kKeyClassAkpu}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret,
+           kNotFound);
   }
 
   // Unknown AKS selector 43 op and non-symmetric key type return kIOReturnUnsupported

@@ -145,6 +145,40 @@ var codePatches = []codePatch{
 	// display gamut for UIKit assets and the GPU compositor's formats.
 	{addr: 0x1A0687AC4, cpuSubcache: ".09", padCPU: true, sum: "3d086ff82ea1aca123d2ffba7a39a3b1fc80e502cc87552cc678999a2c44e7ec",
 		words: []uint32{0x52800020}},
+	// QuartzCore (24B156, software compositor): keep the P3 display gamut above for UIKit
+	// asset lookup, but avoid 16-bit half-float (RGBAh) and 10-bit XR layer backing stores
+	// and float CGImage uploads when backboardd composites in software. The software
+	// compositor decodes RGBAh per pixel in scalar C++ (~17% of backboardd CPU) and
+	// outputs to an 8-bit framebuffer anyway. GPU boots never load idroid-cpu.
+	// - -[CALayer setContentsFormat:] and -[CAContext setContentsFormat:]: map RGBAh (1)
+	//   and RGBA10XR (2) to RGBA8 (0); keep A8, Gray8, and Automatic.
+	{addr: 0x1843BA9B8, cpuSubcache: ".01", sum: "2c8870d72f1e0a0cf3d194f6fa218f26f0f9a0ae77a8a335efc7aa752e52c153",
+		words: []uint32{0x52800005}},
+	{addr: 0x1843BA9D4, cpuSubcache: ".01", sum: "147a04645f5a40bf4d5a84eebf022aa160ae1c5b325c7a1ef69493c6a130983a",
+		words: []uint32{0x52800005}},
+	{addr: 0x1846BCAD0, cpuSubcache: ".01", sum: "13aceca952f6f4e04032aff97fae374cadec753577c92bdbefabfd9faf545c24",
+		words: []uint32{0x52800014}},
+	{addr: 0x1846BCAEC, cpuSubcache: ".01", sum: "5a7693a0a597a8865b91806a3d6315e532018f70d18673d358bd13284013856f",
+		words: []uint32{0x52800014}},
+	// - CABackingStoreUpdate_ (Automatic format): select 8-bit ARGB8 (1) / opaque XRGB8 (3)
+	//   instead of RGBA16/RGBAh/RGBA10XR when wide/deep colors are drawn, while keeping
+	//   A8/Gray8/LA8 monochrome downgrades intact.
+	{addr: 0x1843BB1F0, cpuSubcache: ".01", sum: "9aced62970cf0b22c407ffc3d7d3d7cae3dc9a7f33e212cb786b86f782c2fc29",
+		words: []uint32{0x52800028, 0x52800029}},
+	{addr: 0x1843BB2DC, cpuSubcache: ".01", sum: "48b2df7daa105fb300e957e3fc7ad60dd28e690cc64f62c7eac85f95f36a4ab5",
+		words: []uint32{0x52800029}},
+	{addr: 0x1843BB2F0, cpuSubcache: ".01", sum: "c310696d87da492876d669b9837d4c6e29cdea31cd83fae21050e7500549db2c",
+		words: []uint32{0x52800028, 0x52800069}},
+	// - CA::Render image upload: reject float formats (RGBAh/RGBAf/RGBXh/RGBAf32) from the
+	//   direct-copy mask and blockset component mapper so they fall back once to
+	//   create_image_by_rendering, which takes its 8-bit ARGB8/XRGB8 path (where the
+	//   bitmap context helper already converts extended color spaces to standard RGB).
+	{addr: 0x1843B5CA4, cpuSubcache: ".01", sum: "df7b8a9d1e3939df8e4d3d042a6c0b55b2066f213c11dff5a87192d24b538a10",
+		words: []uint32{0xD293E5E8, 0xF2AFFFA8}},
+	{addr: 0x18446CD48, cpuSubcache: ".01", sum: "9c0bf977d029fcc97581d7f19e0fcce16ec55d24d4bb4905dacc55224adcb7cd",
+		words: []uint32{0x1A88C120}},
+	{addr: 0x184407E84, cpuSubcache: ".01", sum: "c77d194655edf3b9173ac47e74a520696b69bb54a0dc9f54d435d1a3eefa5983",
+		words: []uint32{0x14000014}},
 	// PosterBoard _imageForView: builds CARenderer options with a Metal command
 	// queue. Without a device that queue is nil and NSDictionary raises (#1343).
 	{addr: posterPC, cpuSubcache: ".36", sum: "b0231dcf2ed0a506533eed70b809c2644cbfa6f3719e1a3270c6dd7bf5f69915",

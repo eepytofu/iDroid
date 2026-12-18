@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <pthread.h>
 #include <ucontext.h>
@@ -65,6 +66,8 @@ struct ThreadHost {
   // refuses it (KERN_DENIED). A thread of no pthread (thread_create_running's) and the main
   // thread can be ended.
   int32_t pthread_made;
+  // Published only while waiting for a location; signal wakes do not publish fixes.
+  std::atomic<uint32_t>* location_wait;
   // Per-thread QoS / Mach policy state (qos_nice.h) and cached host nice delta.
   uint32_t qos_policy_state;
   int32_t nice_delta;

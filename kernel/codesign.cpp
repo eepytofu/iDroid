@@ -313,18 +313,14 @@ Sig* sig_of(const char* guest_path, const proc::ExecImage* img = nullptr, int* e
 int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uaddr) {
   uint8_t fake[8] = {};
   if (usize < 8) return d::ERANGE_;
-  if (!start) {
-    memcpy(reinterpret_cast<void*>(uaddr), fake, 8);
-    return 0;
-  }
+  if (!start) return copy_out(uaddr, fake, 8) ? 0 : d::EFAULT_;
   if (usize < length) {
     uint32_t l = __builtin_bswap32(length);
     memcpy(fake + 4, &l, 4);
-    memcpy(reinterpret_cast<void*>(uaddr), fake, 8);
+    if (!copy_out(uaddr, fake, 8)) return d::EFAULT_;
     return d::ERANGE_;
   }
-  memcpy(reinterpret_cast<void*>(uaddr), start, length);
-  return 0;
+  return copy_out(uaddr, start, length) ? 0 : d::EFAULT_;
 }
 
 }  // namespace
@@ -381,14 +377,22 @@ bool entitlement(const char* guest_path, const char* key, char* out, size_t cap)
   return true;
 }
 
-// csops(pid, ops, useraddr, usersize) / csops_audittoken(..., token)
-Sys csops(Ctx&, const uint64_t* a) {
+// csops(pid, ops, useraddr, usersize) / csops_audittoken(pid, ops, useraddr, usersize, token)
+Sys csops(Ctx&, const uint64_t* a, bool with_audit_token) {
   int32_t pid = static_cast<int32_t>(a[0]);
   uint32_t ops = static_cast<uint32_t>(a[1]);
   uint64_t uaddr = a[2], usize = a[3];
+  int32_t target_pid = pid ? pid : proc::self_pid();
+
+  if (with_audit_token && a[4] != 0) {
+    int32_t tok[8] = {};
+    if (!copy_in(tok, a[4], sizeof tok)) return Sys::fail(d::EFAULT_);
+    if (tok[5] != target_pid || tok[7] != 1) return Sys::fail(d::ESRCH_);
+  }
+
   char gpath[path::kMax];
   proc::ExecImage img;
-  if (!proc::image_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
+  if (!proc::image_of(target_pid, gpath, sizeof gpath, &img)) return Sys::fail(d::ESRCH_);
   switch (ops) {
     case 0: {  // STATUS: platform binaries report CS_PLATFORM_BINARY; third-party apps
                // (non-empty developer/App Store/sideload Team ID outside immutable system
@@ -403,39 +407,43 @@ Sys csops(Ctx&, const uint64_t* a) {
         if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
         flags = codesign_parse::status_flags_for(gpath, s->parsed);
       }
-      if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &flags, 4);
+      if (uaddr == 0 && usize == 0) return Sys::ok();
+      if (usize < 4) return Sys::fail(d::ERANGE_);
+      if (!copy_out(uaddr, &flags, 4)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
-      Hold lock(g_sig_mu);
-      int open_err = 0;
-      Sig* s = sig_of(gpath, &img, &open_err);
-      if (!s) {
-        if (open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
-        memset(reinterpret_cast<void*>(uaddr), 0, 20);
-        return Sys::ok();
-      }
-      if (!s->parsed.has_cdhash && s->parsed.cd_pending) {
-        SigFd sfd = acquire_sig_fd(gpath, &img, s->file);
-        auto res = codesign_parse::ensure_cdhash_status(&s->parsed, sfd.fd);
-        if (res == codesign_parse::CdhashResult::kIoError) {
-          int e = sfd.fd < 0 ? sfd.err : (errno ? errno : EIO);
-          return Sys::fail(d::err(e));
+      uint8_t cdhash[20] = {};
+      {
+        Hold lock(g_sig_mu);
+        int open_err = 0;
+        Sig* s = sig_of(gpath, &img, &open_err);
+        if (!s && open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
+        if (s && !s->parsed.has_cdhash && s->parsed.cd_pending) {
+          SigFd sfd = acquire_sig_fd(gpath, &img, s->file);
+          auto res = codesign_parse::ensure_cdhash_status(&s->parsed, sfd.fd);
+          if (res == codesign_parse::CdhashResult::kIoError) {
+            int e = sfd.fd < 0 ? sfd.err : (errno ? errno : EIO);
+            return Sys::fail(d::err(e));
+          }
         }
+        if (s && s->parsed.has_cdhash) memcpy(cdhash, s->parsed.cdhash, 20);
       }
-      if (s->parsed.has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), s->parsed.cdhash, 20);
-      else memset(reinterpret_cast<void*>(uaddr), 0, 20);
+      if (!copy_out(uaddr, cdhash, 20)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 6: {  // PIDOFFSET: Mach-O slice offset inside a fat binary (off_t)
       if (usize < 8) return Sys::fail(d::ERANGE_);
-      Hold lock(g_sig_mu);
-      int open_err = 0;
-      const Sig* s = sig_of(gpath, &img, &open_err);
-      if (!s && open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
-      uint64_t off = s ? s->parsed.slice_offset : 0;
-      memcpy(reinterpret_cast<void*>(uaddr), &off, 8);
+      uint64_t off = 0;
+      {
+        Hold lock(g_sig_mu);
+        int open_err = 0;
+        const Sig* s = sig_of(gpath, &img, &open_err);
+        if (!s && open_err && open_err != ENOENT) return Sys::fail(d::err(open_err));
+        if (s) off = s->parsed.slice_offset;
+      }
+      if (!copy_out(uaddr, &off, 8)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 10: {  // BLOB: embedded CS_SuperBlob (0xfade0cc0)
@@ -449,7 +457,7 @@ Sys csops(Ctx&, const uint64_t* a) {
         uint8_t fake[8] = {};
         uint32_t l = __builtin_bswap32(s->parsed.superblob_len);
         memcpy(fake + 4, &l, 4);
-        memcpy(reinterpret_cast<void*>(uaddr), fake, 8);
+        if (!copy_out(uaddr, fake, 8)) return Sys::fail(d::EFAULT_);
         return Sys::fail(d::ERANGE_);
       }
       SigFd sfd = acquire_sig_fd(gpath, &img, s->file);
@@ -489,9 +497,9 @@ Sys csops(Ctx&, const uint64_t* a) {
       uint8_t fake[8] = {};
       uint32_t l = __builtin_bswap32(len);
       memcpy(fake + 4, &l, 4);
-      memcpy(reinterpret_cast<void*>(uaddr), fake, 8);
+      if (!copy_out(uaddr, fake, 8)) return Sys::fail(d::EFAULT_);
       if (usize < len) return Sys::fail(d::ERANGE_);
-      memcpy(reinterpret_cast<uint8_t*>(uaddr) + 8, id, idlen);
+      if (!copy_out(uaddr + 8, id, idlen)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 17: {  // VALIDATION_CATEGORY: platform (1) for OS/Apple binaries, development (3)
@@ -505,7 +513,9 @@ Sys csops(Ctx&, const uint64_t* a) {
         if (!s) return Sys::fail(d::err(open_err ? open_err : EIO));
         cat = codesign_parse::validation_category_for(gpath, s->parsed);
       }
-      if (usize >= 4) memcpy(reinterpret_cast<void*>(uaddr), &cat, 4);
+      if (uaddr == 0 && usize == 0) return Sys::ok();
+      if (usize < 4) return Sys::fail(d::ERANGE_);
+      if (!copy_out(uaddr, &cat, 4)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 1: case 2: case 3: case 8: case 9: case 12: case 13: case 15:

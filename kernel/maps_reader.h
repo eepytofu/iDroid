@@ -331,7 +331,7 @@ class MapsReader {
     return false;
   }
 
-  uint64_t lo = 0, hi = 0, offset = 0;
+  uint64_t lo = 0, hi = 0, offset = 0, dev = 0, inode = 0;
   int prot = 0;  // as PROT_READ 1, PROT_WRITE 2, PROT_EXEC 4
   bool shared = false;
 
@@ -370,6 +370,24 @@ class MapsReader {
     prot = (perm[0] == 'r' ? 1 : 0) | (perm[1] == 'w' ? 2 : 0) | (perm[2] == 'x' ? 4 : 0);
     shared = perm[3] == 's';
     offset = hex(p, e);
+    dev = 0;
+    inode = 0;
+    if (p < e && *p == ' ') {
+      ++p;
+      const uint64_t maj = hex(p, e);
+      if (p < e && *p == ':') {
+        ++p;
+        const uint64_t min = hex(p, e);
+        dev = (maj << 32) | min;
+        if (p < e && *p == ' ') {
+          ++p;
+          uint64_t ino = 0;
+          for (; p < e && *p >= '0' && *p <= '9'; ++p)
+            ino = ino * 10 + static_cast<uint64_t>(*p - '0');
+          inode = ino;
+        }
+      }
+    }
     return true;
   }
 

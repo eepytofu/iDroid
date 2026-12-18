@@ -21,6 +21,7 @@ EXPECTED_HOST_ORDER = [
     "credtest",
     "proccredtest",
     "fdtest",
+    "proclifecycle",
     "procsignaltest",
     "waittest",
     "socktest",
@@ -43,9 +44,11 @@ EXPECTED_HOST_ORDER = [
     "signtest",
     "semtest",
     "codesigntest",
+    "vmforktest",
     "knownfiletest",
     "sysctltest",
     "framehinttest",
+    "gpulocktest",
     "frametracetest",
     "peerwatchtest",
     "keventidletest",
@@ -79,7 +82,9 @@ EXPECTED_HOST_ORDER = [
     "clipboardrestoretest",
     "coalitionpolicytest",
     "systemeventtest",
+    "mmaptailtest",
     "workqueue_pending",
+    "sandboxtest",
     "qosnicetest",
     "workqtest",
     "locktest",
@@ -130,7 +135,7 @@ class HostWrapperTest(unittest.TestCase):
 
         return root, log_path
 
-    def run_guest_wrapper(self, root: Path) -> subprocess.CompletedProcess:
+    def run_guest_wrapper(self, root: Path, *args: str) -> subprocess.CompletedProcess:
         env = {
             **os.environ,
             "IDROID_TARGET": "local",
@@ -138,13 +143,26 @@ class HostWrapperTest(unittest.TestCase):
             "ANDROID_NDK": str(root / "no-such-ndk"),
         }
         return subprocess.run(
-            ["/bin/sh", str(root / "scripts" / "test-guest.sh")],
+            ["/bin/sh", str(root / "scripts" / "test-guest.sh"), *args],
             cwd=str(root),
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
         )
+
+    def test_guest_requires_success_and_done(self):
+        root, _ = self.make_workspace()
+        for output in ("done", "not done"):
+            for status in (0, 17):
+                with self.subTest(output=output, status=status):
+                    write_executable(root / "scripts" / "run.sh",
+                                     f"#!/bin/sh\necho '{output}' >&2\nexit {status}\n")
+                    res = self.run_guest_wrapper(root, "--no-host", "foundation")
+                    passed = output == "done" and status == 0
+                    self.assertEqual(res.returncode, 0 if passed else 1, res.stdout)
+                    self.assertEqual(res.stdout.strip(),
+                                     "ok      foundation" if passed else "FAILED  foundation")
 
     def test_host_execution_order_and_success(self):
         root, log_path = self.make_workspace()

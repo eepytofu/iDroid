@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "codesign_parse.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -1083,6 +1084,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
+  uint8_t cdhash[20] = {};
+  bool has_cdhash = false;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
@@ -1138,6 +1141,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (!size) { close(fd); return 8; }
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
+    }
+    if (filetype == 2 && cmd == 0x1d /* LC_CODE_SIGNATURE */ && size >= 16) {
+      const uint32_t dataoff = rd<uint32_t>(cmds + off + 8);
+      const uint32_t datasize = rd<uint32_t>(cmds + off + 12);
+      if (datasize >= 12 && (!limit || (dataoff <= limit && datasize <= limit - dataoff))) {
+        has_cdhash = trap::codesign_parse::parse_cdhash_at(fd, base + dataoff, datasize, cdhash);
+      }
     }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
         rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
@@ -1215,6 +1225,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->mh = mh;
   out->entry = entry;
   out->platform = platform;
+  out->has_cdhash = has_cdhash;
+  if (has_cdhash) memcpy(out->cdhash, cdhash, sizeof cdhash);
+  else memset(out->cdhash, 0, sizeof out->cdhash);
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, canonical);
@@ -1262,7 +1275,19 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
            (unsigned long long)exe.ino);
   snprintf(apple[napple++], 160, "dyld_file=0x%llx,0x%llx", (unsigned long long)g_cache.dev,
            (unsigned long long)g_cache.ino);
-  snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
+  char cdhash_hex[41];
+  if (exe.has_cdhash) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int k = 0; k < 20; ++k) {
+      cdhash_hex[k * 2 + 0] = kHex[(exe.cdhash[k] >> 4) & 0xfu];
+      cdhash_hex[k * 2 + 1] = kHex[exe.cdhash[k] & 0xfu];
+    }
+    cdhash_hex[40] = '\0';
+  } else {
+    memset(cdhash_hex, '0', 40);
+    cdhash_hex[40] = '\0';
+  }
+  snprintf(apple[napple++], 160, "executable_cdhash=%s", cdhash_hex);
   snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
   snprintf(apple[napple++], 160, "arm64e_abi=os");
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);
