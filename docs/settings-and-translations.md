@@ -14,7 +14,7 @@ Add a row to the page it belongs to, beside its peers.
 | Page | Examples | When to show it |
 | --- | --- | --- |
 | Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, Sileo, delete a system | All devices. Safe mode and Sileo only on iPhone, charger only on Watch |
-| Display and graphics (`display`) | Interface size, rendering quality, cutout, brightness, refresh rate, performance overlay, advanced graphics | All devices. Size, quality and cutout only on iPhone. Driver choices only in builds carrying Turnip |
+| Display and graphics (`display`) | Interface size, rendering quality, cutout, brightness, refresh rate, performance overlay, advanced graphics | All devices. Size, quality and cutout only on iPhone. Driver choices only in builds carrying a bundled Mesa driver (Turnip or PanVK) |
 | Navigation and input (`controls`) | Quick actions, floating button, picture in picture, Android bars, iPad zoom, Mac touch input | iPhone, iPad and Mac. Check PiP support and the Android version for the respective controls |
 | Apps and files (`apps`) | Install an IPA, install history, iDroid Assistant, clipboard, shared Android folder | iPhone and iPad. Clipboard only on iPhone |
 | Hardware and permissions (`hardware`) | Camera, microphone, system sound effects, location permission, local network | iPhone and iPad, and any device on Android 17+ for the local network. Camera and audio only on iPhone |
@@ -96,7 +96,8 @@ For example, a translation of the information button goes in
   and remaining gaps. Follow the [sign-off rules](../CONTRIBUTING.md#sign-off-developer-certificate-of-origin).
 - Add a reviewed language to `AppLanguage.TAGS` and its native name to
   `AppLanguage.NATIVE_NAMES` when it should appear in Settings → Language. Offered
-  languages should have a complete translation (`values-tr` is complete). This
+  languages should have a complete translation. Check the proposed locale with
+  `--require-complete` before adding it to the picker. This
   project builds with aapt2, without Gradle, and uses `AppLanguage` rather than a
   manifest locale config. Keep the Android UI language separate from the system
   preferences passed to the guest by `Locales.apply` and `fwprep locale`: App language
@@ -108,9 +109,8 @@ For example, a translation of the information button goes in
 ```sh
 python3 scripts/check-translations.py
 python3 tests/android/test_translations.py
-# Optional full coverage check for selected directories
-python3 scripts/check-translations.py --require-complete values-zh values-ja
-python3 scripts/check-translations.py --require-complete values-tr
+# Optional: require full coverage for a particular locale (here, Simplified Chinese).
+python3 scripts/check-translations.py --require-complete values-zh
 ```
 
 The Test workflow checks `string` and `string-array` resources in the default and

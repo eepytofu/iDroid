@@ -538,6 +538,67 @@ func TestPhonePatchesAreTheIPhonesAlone(t *testing.T) {
 	}
 }
 
+func TestMacIconIndexUpgrade(t *testing.T) {
+	old := activePatches
+	defer func() { activePatches = old }()
+	root := t.TempDir()
+	write := func(rel string, data []byte) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("System/Library/CoreServices/SystemVersion.plist", []byte(`<plist version="1.0"><dict><key>ProductName</key><string>macOS</string></dict></plist>`))
+	const stamp = "System/Library/Caches/idroid/cache-patches.version"
+	const cache = "System/Library/dyld/dyld_shared_cache_arm64e"
+	write(stamp, []byte("mac-4\n"))
+	header := make([]byte, 0x2000)
+	write(cache, header)
+	const icons = "private/var/folders/ab/user/C/com.apple.iconservices/"
+	const store = "Library/Caches/com.apple.iconservices.store/kept.isdata"
+	write(icons+"store.index", []byte("stale"))
+	write(icons+"__cache_info__", []byte("kept"))
+	write(store, []byte("kept"))
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, icons+"store.index")); err != nil {
+		t.Fatalf("unrelated cache lost its index: %v", err)
+	}
+
+	// The matching cache may already be patched by cache -patch-only.
+	write(stamp, []byte("mac-4\n"))
+	uuid, _ := hex.DecodeString("c208f2eb29b03d9eba5645fd90e37b16")
+	copy(header, "dyld_v1  arm64e")
+	copy(header[0x58:], uuid)
+	le.PutUint32(header[0x10:], 0x100)
+	le.PutUint32(header[0x14:], 1)
+	le.PutUint64(header[0x100:], macNativeGlyphAddr&^0xfff)
+	le.PutUint64(header[0x108:], 0x1000)
+	le.PutUint64(header[0x110:], 0x1000)
+	le.PutUint32(header[0x1000+(macNativeGlyphAddr&0xfff):], 0x5280001A)
+	write(cache, header)
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, icons+"store.index")); !os.IsNotExist(err) {
+		t.Fatalf("stale index still present: %v", err)
+	}
+	write(icons+"store.index", []byte("kept"))
+	if err := refreshMacCachePatches(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{icons + "store.index", icons + "__cache_info__", store} {
+		if got, err := os.ReadFile(filepath.Join(root, rel)); err != nil || string(got) != "kept" {
+			t.Errorf("lost %s after second boot: %q, %v", rel, got, err)
+		}
+	}
+}
+
 func TestMacCodePatchesAppliedAndNotRestored(t *testing.T) {
 	old := activePatches
 	defer func() {

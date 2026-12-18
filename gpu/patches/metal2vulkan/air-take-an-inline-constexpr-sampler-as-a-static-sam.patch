@@ -13,20 +13,29 @@ global as a static sampler of the entry. A word that does not decode as a
 sampler state is left as written.
 The scan of the call arguments now ticks the meter per instruction, finds the first-use order in one pass and charges its temporary maps to the ledger.
 
+Return the first-use vector's temporary element charge after consuming it.
+Meter::reserve charges one ConstId per queued element, not Vec capacity.
+Keep the caller's nonzero ledger balanced across repeated rejected-word
+traversals; persistent sampler allocations and terminal-error policy stay
+unchanged.
+
+Correction: FengQiuFQ, Next #228 follow-up 9c1ef0ea90cf5f295d10e422183beafbfa276a1c.
+
 Upstream-Status: Pending
 Signed-off-by: nitestarzz <22902272+nitestarzz@users.noreply.github.com>
+Signed-off-by: FengQiuFQ <251616687+FengQiuFQ@users.noreply.github.com>
 ---
- .../src/canon/inline_sampler.rs               | 285 ++++++++++++++++++
+ .../src/canon/inline_sampler.rs               | 300 ++++++++++++++++++
  crates/metal2vulkan-air/src/canon/mod.rs      |  10 +-
- 2 files changed, 294 insertions(+), 1 deletion(-)
+ 2 files changed, 309 insertions(+), 1 deletion(-)
  create mode 100644 crates/metal2vulkan-air/src/canon/inline_sampler.rs
 
 diff --git a/crates/metal2vulkan-air/src/canon/inline_sampler.rs b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..1edf1e79c4efdba71c5f5332d519d5cbd18a1063
+index 0000000000000000000000000000000000000000..61b68f6afaed76a471f8bec11ade5b993a486d3d
 --- /dev/null
 +++ b/crates/metal2vulkan-air/src/canon/inline_sampler.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,300 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Inline constexpr samplers made globals before anything reads them.
 +//!
@@ -102,6 +111,8 @@ index 0000000000000000000000000000000000000000..1edf1e79c4efdba71c5f5332d519d5cb
 +    let mut globals: BTreeMap<u64, (GlobalId, SamplerState)> = BTreeMap::new();
 +    let mut found = Vec::new();
 +    let mut replace: BTreeMap<ConstId, ConstId> = BTreeMap::new();
++    // reserve() charges one ConstId per push, independent of Vec capacity.
++    let order_bytes = std::mem::size_of_val(order.as_slice());
 +    for c in order {
 +        m.tick(1)?;
 +        m.charge(2 * ENTRY_BYTES)?;
@@ -161,6 +172,7 @@ index 0000000000000000000000000000000000000000..1edf1e79c4efdba71c5f5332d519d5cb
 +        )?;
 +        replace.insert(c, addr);
 +    }
++    m.release(order_bytes);
 +    for f in parts.funcs.values_mut() {
 +        let Some(body) = f.body.as_mut() else {
 +            continue;
@@ -290,6 +302,18 @@ index 0000000000000000000000000000000000000000..1edf1e79c4efdba71c5f5332d519d5cb
 +        assert_eq!(addr(args[0]), Some(Const::GlobalAddr(g)));
 +        assert_eq!(addr(args[1]), Some(Const::GlobalAddr(g)));
 +        assert!(matches!(addr(args[2]), Some(Const::Expr(_))));
++    }
++
++    #[test]
++    fn rejected_words_leave_the_temporary_ledger_unchanged() {
++        let invalid = 0x8000_0000_0000_0007;
++        let mut parts = module(invalid, invalid);
++        let mut m = Meter::new(&Budget::default());
++        m.charge(512).unwrap();
++        for _ in 0..2 {
++            assert!(globalize(&mut parts, &mut m).unwrap().is_empty());
++            assert_eq!(m.ledger(), 512);
++        }
 +    }
 +
 +    /// A word without bit 63 is a pointer, not a state.

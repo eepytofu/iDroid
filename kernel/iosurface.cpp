@@ -1147,10 +1147,9 @@ void after_fork(bool child) {
 
 void reset_after_fork() {
   // Held, perhaps, by another thread on execve (which does not run before_fork).
-  // Never call vm::release() here: inherited VM/memobj locks are not reset until
-  // trap::reset_sync_after_fork(), and spawn/exec paths drop the address space in reset().
+  // Fork orphans are collected in after_fork(true) with pre-reserved capacity, and
+  // spawn/exec paths drop the address space in reset(); do not touch g_local here.
   new (&g_local_lock) std::mutex();
-  collect_fork_orphans_locked();
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }

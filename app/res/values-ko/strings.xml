@@ -120,6 +120,8 @@
 
     <!-- Settings, about, licenses, updates (upstream 0.2+). -->
     <string name="settings_title">설정</string>
+    <string name="settings_search_hint">설정 검색</string>
+    <string name="settings_search_empty">검색 결과가 없습니다</string>
     <string name="settings_version">버전 %1$s</string>
     <string name="settings_update">업데이트 확인</string>
     <string name="settings_feedback">문제 신고</string>
@@ -187,7 +189,7 @@
     <string name="install_corrupt_local">로컬 IPSW가 무결성 검사에 실패했습니다. 새 IPSW를 선택하거나 펌웨어를 내려받으세요.</string>
 
     <!-- The notice about a slow device, and macOS's first start. -->
-    <string name="first_boot_body_mac">macOS를 처음 시작하면 LoginWindow로 부팅하고 데스크톱 세션을 만듭니다. <b>약 1분</b> 걸립니다. 이후 시작은 더 빠릅니다.\n\n• LoginWindow에서 계정 <b>darwin</b>, 초기 암호 <b>darwin</b>으로 로그인하세요.\n• 오른쪽 아래의 떠 있는 <b>⌨</b> 버튼을 탭하면 Android 키보드와 Mac 보조 키 막대가 열립니다.\n• 화면은 상대 좌표 트랙패드처럼 동작합니다. 한 손가락으로 포인터를 움직이고, 탭하여 클릭하고, 0.5초 동안 가만히 누른 뒤 밀어서 제목 막대로 창을 옮기며, 두 손가락으로 오른쪽 클릭이나 스크롤을 합니다.\n• iDroid를 열어 두고 화면을 켜 두세요. 프로세서를 많이 사용하므로 충전기에 연결하는 것이 좋습니다.</string>
+    <string name="first_boot_body_mac">macOS를 처음 시작하면 LoginWindow로 부팅하고 데스크톱 세션을 만듭니다. <b>약 1분</b> 걸립니다. 이후 시작은 더 빠릅니다.\n\n• LoginWindow에서 계정 <b>darwin</b>, 초기 암호 <b>darwin</b>으로 로그인하세요.\n• 기본적으로 화면을 직접 터치해 조작합니다. 화면 상단 중앙의 작은 손잡이를 아래로 당기거나 탭해 Mac 제어 막대를 열면 직접 터치와 <b>트랙패드</b> 모드 간에 전환할 수 있습니다. 트랙패드에서는 한 손가락으로 포인터를 움직이고, 탭하여 클릭하거나 0.5초간 누른 뒤 움직여 드래그합니다. 두 손가락으로 탭하면 오른쪽 클릭, 밀면 스크롤이 됩니다.\n• 상단 막대나 오른쪽 아래의 떠 있는 <b>⌨</b> 버튼으로 Android 키보드와 Mac 보조 키를 열 수 있습니다. 떠 있는 버튼은 설정에서 숨길 수 있습니다.\n• iDroid를 열어 두고 화면을 켜 두세요. 프로세서를 많이 사용하므로 충전기에 연결하는 것이 좋습니다.</string>
 
     <!-- IPA files and iDroid Assistant. -->
     <string name="ipa_pick">IPA 설치</string>
@@ -220,6 +222,11 @@
     <string name="settings_beta">베타 빌드</string>
     <string name="settings_beta_detail">코드가 바뀔 때마다 만들어지는 최신 빌드도 안내받기</string>
     <string name="settings_beta_note">베타 빌드는 테스트 없이 게시됩니다. 이 옵션을 꺼도 다음 릴리스까지는 설치된 베타가 그대로 유지됩니다. Android는 새 버전 위에 이전 버전을 설치하지 않습니다.</string>
+    <string name="settings_appearance">화면 모양</string>
+    <string name="settings_theme">테마</string>
+    <string name="theme_system">시스템 설정 따르기</string>
+    <string name="theme_light">라이트 모드</string>
+    <string name="theme_dark">다크 모드</string>
     <string name="settings_device">기기</string>
     <string name="settings_device_current">지금 실행 중</string>
     <string name="settings_device_switch">%1$s(으)로 전환할까요?</string>
@@ -319,6 +326,7 @@
     <string name="settings_gpu_driver_auto">자동</string>
     <string name="settings_gpu_driver_system">시스템</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_mac_keyboard_button">떠 있는 키보드 버튼</string>
     <string name="settings_mac_keyboard_button_detail">오른쪽 아래 모서리에 ⌨ 버튼을 표시합니다. 상단 막대에서도 키보드를 계속 열 수 있습니다.</string>
     <string name="settings_shutdown_all">모든 인스턴스 끄기</string>

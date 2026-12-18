@@ -131,10 +131,10 @@ index e5a3b1785086c4b5e555802b652a57532177446b..e05bee5583ab07d0e5c122801e9fda70
              match texture.bytes_alone() {
                  Some(placed) => building.unseen.texture(texture.hazard_id(), placed),
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 0dbbbad9d4ed21100d159848355ed1a5c21b2fa7..6c43594fdb04ea93edf0c6514216b7ae1343703c 100644
+index 326b5755564ab8896096628d3e337a7f73f5c441..7e749540519b7e3be709a577816dc6da72e301f9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -732,6 +732,8 @@ labels! {
+@@ -734,6 +734,8 @@ labels! {
      MemorylessMsaaResolve = "memoryless_msaa_resolve",
      MemorylessRefusals = "memoryless_refusals",
      MemorylessStores = "memoryless_stores",
@@ -456,7 +456,7 @@ index 0000000000000000000000000000000000000000..d76ced20f72f9fc5f92828f4c807f9e9
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10e9fcca83 100644
+index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e6258fdf2a2 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -296,6 +296,21 @@ pub(crate) struct TextureInner {
@@ -591,7 +591,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
          };
          // Over a buffer of no device copy, the commands track what they write while it lives
          // (`crate::over`).
-@@ -4951,6 +4995,185 @@ impl Unmade {
+@@ -4985,6 +5029,185 @@ impl Unmade {
      }
  }
  
@@ -777,7 +777,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
  /// Makes the image, binds it to a place in a texture block or to memory of its own, and makes its
  /// views.
  ///
-@@ -5698,6 +5921,8 @@ enum Reach {
+@@ -5825,6 +6048,8 @@ enum Reach {
      Index(Option<u32>),
      /// Through its views alone ([`Device::new_texture_for_views`]): no index of its own.
      Views,
@@ -786,7 +786,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
  }
  
  /// What a texture's image is made from.
-@@ -5730,6 +5955,8 @@ enum Unplaced {
+@@ -5870,6 +6095,8 @@ enum Explicit {
  enum Bind {
      /// A place in a texture block, or memory of its own.
      Pooled,
@@ -795,7 +795,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
      /// A linear image, made preinitialized (made undefined for the import `handle`, where the
      /// memory is an import's), at `at` in a block at `base` in the allocation `memory`, of type
      /// `memory_type` and of `block_len` bytes, where the device lays its rows `bytes_per_row`
-@@ -5902,6 +6129,9 @@ impl Made {
+@@ -6041,6 +6268,9 @@ impl Made {
          let mut list = plan.format_list();
          let mut info = image_info(d, shape, plan, &mut list);
          if core.avoid_optimal_color_afbc
@@ -805,16 +805,16 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
              && info.tiling == vk::ImageTiling::OPTIMAL
              && info.image_type == vk::ImageType::TYPE_2D
              && info.samples == vk::SampleCountFlags::TYPE_1
-@@ -5939,7 +6169,7 @@ impl Made {
-                 dma_buf: Some(_), ..
-             } => explicit_info(info, plan, &planes, &mut external, &mut explicit),
+@@ -6080,7 +6310,7 @@ impl Made {
+                 ..
+             } => explicit_info(info, plan, handle, &planes, &mut external, &mut explicit),
              Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
 -            Bind::Pooled | Bind::Heap { .. } => info,
 +            Bind::Pooled | Bind::Transient | Bind::Heap { .. } => info,
          };
          let started = crate::host_time();
          let (image, laid) = match planes {
-@@ -6021,31 +6251,47 @@ impl Made {
+@@ -6178,31 +6408,47 @@ impl Made {
                  block.base() + place.offset,
              )
          } else {
@@ -874,7 +874,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
                  true => requirements.size,
                  false => 0,
              };
-@@ -7464,6 +7710,7 @@ impl Texture {
+@@ -7621,6 +7867,7 @@ impl Texture {
              two_plane,
              normalized_color,
              planes: None,
@@ -882,7 +882,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
          };
          Ok(Texture {
              inner: Arc::new(view),
-@@ -8057,7 +8304,7 @@ pub(crate) trait TextureObject {
+@@ -8214,7 +8461,7 @@ pub(crate) trait TextureObject {
      /// index plus [`TEXTURES`](crate::floor::TEXTURES), with its own word. Nil for a
      /// texture no shader reaches.
      fn second_resource_id(&self) -> ResourceId {
@@ -891,7 +891,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
              Some((index, _)) => ResourceId {
                  index: index + crate::floor::TEXTURES,
                  word: self.object().word,
-@@ -8073,7 +8320,7 @@ pub(crate) trait TextureObject {
+@@ -8230,7 +8477,7 @@ pub(crate) trait TextureObject {
      ///
      /// Err: [`Error::Vulkan`] where the shadow or the view cannot be made; [`Error::Quiesced`].
      fn shadow(&self) -> Result<Option<vk::Image>, Error> {
@@ -900,7 +900,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
              return Ok(None);
          };
          let Some(shadow) = self.object().imaged().shadow()? else {
-@@ -10318,7 +10565,7 @@ impl Device {
+@@ -10492,7 +10739,7 @@ impl Device {
                  return refused(Refusal::TextureIndex { index });
              }
              Reach::Index(index) => index,
@@ -909,7 +909,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
          };
          let form = texel_form(core, d.pixel_format, d.usage)?;
          let alignment = core.texels.alignment(u64::from(form.element));
-@@ -10451,6 +10698,7 @@ impl Device {
+@@ -10625,6 +10872,7 @@ impl Device {
              two_plane: false,
              normalized_color,
              planes: None,
@@ -917,7 +917,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
          };
          if form.words.is_some() {
              core.counters.rise(Gauge::WordTextureBuffers);
-@@ -10765,6 +11013,7 @@ impl Device {
+@@ -10939,6 +11187,7 @@ impl Device {
              two_plane: false,
              normalized_color,
              planes: None,
@@ -925,7 +925,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
          };
          let texture = Texture {
              inner: Arc::new(inner),
-@@ -10798,6 +11047,42 @@ impl Texture {
+@@ -10972,6 +11221,42 @@ impl Texture {
          let (block, _) = self.inner.over()?.held();
          block.memory.handed_family().is_some().then_some(block)
      }
@@ -968,10 +968,10 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..15bea4eb07a9704835b29e1e3fe36b10
  }
  
  #[cfg(test)]
-@@ -10807,3 +11092,7 @@ mod listed_tests;
- #[cfg(test)]
- #[path = "tests/sampled_view.rs"]
- mod sampled_view_tests;
+@@ -11104,3 +11389,7 @@ mod explicit_in_block_tests {
+         ));
+     }
+ }
 +
 +#[cfg(test)]
 +#[path = "tests/memoryless_transient.rs"]

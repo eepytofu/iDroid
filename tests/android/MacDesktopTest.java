@@ -71,6 +71,53 @@ public final class MacDesktopTest {
         int[] auto4k = MacDesktop.resolveGeometry(cfg, 3840, 2160, 300);
         checkEq(MacDesktop.panelSpec(auto4k), "2560x1440@300", "AUTO 4K capped keeping 16:9");
 
+        // Local display geometry resolution with optional width cap
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(0, 1800, 2880, 320)),
+                "2560x1600@320", "local AUTO 16:10 tablet preserves 2560 cap and display DPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(1920, 1800, 2880, 320)),
+                "1920x1200@160", "local 1920 cap uses 16:10 and 1.0x desktop DPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(1600, 1800, 2880, 320)),
+                "1600x1000@144", "local 1600 cap uses 16:10 and 1.0x desktop DPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(1440, 1800, 2880, 320)),
+                "1440x900@144", "local 1440 cap uses 16:10 and 1.0x desktop DPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(1280, 1800, 2880, 320)),
+                "1280x800@120", "local 1280 cap uses 16:10 and 1.0x desktop DPI");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(1600, 1080, 2400, 420)),
+                "1600x720@144", "local 1600 cap on tall phone keeps aspect ratio");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolveLocalGeometry(0, 800, 600, 240)),
+                "1920x1080@240", "local AUTO small display fallback");
+
+        // External display ignores local cap; Desktop mode overrides local cap
+        MacDesktop.Config localOff = new MacDesktop.Config();
+        localOff.enabled = false;
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, false, 1440, 1800, 2880, 320)),
+                "1440x900@144", "local mode applies local cap on built-in display");
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(localOff, true, 1440, 3840, 2160, 300)),
+                "2560x1440@300", "external monitor ignores local cap");
+        MacDesktop.Config desktopOn = new MacDesktop.Config();
+        desktopOn.enabled = true;
+        desktopOn.preset = MacDesktop.Preset.FHD_16_9;
+        checkEq(MacDesktop.panelSpec(MacDesktop.resolvePanelGeometry(desktopOn, false, 1440, 1800, 2880, 320)),
+                "1920x1080@160", "desktop mode overrides local cap");
+
+        // Chooser deduplication and selection on different display sizes
+        int[] allCaps = {0, 1920, 1600, 1440, 1280};
+        int[] tabletChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 1800, 2880, 320);
+        checkEq(tabletChoices.length, 5, "2880x1800 tablet exposes all 5 caps");
+        checkEq(MacDesktop.selectedLocalResolutionIndex(tabletChoices, 1440, 1800, 2880, 320), 3,
+                "saved 1440 selects index 3 on tablet");
+        int[] midChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 900, 1440, 240);
+        checkEq(midChoices.length, 3, "1440x900 display drops duplicate 1920 and 1600 caps");
+        check(midChoices[0] == 0 && midChoices[1] == 1440 && midChoices[2] == 1280,
+                "1440x900 keeps Auto, 1440, 1280");
+        checkEq(MacDesktop.selectedLocalResolutionIndex(midChoices, 1920, 900, 1440, 240), 1,
+                "saved 1920 on 1440x900 maps to matching 1440 choice");
+        int[] narrowChoices = MacDesktop.localResolutionChoiceCaps(allCaps, 800, 1280, 240);
+        checkEq(narrowChoices.length, 2, "1280x800 display keeps Auto and 1280 only");
+        check(narrowChoices[0] == 0 && narrowChoices[1] == 1280, "1280x800 choices");
+        checkEq(MacDesktop.selectedLocalResolutionIndex(narrowChoices, 1600, 800, 1280, 240), 1,
+                "saved 1600 on 1280x800 maps to 1280");
+
         // Fixed presets
         cfg.preset = MacDesktop.Preset.FHD_16_9;
         checkEq(MacDesktop.panelSpec(MacDesktop.resolveGeometry(cfg, 1080, 2400, 420)),

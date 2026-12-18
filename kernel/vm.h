@@ -40,6 +40,17 @@ inline bool range_in_guest(uint64_t a, uint64_t len) {
   return a >= kGuestLo && a <= hi && len <= hi - a;
 }
 
+// Validates BSD mprotect(addr, len) bounds against guest 16 KiB page granularity: XNU
+// rejects non-page-aligned start addresses and wrapping sizes with EINVAL, while rounding a
+// non-zero length on an aligned address up to kPage.
+inline bool mprotect_range(uint64_t addr, uint64_t size, uint64_t* len_out) {
+  if ((addr & (kPage - 1)) || size > UINT64_MAX - (kPage - 1)) return false;
+  uint64_t len = round_up(size);
+  if (!range_in_guest(addr, len)) return false;
+  *len_out = len;
+  return true;
+}
+
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();
 

@@ -29,6 +29,9 @@
 #           libvulkan_freedreno.so built elsewhere, with TURNIP_NOTICES=FILE, its notices (the
 #           Mesa it was built from, and the copyright notices and terms of what is built into
 #           it), which LICENSES.txt carries in place of those this build collects.
+#           PanVK is not built here: PANVK=FILE takes a prebuilt libvulkan_panfrost.so made
+#           elsewhere with PANVK_NOTICES=FILE, its notices, which LICENSES.txt carries and
+#           build_driver refuses to package without; no PANVK means no libvulkan_panfrost.so.
 set -eu
 . "$(dirname "$0")/../gpu/env.sh"
 DIST=$GPU_OUT/dist

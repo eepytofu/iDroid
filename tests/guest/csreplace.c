@@ -19,9 +19,11 @@
 
 extern char** environ;
 int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+#define CS_OPS_STATUS 0
 #define CS_OPS_CDHASH 5
 #define CS_OPS_BLOB 10
 #define CS_OPS_IDENTITY 11
+#define CS_OPS_VALIDATION_CATEGORY 17
 
 static int failures;
 static uint8_t* image;
@@ -187,11 +189,27 @@ int main(int argc, char** argv) {
       errno = 0;
       uint8_t rblob[65536];
       if (csops(old1, CS_OPS_BLOB, rblob, sizeof rblob) != -1 || errno != EMFILE) _exit(17);
-      // Free two slots (pidfd_open + pidfd_getfd) and verify pending remote CDHash succeeds.
+      // Cold-cache remote STATUS and VALIDATION_CATEGORY for new1 under EMFILE must fail
+      // with EMFILE without caching an empty/platform signature that would poison later calls.
+      uint32_t rflags = 0, rcat = 0;
+      errno = 0;
+      if (csops(new1, CS_OPS_STATUS, &rflags, sizeof rflags) != -1 || errno != EMFILE) _exit(19);
+      errno = 0;
+      if (csops(new1, CS_OPS_VALIDATION_CATEGORY, &rcat, sizeof rcat) != -1 || errno != EMFILE)
+        _exit(20);
+      // Free two slots (pidfd_open + pidfd_getfd) and verify pending remote CDHash and
+      // cold-cache remote STATUS / VALIDATION_CATEGORY / IDENTITY recover cleanly.
       if (prev_dup >= 0) close(prev_dup);
       if (last_dup >= 0) close(last_dup);
       if (csops(old1, CS_OPS_CDHASH, got, sizeof got) != 0 || memcmp(got, want_old1, 20) != 0)
         _exit(18);
+      if (csops(new1, CS_OPS_STATUS, &rflags, sizeof rflags) != 0 || (rflags & 0x02000000u) == 0)
+        _exit(21);
+      if (csops(new1, CS_OPS_VALIDATION_CATEGORY, &rcat, sizeof rcat) != 0 || rcat == 0) _exit(22);
+      memset(idbuf, 0, sizeof idbuf);
+      if (csops(new1, CS_OPS_IDENTITY, idbuf, sizeof idbuf) != 0 ||
+          strcmp((const char*)idbuf + 8, new_id) != 0)
+        _exit(23);
       _exit(0);
     }
     int st = 0;

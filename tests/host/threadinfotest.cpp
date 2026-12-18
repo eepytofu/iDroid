@@ -13,6 +13,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +26,7 @@
 #include "../../kernel/mig.h"
 #include "../../kernel/proc.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 namespace idroid {
@@ -117,6 +119,8 @@ int port_extract_right(int task, int32_t expected_pid, uint32_t name, uint32_t d
 }
 mig::Kobj kobject_of(uint32_t, uint64_t*) { return mig::Kobj::kNone; }
 uint32_t kobject_port(mig::Kobj, uint64_t) { return 0; }
+void kobject_destroy(uint32_t) {}
+void kobject_destroy_key(uint64_t) {}
 static uint32_t owned_thread;
 static uint32_t owned_self;
 // A thread's port as copyout_send hands it out again after the thread dropped its own right:
@@ -138,6 +142,10 @@ void set_reclaim_buffer(uint64_t, uint64_t) {}
 bool get_reclaim_buffer(int, uint64_t*, uint64_t*) { return false; }
 }  // namespace ipc
 
+namespace threads {
+int spawn_state(const GuestState&, uint32_t) { return EAGAIN; }
+}  // namespace threads
+
 namespace proc {
 int32_t self_pid() { return getpid(); }
 void stay_if_ending() {}
@@ -147,9 +155,18 @@ bool dyld_info_of_pid(int32_t, uint64_t*, uint64_t*) { return false; }
 Cred& cred() { static Cred c{}; return c; }
 int32_t host_pid_of(int32_t p) { return p == getpid() ? getpid() : -1; }
 int task_of_pid(int32_t) { return -1; }
-int32_t memorystatus_level() { return 0; }
-bool host_mem_available_bytes(uint64_t*) { return false; }
+static MemoryPressure pressure{80, false};
+static int host_reads;
+static constexpr uint64_t kFreeBytes = 4096;
+MemoryPressure memory_pressure() { return pressure; }
+bool host_mem_available_bytes(uint64_t* out) {
+  ++host_reads;
+  *out = kFreeBytes;
+  return true;
+}
 int task_suspend_resume(int, bool) { return 0; }
+bool task_role_of_pid(int32_t, int32_t*) { return false; }
+bool set_task_role_of_pid(int32_t, int32_t) { return false; }
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
@@ -171,6 +188,7 @@ bool region(uint64_t, Region*) { return false; }
 
 namespace identity {
 bool ios() { return true; }
+bool mac() { return false; }
 }  // namespace identity
 
 namespace iokit {
@@ -241,7 +259,7 @@ struct ReplyView {
 };
 
 static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint32_t count,
-                             uint32_t payload_bytes, ReplyView* out) {
+                             uint32_t payload_bytes, ReplyView* out, uint32_t id = kMigThreadInfo) {
   uint8_t body[16] = {};
   static const uint8_t kNdr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
   memcpy(body, kNdr, 8);
@@ -252,7 +270,7 @@ static bool call_thread_info(uint32_t port, mig::Kobj kind, int32_t flavor, uint
   rq.size = 24 + 8 + payload_bytes;
   rq.remote = port;
   rq.local = 0x2003;
-  rq.id = kMigThreadInfo;
+  rq.id = id;
   rq.body = body;
   if (!mig::parse(rq)) return false;
 
@@ -296,6 +314,28 @@ static void* peer_main(void* arg) {
   return nullptr;
 }
 
+// Both os_proc_available_memory and TASK_VM_INFO use the same RSS budget.
+// A missing MemAvailable must not publish zero or skip the host cap.
+static void check_budget(long available, int expected_level, bool capped) {
+  proc::pressure = proc::pressure.sample(10000, available);
+  check(proc::memorystatus_level() == expected_level, "guest pressure reading");
+  proc::host_reads = 0;
+  const uint64_t self = mig::self_limit_bytes_remaining();
+  check(capped ? self == proc::kFreeBytes : self > proc::kFreeBytes, "self memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "self fallback count");
+
+  ReplyView reply{};
+  proc::host_reads = 0;
+  constexpr uint32_t kTaskPort = 0x4003, kTaskInfo = 3405;
+  check(call_thread_info(kTaskPort, mig::Kobj::kTask, 22, 93, 8, &reply, kTaskInfo) &&
+            reply.id == kTaskInfo + 100 && reply.ret == kKernSuccess && reply.count == 93,
+        "TASK_VM_INFO reply");
+  uint64_t remaining = 0;
+  memcpy(&remaining, reply.words + 336 / 4, sizeof remaining);
+  check(capped ? remaining == proc::kFreeBytes : remaining > proc::kFreeBytes, "task memory budget");
+  check(proc::host_reads == (capped ? 1 : 0), "task fallback count");
+}
+
 int main() {
   constexpr uint32_t kSelfPort = 0x5003;
   constexpr uint64_t kSelfTsd = 0x16f012340ull;
@@ -303,6 +343,13 @@ int main() {
   ThreadHost* self = thread_prepare();
   self->tsd = kSelfTsd;
   __atomic_store_n(&self->thread_port, kSelfPort, __ATOMIC_RELEASE);
+
+  check_budget(6000, 60, false);
+  check_budget(-1, 60, true);  // MemTotal only
+  check_budget(-1, 60, true);
+  check_budget(2500, 25, false);
+  check_budget(2499, 24, true);
+  check_budget(7000, 70, false);
 
   // 1. Self THREAD_BASIC_INFO (flavor 3, count 10), including larger input count.
   ReplyView r1{};
@@ -529,6 +576,39 @@ int main() {
     ipc::remap_from = ipc::remap_to = 0;
     ipc::owned_self = 0;
     ipc::owned_thread = PeerState::kPort;
+  }
+
+  // thread_terminate finds its thread by the port's key, never by a thread's own name: the
+  // peer's own name (kPort) is stale here, a name that now stands for this thread's port. Taking
+  // the peer would send it kTerminateSignal, which this test has no handler for; this thread is
+  // only marked (it would end as its call returned).
+  {
+    const uint64_t kSelfKey = (1ull << 32) | kSelfPort, kPeerKey = (1ull << 32) | PeerState::kPort;
+    const uint64_t self_saved = __atomic_load_n(&self->thread_port_key, __ATOMIC_ACQUIRE);
+    const uint64_t peer_saved = __atomic_load_n(&pth->thread_port_key, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&self->thread_port_key, kSelfKey, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, kPeerKey, __ATOMIC_RELEASE);
+    ipc::owned_thread = 0;
+    ipc::remap_from = kSelfPort;
+    ipc::remap_to = PeerState::kPort;
+    const int32_t self_count = __atomic_load_n(&self->suspend_count, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 0 && __atomic_load_n(&self->terminating, __ATOMIC_SEQ_CST) == 1 &&
+              __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate takes the thread whose port a stale own name now names, by its key");
+    check(thread_terminate_port(PeerState::kPort) == 37, "a second thread_terminate is KERN_TERMINATED");
+    __atomic_store_n(&self->terminating, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&self->suspend_count, self_count, __ATOMIC_SEQ_CST);
+    // A pthread's thread (bsdthread_create's, a workqueue thread's) is refused, as XNU does.
+    ipc::remap_from = ipc::remap_to = 0;
+    ipc::owned_thread = PeerState::kPort;
+    __atomic_store_n(&pth->pthread_made, 1, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(PeerState::kPort) == 53 && __atomic_load_n(&pth->terminating, __ATOMIC_SEQ_CST) == 0 &&
+              __atomic_load_n(&pth->suspend_count, __ATOMIC_SEQ_CST) == 0,
+          "thread_terminate refuses a pthread's thread with KERN_DENIED and marks nothing");
+    __atomic_store_n(&pth->pthread_made, 0, __ATOMIC_SEQ_CST);
+    check(thread_terminate_port(0x5998) == 4, "thread_terminate of a name that is no thread is KERN_INVALID_ARGUMENT");
+    __atomic_store_n(&self->thread_port_key, self_saved, __ATOMIC_RELEASE);
+    __atomic_store_n(&pth->thread_port_key, peer_saved, __ATOMIC_RELEASE);
   }
 
   peer.stop.store(true, std::memory_order_release);

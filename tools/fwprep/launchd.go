@@ -18,7 +18,7 @@ import (
 
 // Bump whenever the pruning rules change so existing roots automatically re-prune from
 // launchd.plist.orig on the next `fwprep data`.
-const launchdPruneVersion = "p1-2-v29\n"
+const launchdPruneVersion = "p1-2-v30\n"
 
 // Daemons disabled in /private/var/db/com.apple.xpc.launchd/disabled.plist and removed
 // from /System/Library/xpc/launchd.plist. Covers hardware drivers absent on Android,
@@ -155,7 +155,6 @@ var launchdDisabledLabels = []string{
 
 	// Siri / Speech / AI / MicroLocation / AppIntents.
 	"com.apple.sirittsd",
-	"com.apple.corespeechd",
 	"com.apple.ospredictiond",
 	"com.apple.milod",
 
@@ -304,6 +303,7 @@ var accountServiceLabels = []string{
 //	com.apple.liveactivitiesd: Live Activities (ActivityKit). The Clock's timers and alarms
 //	are AlarmKit's, which alerts through a Live Activity: without it a timer that ends
 //	shows nothing, and an app's activity never shows on the Lock Screen.
+//	com.apple.corespeechd: keep the speech service available to dictation clients (#2861).
 //	com.apple.photoanalysisd: the Photos widget asks it for featured photos and memories.
 //	Without this on-demand service the widget stays on its gray placeholder.
 //	com.apple.siriactionsd, com.apple.linkd: App Intents. A Control widget's extension makes
@@ -374,6 +374,7 @@ var launchdReenabledLabels = append([]string{
 	"com.apple.sharingd",
 	"com.apple.donotdisturbd",
 	"com.apple.liveactivitiesd",
+	"com.apple.corespeechd",
 	"com.apple.photoanalysisd",
 	"com.apple.siriactionsd",
 	"com.apple.linkd",
@@ -928,6 +929,9 @@ func jobCmd(args []string) error {
 		// file must not prevent DNS registration or the CPU overlay refresh.
 		if err := syncWifiService(*root, true); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot refresh Wi-Fi service: %v\n", err)
+		}
+		if err := seedAirPlayClock(*root); err != nil {
+			fmt.Fprintf(os.Stderr, "fwprep: cannot set AirPlay's network clock: %v\n", err)
 		}
 	}
 	if err := ensureOwnJobs(*root); err != nil {

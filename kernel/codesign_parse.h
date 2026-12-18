@@ -84,6 +84,7 @@ struct ParsedSig {
   uint64_t slice_offset;
   uint64_t superblob_file_off;  // file offset of CS_SuperBlob (for on-demand CS_OPS_BLOB)
   uint64_t cd_file_off;         // file offset of chosen SHA-256 CodeDirectory (for on-demand CDHash)
+  uint32_t cd_flags;
   uint8_t cdhash[20];
   bool has_cdhash;
   uint32_t cd_off;     // byte offset of chosen SHA-256 CodeDirectory within superblob
@@ -297,6 +298,7 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
                 if (type == 0) {
                   if (blen >= 24) {
                     uint32_t version = be32(b + 8), ioff = be32(b + 20);
+                    s->cd_flags = be32(b + 12);
                     if (ioff < blen) copy_bounded_cstr(s->ident, sizeof s->ident, b + ioff, blen - ioff);
                     if (version >= 0x20200 && blen >= 52) {
                       uint32_t toff = be32(b + 48);
@@ -336,6 +338,62 @@ inline bool parse_macho_signature(int fd, ParsedSig* s, bool eager_cdhash = true
   }
   free(cmds);
   return ok;
+}
+
+// CS_OPS_STATUS flag bits and CS_OPS_VALIDATION_CATEGORY values (XNU osfmk/kern/cs_blobs.h).
+// CS_DYLD_PLATFORM (0x02000000, now CS_NO_UNTRUSTED_HELPERS) stays in kCsBaseFlags because
+// iDroid maps the platform /usr/lib/dyld for third-party applications too.
+inline constexpr uint32_t kCsBaseFlags =
+    0x1u |        // CS_VALID
+    0x100u |      // CS_HARD
+    0x200u |      // CS_KILL
+    0x800u |      // CS_RESTRICT
+    0x1000u |     // CS_ENFORCEMENT
+    0x2000u |     // CS_REQUIRE_LV
+    0x4000u |     // CS_ENTITLEMENTS_VALIDATED
+    0x2000000u |  // CS_DYLD_PLATFORM / CS_NO_UNTRUSTED_HELPERS
+    0x20000000u;  // CS_SIGNED
+inline constexpr uint32_t kCsPlatformBinary = 0x4000000u;  // CS_PLATFORM_BINARY
+inline constexpr uint32_t kCsAdhocFlag = 0x2u;
+
+// XNU osfmk/kern/cs_blobs.h CS_VALIDATION_CATEGORY_* ABI values:
+//   1 = PLATFORM, 2 = TESTFLIGHT, 3 = DEVELOPMENT, 4 = APP_STORE, 5 = ENTERPRISE.
+inline constexpr uint32_t kValidationCategoryPlatform = 1u;
+inline constexpr uint32_t kValidationCategoryDevelopment = 3u;
+inline constexpr uint32_t kValidationCategoryAppStore = 4u;
+
+// True for immutable OS/firmware locations (excluding /System/Volumes/Data, where user
+// apps and data live on macOS).
+inline bool is_system_binary_path(const char* guest_path) {
+  if (!guest_path || guest_path[0] != '/') return false;
+  auto has_dir = [&](const char* dir, size_t len) {
+    return strncmp(guest_path, dir, len) == 0 && (guest_path[len] == '/' || guest_path[len] == '\0');
+  };
+  if (has_dir("/System", 7)) return !has_dir("/System/Volumes/Data", 20);
+  if (has_dir("/usr", 4)) return !has_dir("/usr/local", 10);
+  return has_dir("/bin", 4) || has_dir("/sbin", 5);
+}
+
+// True for OS/firmware binaries and Apple's migrated system apps (which carry no developer
+// Team ID). Third-party apps signed with a developer, App Store, or sideload Team ID
+// outside immutable system directories are non-platform binaries.
+inline bool is_platform_binary(const char* guest_path, const ParsedSig& sig) {
+  if (is_system_binary_path(guest_path)) return true;
+  return sig.team[0] == '\0';
+}
+
+inline uint32_t status_flags_for(const char* guest_path, const ParsedSig& sig) {
+  return is_platform_binary(guest_path, sig) ? (kCsBaseFlags | kCsPlatformBinary) : kCsBaseFlags;
+}
+
+// Non-ad-hoc third-party binaries carrying a Team ID fall back to App Store (4) as an
+// approximation: without CMS certificate verification, a Team ID alone cannot distinguish
+// App Store, Developer ID, and Enterprise signatures.
+inline uint32_t validation_category_for(const char* guest_path, const ParsedSig& sig) {
+  if (is_platform_binary(guest_path, sig)) return kValidationCategoryPlatform;
+  if (strcmp(sig.team, "IDROIDAPPS") == 0 || (sig.cd_flags & kCsAdhocFlag) != 0)
+    return kValidationCategoryDevelopment;
+  return kValidationCategoryAppStore;
 }
 
 }  // namespace idroid::trap::codesign_parse

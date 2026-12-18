@@ -96,7 +96,16 @@ enum class SwapResult : uint64_t {
   Held,        // host still needs the surface
   Copied,      // caller must send the release
   Released,    // host sent the release after copying
+  Unconfirmed, // local only: the host may have released the source already
 };
+
+// A reply can be lost after release. Neither a missing nor an invalid
+// result authorizes a read of the source by the panel.
+inline SwapResult swap_reply(bool answered, uint64_t out) {
+  if (!answered || !out || out > static_cast<uint64_t>(SwapResult::Released))
+    return SwapResult::Unconfirmed;
+  return static_cast<SwapResult>(out);
+}
 
 // The host may release a surface only once the window has its own copy.
 template <class Wait, class Present, class Signal>

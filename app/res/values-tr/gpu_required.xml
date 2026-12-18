@@ -2,6 +2,7 @@
 <resources>
     <string name="gpu_required">iOS için gerekli grafik işlemlerini bu aygıtın GPU\'su gerçekleştiremiyor. Yüklü olanlar korunur.</string>
     <string name="gpu_unsupported">GPU, iOS için gerekli grafik işlemlerini gerçekleştiremiyor. Bu aygıt desteklenmiyor.</string>
+    <string name="gpu_required_before">Önceki sürümler iOS\'u burada sormadan işlemci üzerinde çizerdi. Bunu artık bu sayfanın altından siz seçebilirsiniz. Yüklü olanlar korunur.</string>
     <string name="gpu_required_android">Donanımla görüntü oluşturmak için Android 11 veya üzeri gerekir. Bu aygıt desteklenmiyor.</string>
     <string name="gpu_required_build">Uygulamanın bu derlemesinde GPU desteği yok.</string>
     <string name="gpu_required_report">Bu aygıtın GPU\'sunu bildirmek için aşağıdaki ayrıntıları kopyalayın.</string>
