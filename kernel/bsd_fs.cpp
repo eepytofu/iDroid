@@ -208,6 +208,17 @@ const Mount& mount_of(const char* guest) {
   return *best;
 }
 
+// The mount whose fsid a path reports as its device: stat's st_dev, getattrlist's
+// ATTR_CMN_DEVID and ATTR_CMN_FSID, and the inode-path caches. macOS joins its System and
+// Data volumes into one tree, and "/" and the firmlinked trees on Data (/Users, /Library,
+// ...) report the same device there. /Users has its parent at that device's object 2, which
+// is "/", and Finder walks up to it from the home folder. statfs, the volume attributes and
+// ATTR_CMNEXT_REALDEVID/REALFSID still name the Data volume (mount_of).
+const Mount& identity_mount(const char* guest) {
+  if (firmlink_mount(guest)) return kMacMounts[0];  // "/"
+  return mount_of(guest);
+}
+
 void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   memset(out, 0, 2168);
   struct statfs hs{};
@@ -657,6 +668,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
   Mount mnt = mount_of(guest_path);
+  const int32_t devid = firmlink_mount(guest_path) ? kMacMounts[0].fsid : mnt.fsid;  // one mount snapshot
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
   uint32_t flags = 0, document = 0;
@@ -671,7 +683,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   if (vol_root)
     st.st_ino = 2;
   else
-    record_inode_path(mnt.fsid, st.st_ino, guest_path, listed);
+    record_inode_path(devid, st.st_ino, guest_path, listed);
   uint64_t parent_ino = vol_root ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
     const char* slash = strrchr(guest_path, '/');
@@ -687,7 +699,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
           struct stat pst{};
           if (stat(ph, &pst) == 0) {
             parent_ino = pst.st_ino;
-            record_inode_path(mnt.fsid, parent_ino, pg, listed);
+            record_inode_path(devid, parent_ino, pg, listed);
           }
         }
       }
@@ -698,8 +710,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (!(rc & (1u << b))) continue;
     switch (1u << b) {
       case 0x1: o.ref(name, static_cast<uint32_t>(strlen(name) + 1)); break;
-      case 0x2: o.put32(static_cast<uint32_t>(mnt.fsid)); break;  // DEVID: the fsid's first word
-      case 0x4: { int32_t f[2] = {mnt.fsid, 0x1a}; o.put(f, 8); break; }
+      case 0x2: o.put32(static_cast<uint32_t>(devid)); break;  // DEVID: the fsid's first word
+      case 0x4: { int32_t f[2] = {devid, 0x1a}; o.put(f, 8); break; }
       case 0x8: o.put32(vnode_type(st.st_mode)); break;
       case 0x10: o.put32(29 /*VT_APFS*/); break;
       case 0x20: case 0x40: o.put64(st.st_ino); break;
@@ -1784,8 +1796,6 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
 // one of them by number afterwards (Foundation replaces a file in place that way, and the
 // Files app's zip of a folder is written that way).
 void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path) {
-  // A listing of "/" can contain both System and Data entries.
-  if (fsid == kMacMounts[0].fsid && firmlink_mount(guest_path)) fsid = kMacData.fsid;
   record_inode_path(fsid, ino, guest_path, true);
 }
 
@@ -1904,7 +1914,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
   // and the same number names another file on another volume. A mount met below a root is
   // another volume's, and neither what is found in it nor what is kept from it may be named
   // with this fsid.
-  if (volume_dev(host_dir) != fsid) return false;
+  if (!identity_matches(fsid, host_dir)) return false;
   DIR* d = opendir(host_dir);
   if (!d) return false;
   bool found = false;
@@ -1932,10 +1942,10 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
       memcpy(g + gbase, de->d_name, nlen + 1);
       struct stat st;
       if (lstat(h, &st) != 0) continue;
-      if (static_cast<uint64_t>(st.st_ino) == ino && volume_dev(h) == fsid) {
+      if (static_cast<uint64_t>(st.st_ino) == ino && identity_matches(fsid, h)) {
         // A single miss can visit thousands of entries and evict cached paths,
         // including the rest of a bookmark's path. Keep only the hit.
-        record_inode_path(fsid, st.st_ino, g);
+        record_inode_path(volume_dev(h), st.st_ino, g);  // under the device it reports
         const size_t out_len = gbase + nlen;
         if (out_len > 0 && out_len < cap) {
           memcpy(out, g, out_len + 1);
@@ -2014,8 +2024,8 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     char h[path::kMax];
     if (path::resolve(r, true, h) != 0) return false;
     struct stat st;
-    if (lstat(h, &st) == 0 && volume_dev(h) == fsid && static_cast<uint64_t>(st.st_ino) == ino) {
-      record_inode_path(fsid, st.st_ino, r);
+    if (lstat(h, &st) == 0 && identity_matches(fsid, h) && static_cast<uint64_t>(st.st_ino) == ino) {
+      record_inode_path(volume_dev(h), st.st_ino, r);
       int n = snprintf(out, cap, "%s", r);
       return n > 0 && static_cast<size_t>(n) < cap;
     }
@@ -2027,12 +2037,12 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap, const ch
     // fwprep provisions this home on the Mac. Do not walk ~/Library or
     // /System recursively just to recover a bookmark after a restart.
     for (const char* r : {"/Users/darwin/Downloads", "/Users/darwin/Documents", "/Users/darwin/Desktop"}) {
-      if (mount_of(r).fsid != fsid) continue;
+      if (identity_mount(r).fsid != firmlink_alias(fsid)) continue;
       int budget = 1024;
       if (try_root(r, 3, &budget, nullptr, 0)) return true;
     }
     for (const char* r : {"/Applications", "/System/Applications", "/System/Applications/Utilities"}) {
-      if (mount_of(r).fsid != fsid) continue;
+      if (identity_mount(r).fsid != firmlink_alias(fsid)) continue;
       int budget = 2048;
       if (try_root(r, 0, &budget, nullptr, 0, Walk::Apps)) return true;
     }
@@ -2104,7 +2114,7 @@ const char* firmlink_mount(const char* guest) {
   return nullptr;
 }
 
-bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+static bool lookup_local_exact(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (!g_ino_cache || !out || cap == 0 || ino <= 2) return false;
   const LocalInoSlot& s = g_local_ino_cache[local_ino_slot(fsid, ino)];
   uint32_t v1 = s.seq.load(std::memory_order_acquire);
@@ -2120,6 +2130,14 @@ bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) 
   if (len == 0 || len + 1 > cap) return false;
   memcpy(out, entry.path, len + 1);
   return true;
+}
+
+bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
+  if (lookup_local_exact(fsid, ino, out, cap)) return true;
+  // As lookup_inode_path: the Data volume's own fsid names a firmlinked file, whose entry is
+  // under the device of "/".
+  const int32_t alias = firmlink_alias(fsid);
+  return alias != fsid && lookup_local_exact(alias, ino, out, cap) && firmlink_mount(out);
 }
 
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
@@ -2138,7 +2156,12 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
       return false;
     }
   }
-  return lookup_local_inode_path(fsid, ino, out, cap);
+  if (lookup_local_exact(fsid, ino, out, cap)) return true;
+  // The Data volume's own fsid names a firmlinked file too: its entry is under the device of
+  // "/", which it reports (identity_mount). The shared entry there comes before this process's
+  // own (the recursion checks it first): another process may have recorded a move since.
+  const int32_t alias = firmlink_alias(fsid);
+  return alias != fsid && lookup_inode_path(alias, ino, out, cap) && firmlink_mount(out);
 }
 
 bool volume_root(const char* guest) {
@@ -2154,12 +2177,25 @@ int32_t volume_dev(const char* host_path, bool* at_root) {
   const size_t rl = path::root_len();
   if (strncmp(host_path, path::root(), rl) == 0 && (host_path[rl] == '/' || !host_path[rl])) {
     const char* guest = host_path[rl] ? host_path + rl : "/";
-    const Mount& m = mount_of(guest);
+    const Mount& m = identity_mount(guest);
     if (at_root) *at_root = !strcmp(guest, m.on);
     return m.fsid;
   }
   if (strncmp(host_path, "/dev", 4) == 0 && (host_path[4] == '/' || !host_path[4])) return mount_of("/dev").fsid;
   return -1;
+}
+
+int32_t firmlink_alias(int32_t fsid) {
+  return d::g_macos_ssv && fsid == kMacData.fsid ? kMacMounts[0].fsid : fsid;
+}
+
+bool identity_matches(int32_t fsid, const char* host_path) {
+  const int32_t dev = volume_dev(host_path);
+  if (dev == fsid) return true;
+  if (firmlink_alias(fsid) == fsid || dev != firmlink_alias(fsid)) return false;
+  const size_t rl = path::root_len();
+  if (strncmp(host_path, path::root(), rl) != 0 || host_path[rl] != '/') return false;
+  return firmlink_mount(host_path + rl) != nullptr;
 }
 
 int32_t volume_dev(int fd) {

@@ -220,6 +220,7 @@
     <string name="settings_audio_effects_off">По умолчанию звук выводится с низкой задержкой, чтобы мелодия звонка и вибрация оставались синхронными.</string>
     <string name="settings_camera">Камера iPhone</string>
     <string name="settings_camera_detail">Выключите, чтобы снизить расход памяти и нагрузку на GPU, когда камера не нужна. Вступит в силу при следующем запуске iOS.</string>
+    <string name="bluetooth_permission_off">Чтобы находить устройства Bluetooth в iOS, в настройках Android разрешите iDroid доступ к устройствам поблизости, затем снова включите Bluetooth в iOS.</string>
     <string name="camera_permission_off">Разрешите доступ к камере в настройках приложения iDroid в Android.</string>
     <string name="camera_wide">Предпочитать сверхширокоугольную</string>
     <string name="camera_wide_detail">Использовать самый широкий угол при следующем открытии основной камеры iPhone. Подписи масштаба в iOS останутся прежними.</string>

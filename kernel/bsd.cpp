@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "avc.h"
+#include "bluetooth.h"
 #include "video_surface.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
@@ -926,6 +927,13 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   if (!strcmp(host_path, "/dev/idroid-folder")) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
+  }
+  if (bluetooth::socket_path &&
+      (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
+    bool commands = !strcmp(host_path, bluetooth::kCommands);
+    if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
+      return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_endpoint(commands, lflags));
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
@@ -3452,13 +3460,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
       // the hard limit in an unprivileged process would permanently break them.
       static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+      // No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux
+      // ~0: as Linux's, a guest reads a limit of -1 (V8 CHECKs RLIMIT_DATA's is not).
+      constexpr uint64_t kDarwinInfinity = 0x7fffffffffffffffull;
       if (n == B_setrlimit) {
         memcpy(&rl, gp<uint8_t>(a[1]), 16);
-        if (r == RLIMIT_NOFILE) {
+        if (r == RLIMIT_NOFILE) {  // kept as the guest gave them
           g_nofile_cur.store(rl.rlim_cur, std::memory_order_relaxed);
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
           return Sys::ok();
         }
+        if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = RLIM_INFINITY;
+        if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = RLIM_INFINITY;
         setrlimit(r, &rl);  // best effort
         return Sys::ok();
       }
@@ -3472,6 +3485,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
+      if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = kDarwinInfinity;
+      if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = kDarwinInfinity;
       memcpy(gp<uint8_t>(a[1]), &rl, 16);
       return Sys::ok();
     }
@@ -3684,6 +3699,21 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (policy && strcmp(policy, "Quarantine") == 0) {
         if (d::g_macos_ssv && call >= 80 && call <= 83) return quarantine_file(call, a[2]);
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        if (call == 180) {
+          // responsibility_get_pid_responsible_for_pid (libquarantine): {pid, u64* responsible
+          // pid, u64* its unique id, 0, 0}. xpcproxy's setter (181) keeps nothing here, so
+          // every process answers for itself, as an app LaunchServices started does; its
+          // unique id is its pid, as proc_info's. Chromium PCHECKs the answer
+          // (base/process/process_info_mac.mm): with ENOATTR, Electron apps end at launch.
+          uint64_t args[3] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          proc::Cred cr{};
+          if (!proc::cred_of_pid(static_cast<int32_t>(args[0]), &cr)) return Sys::fail(d::ESRCH_);
+          if (args[1] && !copy_out(args[1], &args[0], 8)) return Sys::fail(d::EFAULT_);
+          if (args[2] && !copy_out(args[2], &args[0], 8)) return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         if (call == 182) {
           // Process responsibility query (libquarantine responsibility_get_*).
           // macOS tccd calls this on every request to resolve the responsible audit token
@@ -3924,7 +3954,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
           if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
-          return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
+          return static_cast<uint64_t>(st.st_ino) != ino || !identity_matches(fsid, host);
         };
         const bool want_write =
             (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
@@ -3958,7 +3988,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // come from a call that answers with one of this kernel's own (stat's st_dev,
         // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
         struct stat got;
-        if (fstat(fd, &got) != 0 || volume_dev(host) != fsid ||
+        if (fstat(fd, &got) != 0 || (root ? volume_dev(host) != fsid : !identity_matches(fsid, host)) ||
             (root ? !S_ISDIR(got.st_mode) || !fd_guest_path(fd, local) || strcmp(local, root) != 0
                   : static_cast<uint64_t>(got.st_ino) != ino)) {
           close(fd);
@@ -4008,7 +4038,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         char hp[path::kMax];
         struct stat st;
         return path::resolve(candidate, false, hp) == 0 && lstat(hp, &st) == 0 &&
-               volume_dev(hp) == dev && static_cast<uint64_t>(st.st_ino) == a[3];
+               identity_matches(dev, hp) && static_cast<uint64_t>(st.st_ino) == a[3];
       };
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.

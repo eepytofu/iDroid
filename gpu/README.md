@@ -203,6 +203,11 @@ What the boot switches off, and why, is in `scripts/boot-gpu.sh`: Core Animation
 precompiled pipelines, compressed images and compute blurs and variable blurs (it blurs with
 render passes), the GPU for `cameracaptured`, SwiftUI's RenderBox on the GPU.
 
+On iPhone and iPad, GPU composition uses `CA_VIBRANT_CLAMP_LIMIT=1` to keep
+vibrancy within the range of the 8-bit framebuffer. Core Animation applies
+the limit before blending the highlight over a pressed button. Clipping only
+at the final store can turn both the Back arrow and its background white.
+
 ## Display timing
 
 Pass `HOST_FLAGS=--trace-frames` to a development boot to log each host display
@@ -682,20 +687,27 @@ coverage with instanced strips that read it in place: drawn whole, their instanc
 race, and the magnifying glass of a Liquid Glass search field vanishes from whole
 frames.
 The restart is left out where the draw before, in the same rendering instance,
-was itself such a split draw: the in-pass barrier orders it as it orders the
-split's own instances and triangles. On an Adreno 750 this removed 40 to 50% of
-the restarts Core Animation's material layers cause; the `reims-vgpu: passes over`
-line in the GPU host's log counts them.
+was itself a split draw that fetched all the colours this one fetches.
+The in-pass barrier orders the first piece just as it orders later pieces.
+The `reims-vgpu: passes over` line in the GPU host's log counts skipped
+restarts.
 
 After the first split, a 4 × 8 grid tracks the union of the scissors of
 intervening ordinary colour draws. A later split can skip the restart when
 it shares no grid cell with those draws. Their cells stay marked across
 disjoint splits. A possible overlap or an untracked draw requires a restart.
+The new split must also fetch only colours the preceding split fetched.
 Each piece still has its original in-pass barrier.
 
 An eligible fetch recorded whole, such as a single triangle, still restarts
 after an ordinary draw, even across a disjoint split. On the Adreno 750 the
 in-pass barrier alone does not always show it what that draw wrote.
+
+Both split and whole draws restart when they begin fetching another colour.
+For example, Core Animation fetches colour 0 to populate colour 1, then
+fetches both. On Adreno 750, the in-pass barrier alone can leave the first
+read of colour 1 stale, hiding the Back arrow in Settings.
+
 Draws with visibility results are excluded from both splitting and this restart
 workaround. A non-indexed draw whose vertex shader reads draw bases stays whole,
 but it can still restart the render pass after an ordinary draw if it meets the
