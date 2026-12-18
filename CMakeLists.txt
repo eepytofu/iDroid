@@ -50,6 +50,7 @@ add_executable(ikernel
   kernel/scaler.cpp
   kernel/gpu.cpp
   kernel/shm.cpp
+  kernel/sandbox.cpp
   kernel/sem.cpp
   kernel/proc.cpp
   kernel/memobj.cpp

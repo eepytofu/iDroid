@@ -496,6 +496,19 @@ int main() {
   s->lock.lock();
   s->lock.unlock();
 
+  // Missing counters must never request a severe pressure scan. Healthy
+  // samples remain independent of extension counts and swap usage.
+  const proc::MemoryPressure prior{80, false};
+  if (!prior.sample(0, 0).incomplete || !prior.sample(100, -1).incomplete ||
+      !prior.sample(100, 101).incomplete || prior.sample(10000, 0).level != 0 ||
+      prior.sample(10000, 599).level != 5 || prior.sample(10000, 600).level != 6 ||
+      prior.sample(10000, 1199).level != 11 || prior.sample(10000, 1200).level != 12 ||
+      prior.sample(10000, 2500).level != 25 || prior.sample(10000, 3499).level != 34 ||
+      prior.sample(10000, 10000).level != 100) {
+    printf("host memory samples: FAILED\n");
+    failures++;
+  }
+
   // 6. Core macOS and iOS daemons are protected from memory-pressure shedding.
   const char* must_protect[] = {
       "/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/WindowServer",

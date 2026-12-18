@@ -34,7 +34,7 @@ scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns
-scripts/build-installer.sh  # IPA installer + Maps/share/sensors -> build/guest-installer
+scripts/build-installer.sh  # IPA installer, Maps/share/sensors and Mac input agent -> build/guest-installer
 scripts/build-location.sh   # the location daemon       -> build/guest-location
 scripts/build-apk.sh        # the Android app           -> build/apk/idroid.apk
 ```

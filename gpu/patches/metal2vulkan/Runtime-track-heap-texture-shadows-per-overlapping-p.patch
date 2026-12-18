@@ -33,11 +33,11 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  crates/metal2vulkan-runtime/src/command.rs    |  59 ++----
  crates/metal2vulkan-runtime/src/encoder.rs    |   5 +
  crates/metal2vulkan-runtime/src/hazard.rs     |  78 ++++---
- .../src/render_encoder.rs                     |  54 ++++-
+ .../src/render_encoder.rs                     |  48 ++++-
  crates/metal2vulkan-runtime/src/shadow.rs     |  63 ++++++
  .../metal2vulkan-runtime/src/tests/shadow.rs  | 196 +++++++++++++++++-
  crates/metal2vulkan-runtime/src/texture.rs    |  31 ++-
- 8 files changed, 484 insertions(+), 92 deletions(-)
+ 8 files changed, 479 insertions(+), 91 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
 index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e094128cf6e06 100644
@@ -216,7 +216,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
      }
      unmoved
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73dddd7cec 100644
+index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7dbb3d1bb0f 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -387,9 +387,9 @@ pub(crate) struct Building {
@@ -231,7 +231,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
  }
  
  /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
-@@ -721,7 +721,7 @@ impl CommandBuffer {
+@@ -724,7 +724,7 @@ impl CommandBuffer {
                          tally: Tally::default(),
                          presents: Vec::new(),
                          marks: None,
@@ -240,7 +240,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
                      })),
                      ended: None,
                      times: Times::default(),
-@@ -1654,6 +1654,7 @@ impl Building {
+@@ -1657,6 +1657,7 @@ impl Building {
                  // The images commands wrote go back to their buffers first (`crate::over`).
                  let back = self.last().overs.end();
                  if !back.is_empty() {
@@ -248,7 +248,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
                      // SAFETY: the command buffer records outside any render pass and keeps each
                      // texture, which holds its buffer, until it retires; each image is in its
                      // home layout between commands.
-@@ -1920,9 +1921,6 @@ impl Building {
+@@ -1923,9 +1924,6 @@ impl Building {
          uses: &[(&Arc<Placement>, Access)],
          rendering: bool,
      ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
@@ -258,7 +258,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
          if !rendering && !self.last().signals.is_empty() {
              self.split()?;
          }
-@@ -1937,6 +1935,7 @@ impl Building {
+@@ -1940,6 +1938,7 @@ impl Building {
              .aliased
              .get_or_insert_with(Box::default);
          let marks = self.marks.get_or_insert_with(Box::default);
@@ -266,7 +266,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
          Ok(marks.used(uses, segment, part))
      }
  
-@@ -2762,9 +2761,7 @@ impl Building {
+@@ -2785,9 +2784,7 @@ impl Building {
          if copies.is_empty() {
              return Ok(());
          }
@@ -277,7 +277,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
          let command = self.ordered_command()?;
          let core = Arc::clone(self.device.core());
          // SAFETY: the command buffer records outside any render pass and keeps each texture,
-@@ -2846,10 +2843,7 @@ impl Building {
+@@ -2869,10 +2866,7 @@ impl Building {
      /// Clean shadow subresources known to match the attachment image of `hazard` at this point in
      /// the command buffer.
      pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
@@ -289,7 +289,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
      }
  
      /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
-@@ -2859,33 +2853,23 @@ impl Building {
+@@ -2882,33 +2876,23 @@ impl Building {
          hazard: u32,
          areas: impl IntoIterator<Item = crate::shadow::Area>,
      ) {
@@ -332,7 +332,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
          }
      }
  
-@@ -2896,15 +2880,8 @@ impl Building {
+@@ -2919,15 +2903,8 @@ impl Building {
          level: u32,
          layers: [u32; 2],
      ) {
@@ -351,7 +351,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73
  
      /// A command writes `texture`: invalidates any cross-pass shadow state for its image and,
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 9758b4f9402af9e72035019035c1a4826e455a70..aad4cadefc4ef2885fd1798528934f6257d66cf5 100644
+index 85c981d54738c94cda8c5fdca8e24913b28e238c..b4fc38db98c23966135dbd3629d34ad5cae48894 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
 @@ -1706,6 +1706,11 @@ impl ComputeCommandEncoder {
@@ -504,7 +504,7 @@ index a140f044a0fd5ef9f012984f0aa055b5bb90a3f3..ca2af538bc6a47dc61cf82b3278288f7
          state.heaps.insert((block, offset), Arc::downgrade(&id));
          id
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c5933b8e4b5c 100644
+index 772784ded968f96c3648276a9d95ca28a649b1a0..51013d87b2fb8c4b58f27783c0f5bcd02707fb5c 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -329,8 +329,8 @@ struct Shadowed {
@@ -518,7 +518,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c593
      resolved: bool,
      /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
      /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
-@@ -3006,6 +3006,7 @@ impl RenderCommandEncoder {
+@@ -3007,6 +3007,7 @@ impl RenderCommandEncoder {
              false,
          );
          building.wrote_managed(&**buffer);
@@ -526,7 +526,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c593
          if buffer.is_shared() {
              building.wrote_host();
          }
-@@ -3545,8 +3546,24 @@ impl RenderCommandEncoder {
+@@ -3547,8 +3548,24 @@ impl RenderCommandEncoder {
                          .expect("an attachment a draw reads is one of its pass's");
                      let a = &target.attachment;
                      let same = texture.shadow_format() == Some(a.format);
@@ -553,7 +553,7 @@ index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c593
                      let trackable = texture.shadow_trackable() && !resolved;
                      let held = if trackable {
                          let building = (self.building.as_deref()).expect(
-@@ -4985,11 +5002,28 @@ impl RenderCommandEncoder {
+@@ -5017,13 +5034,30 @@ impl RenderCommandEncoder {
              {
                  building.shadow_invalidate_all();
              } else if let Some(state) = &self.pipeline {
@@ -571,19 +571,21 @@ index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c593
 +                    if access.writes() {
 +                        if let Some(buffer) = self.tables[table].buffer(slot) {
 +                            building.shadow_invalidate_placement(buffer.placement());
-+                        }
-+                    }
-+                }
+                         }
+                     }
+                 }
 +                for (id, access, texture, _, place) in &self.declared.each {
 +                    if access.writes() {
 +                        if texture.is_some() {
 +                            building.shadow_invalidate_image(id[0]);
-                         }
++                        }
 +                        building.shadow_invalidate_placement(place.as_ref());
-                     }
-                 }
++                    }
++                }
              }
-@@ -6178,7 +6212,9 @@ impl RenderCommandEncoder {
+         }
+         // A state whose functions may reach a resource no encoder call named, and an execution
+@@ -6213,7 +6247,9 @@ impl RenderCommandEncoder {
          if moves.is_empty() {
              return Ok(());
          }
@@ -594,19 +596,6 @@ index e5a3b1785086c4b5e555802b652a57532177446b..3a58db4b3b78f5077d39793f7486c593
          self.interrupt(false, |building, core| {
              let command = building.current_command()?;
              // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
-@@ -6708,7 +6744,11 @@ impl RenderCommandEncoder {
-             building.unseen.memory();
-             return;
-         }
--        let resolves = pass.resolving.then(|| pass.resolves()).into_iter().flatten();
-+        let resolves = pass
-+            .resolving
-+            .then(|| pass.resolves())
-+            .into_iter()
-+            .flatten();
-         for texture in (pass.targets().map(|t| &t.texture)).chain(resolves.map(|r| &r.texture)) {
-             match texture.bytes_alone() {
-                 Some(placed) => building.unseen.texture(texture.hazard_id(), placed),
 diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
 index da5f194f5e077414e904b4349ea6722a48fde49b..0e3e194790219e29762da8ba517ef4db2ce7c3e3 100644
 --- a/crates/metal2vulkan-runtime/src/shadow.rs
@@ -892,10 +881,10 @@ index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..ee3ea3a39c6337ba052c6e9d60e3591e
 +    assert!(clean.is_empty());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index c0cb9bc927ede464a6868241c81f30c443a6995e..efbbab007ed2e4359167222e09d73a073e297ddd 100644
+index 86574f508dab264acd1c143670785f43fac13362..6af3b1bd138d3291d18524e02b98d93bb7cdb270 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1502,6 +1502,9 @@ impl Drop for TextureInner {
+@@ -1565,6 +1565,9 @@ impl Drop for TextureInner {
          if self.two_plane {
              core.counters.fall(Gauge::TwoPlaneTextures);
          }
@@ -905,7 +894,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..efbbab007ed2e4359167222e09d73a07
          // A view's id and image are its parent's, which it keeps.
          if self.view.is_none() {
              if let Some(named) =
-@@ -2546,8 +2549,19 @@ impl Device {
+@@ -2619,8 +2622,19 @@ impl Device {
          // use in the command stream moves it from undefined, after every command before it, and
          // no upload does.
          // A second plane lies past it in the range, and moves with it, to its own home layout.
@@ -925,7 +914,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..efbbab007ed2e4359167222e09d73a07
                  own: Homed {
                      image,
                      home,
-@@ -2727,7 +2741,7 @@ impl Device {
+@@ -2797,7 +2811,7 @@ impl Device {
              unit: plan.unit,
              index,
              word,
@@ -934,7 +923,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..efbbab007ed2e4359167222e09d73a07
              heap: heap_id,
              place,
              named,
-@@ -6877,9 +6891,12 @@ impl TextureInner {
+@@ -6993,9 +7007,12 @@ impl TextureInner {
          }
      }
  
@@ -949,7 +938,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..efbbab007ed2e4359167222e09d73a07
      }
  
      /// Its image: its own, or a view's parent's; `None` for a texture buffer.
-@@ -9130,11 +9147,11 @@ pub(crate) trait TextureObject {
+@@ -9270,11 +9287,11 @@ pub(crate) trait TextureObject {
      }
  
      /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this

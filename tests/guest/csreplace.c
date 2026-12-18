@@ -7,6 +7,7 @@
 // play the old and the new build.
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <spawn.h>
 #include <stdint.h>
@@ -19,6 +20,8 @@
 
 extern char** environ;
 int csops(pid_t pid, unsigned int ops, void* useraddr, size_t usersize);
+int csops_audittoken(pid_t pid, unsigned int ops, void* useraddr, size_t usersize,
+                     audit_token_t* token);
 #define CS_OPS_STATUS 0
 #define CS_OPS_CDHASH 5
 #define CS_OPS_BLOB 10
@@ -118,7 +121,8 @@ static int has_identity(pid_t pid, const char* want) {
   return strcmp((const char*)buf + 8, want) == 0;
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv, char** envp, char** apple) {
+  (void)envp;
   setvbuf(stdout, NULL, _IONBF, 0);
   if (argc > 1 && !strcmp(argv[1], "wait")) {
     char c;
@@ -226,6 +230,61 @@ int main(int argc, char** argv) {
   waitpid(new1, &status, 0);
   unlink(path);
   rmdir(dir);
+
+  // Verify csops / csops_audittoken EFAULT, ERANGE, audit_token validation, and executable_cdhash.
+  {
+    uint32_t flags = 0;
+    errno = 0;
+    check(csops(0, CS_OPS_STATUS, (void*)0x1000, sizeof flags) == -1 && errno == EFAULT,
+          "csops STATUS with unmapped buffer returns EFAULT");
+    errno = 0;
+    check(csops(0, CS_OPS_CDHASH, (void*)0x1000, 20) == -1 && errno == EFAULT,
+          "csops CDHASH with unmapped buffer returns EFAULT");
+    errno = 0;
+    check(csops(0, CS_OPS_STATUS, &flags, 2) == -1 && errno == ERANGE,
+          "csops STATUS with short buffer returns ERANGE");
+
+    audit_token_t tok = {{0}};
+    mach_msg_type_number_t count = TASK_AUDIT_TOKEN_COUNT;
+    kern_return_t kr = task_info(mach_task_self(), TASK_AUDIT_TOKEN, (task_info_t)&tok, &count);
+    check(kr == KERN_SUCCESS && csops_audittoken(0, CS_OPS_STATUS, &flags, sizeof flags, &tok) == 0,
+          "csops_audittoken succeeds with self audit token");
+
+    audit_token_t bad_pid_tok = tok;
+    bad_pid_tok.val[5] = getpid() + 1;
+    errno = 0;
+    check(csops_audittoken(0, CS_OPS_STATUS, &flags, sizeof flags, &bad_pid_tok) == -1 && errno == ESRCH,
+          "csops_audittoken rejects mismatched audit_token pid with ESRCH");
+
+    audit_token_t bad_ver_tok = tok;
+    bad_ver_tok.val[7] = 9999;
+    errno = 0;
+    check(csops_audittoken(0, CS_OPS_STATUS, &flags, sizeof flags, &bad_ver_tok) == -1 && errno == ESRCH,
+          "csops_audittoken rejects mismatched audit_token pidversion with ESRCH");
+
+    errno = 0;
+    check(csops_audittoken(0, CS_OPS_STATUS, &flags, sizeof flags, (audit_token_t*)0x1000) == -1 &&
+              errno == EFAULT,
+          "csops_audittoken with unmapped token pointer returns EFAULT");
+
+    uint8_t cdhash[20] = {0};
+    int have_cdhash = csops(0, CS_OPS_CDHASH, cdhash, sizeof cdhash) == 0;
+    int cdhash_nonzero = 0;
+    for (int i = 0; i < 20; ++i) cdhash_nonzero |= cdhash[i];
+    char want_apple[64] = {0};
+    strcpy(want_apple, "executable_cdhash=");
+    for (int i = 0; i < 20; ++i) sprintf(want_apple + 18 + i * 2, "%02x", cdhash[i]);
+    int found_apple = 0;
+    for (char** p = apple; p && *p; ++p) {
+      if (strcmp(*p, want_apple) == 0) {
+        found_apple = 1;
+        break;
+      }
+    }
+    check(have_cdhash && cdhash_nonzero && found_apple,
+          "apple[] executable_cdhash matches non-zero csops CDHASH");
+  }
+
   if (failures) return 1;
   printf("done\n");
   return 0;
