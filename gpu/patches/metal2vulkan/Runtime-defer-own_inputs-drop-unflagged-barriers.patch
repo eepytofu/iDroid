@@ -1,0 +1,984 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 07:18:01 +0000
+Subject: [PATCH] Runtime: defer own_inputs, drop unflagged barriers
+
+Enable lazy own_inputs deferral for every render_pass_inputs GPU (removing
+the adreno_two_subpasses vendor gate on can_defer_own_inputs while keeping
+adreno_two_subpasses scoped to Qualcomm's two-subpass FlexRender workaround).
+Call loop_ends and reset cached Set 3 inputs when ensure_own_inputs upgrades
+an active no_inputs pass so mixed-capability devices (feedback_loop and
+render_pass_inputs) transition cleanly after feedback_moves.
+
+With pure non-fetching passes deferred to no_inputs (pass.ordered == false),
+flag all pipelines built for an ordered own_inputs subpass with
+VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
+and remove in_place_unflagged mid-subpass BY_REGION barriers while keeping
+in_place_first_pending intact for load-to-first-read ordering.
+
+Update affected runtime tests for render_pass_inputs and add
+non_qualcomm_raster_order_defers_own_inputs_and_orders_all_own_inputs_pipelines.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       |   8 +-
+ crates/metal2vulkan-runtime/src/render.rs     |  21 +-
+ .../src/render_encoder.rs                     |  72 +++----
+ .../metal2vulkan-runtime/src/render_pass.rs   |  22 +-
+ crates/metal2vulkan-runtime/src/tests/draw.rs |  77 ++++---
+ .../src/tests/in_place_reads.rs               |  65 ++++--
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/pass_counts.rs                  |  22 +-
+ .../src/tests/pipeline_libraries.rs           |  18 +-
+ .../src/tests/render_pass.rs                  | 189 ++++++++++++++++--
+ 10 files changed, 340 insertions(+), 155 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 411af94ae2e45b54e3b0ff3f10a74238e3220ec1..7828b379119567cc555751be269d77375dc7b018 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -493,10 +493,10 @@ pub struct RenderPassDescriptor {
+     /// stand-in copies). `None` renders the full pass reach.
+     pub render_area_hint: Option<[u32; 4]>,
+     /// No Metal counterpart: optional Vulkan hint that at least one draw in this pass reads a
+-    /// colour attachment in place (`[[color(n)]]`). On `adreno_two_subpasses`, lets an inline pass
+-    /// open directly in its two-subpass `own_inputs` form instead of starting in single-subpass
+-    /// `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any in-place read
+-    /// upgrades on demand.
++    /// colour attachment in place (`[[color(n)]]`). On devices using render-pass input attachments
++    /// (`render_pass_inputs`), lets an eligible pass open directly in `own_inputs` instead of
++    /// starting in `no_inputs` and upgrading mid-pass. Leaving this `false` is always safe; any
++    /// in-place read upgrades on demand.
+     pub prefer_own_inputs: bool,
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 161f3a5443778af5df35e6ae741e94bfe7245fe3..c0f6db8b7b44852f6d1064056723e60be2380f1a 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3637,19 +3637,14 @@ impl RenderCompiled {
+         let (pass, reads_inputs) = self.form(inputs);
+         info = match pass {
+             Some(pass) => {
+-                // A pipeline that reads input attachments, in a subpass that orders their reads
+-                // within a draw (`render_pass::Object::ordered`), takes the blend flag that orders
+-                // its reads after the colour writes of every earlier fragment at its pixel, its own
+-                // draw's included. Any other takes none, in an ordered subpass too: the flag needs
+-                // the subpass's flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`), the
+-                // feature
+-                // (`VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`)
+-                // and a render pass object (`VUID-VkGraphicsPipelineCreateInfo-flags-06482`), but
+-                // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
+-                // with" it); and the second scope of the flag's dependency is the input attachment
+-                // reads of its own pipeline's fragments, so a pipeline that reads none gains
+-                // nothing by it.
+-                if pass.ordered && reads_inputs {
++                // Every pipeline built for an ordered `own_inputs` subpass takes the
++                // rasterization-order blend flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`,
++                // `VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`,
++                // `VUID-VkGraphicsPipelineCreateInfo-flags-06482`). Pure non-fetching passes defer
++                // to `no_inputs` (`pass.ordered == false`), so flagging all `own_inputs` pipelines
++                // keeps non-fetching draws ordered before later in-place reads in mixed passes
++                // without mid-subpass barriers.
++                if pass.ordered {
+                     blend = blend.flags(
+                         vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+                     );
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796e152c9de 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -961,9 +961,8 @@ pub struct RenderCommandEncoder {
+     /// Whether this pass may still omit `pass.discard` stores at the end of an uninterrupted
+     /// rendering (cleared on late store overrides or pre-draw interruptions).
+     discard_allowed: bool,
+-    /// Whether this pass on `adreno_two_subpasses` deferred choosing `own_inputs` (two
+-    /// subpasses) vs `no_inputs` (one subpass) until a draw actually reads a colour attachment
+-    /// in place.
++    /// Whether this pass deferred choosing `own_inputs` vs `no_inputs` until a draw actually reads
++    /// a colour attachment in place.
+     can_upgrade_own_inputs: bool,
+     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
+     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
+@@ -1089,10 +1088,6 @@ pub struct RenderCommandEncoder {
+     /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
+     /// after an ordinary draw or mid-pass restart.
+     in_place_first_pending: bool,
+-    /// Draws since the pass's last in-pass barrier whose pipeline reads no input attachment, so
+-    /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
+-    /// writes alone that a later draw's read in place needs the barrier for.
+-    in_place_unflagged: bool,
+     /// The last draw recorded in the current rendering instance was a piece, an instance or a
+     /// triangle, of a framebuffer-fetch draw split into them (`separate_fetches`), with no other
+     /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
+@@ -1226,7 +1221,6 @@ impl CommandBuffer {
+                     in_place: InPlace::default(),
+                     pixel_owed: false,
+                     in_place_first_pending: true,
+-                    in_place_unflagged: false,
+                     fetch_split_tail: false,
+                     fetch_tail: false,
+                     drew_here: false,
+@@ -1340,11 +1334,10 @@ fn begin(
+         }
+     }
+     // When using render pass input attachments, the pass renders through render pass objects
+-    // (`crate::render_pass`). On Adreno (`adreno_two_subpasses`), eligible inline passes defer
+-    // choosing `own_inputs` (two subpasses) vs `no_inputs` (one subpass) until a draw actually
+-    // needs in-place reads.
+-    let can_upgrade_own_inputs = core.render_pass_inputs
+-        && crate::render_pass::can_defer_own_inputs(core, &pass, descriptor);
++    // (`crate::render_pass`). Eligible passes defer choosing `own_inputs` vs `no_inputs` until a
++    // draw actually needs in-place reads.
++    let can_upgrade_own_inputs =
++        core.render_pass_inputs && crate::render_pass::can_defer_own_inputs(&pass, descriptor);
+     if core.render_pass_inputs && !can_upgrade_own_inputs {
+         pass.objects = Some(crate::render_pass::begun(core, &pass)?);
+     }
+@@ -3250,17 +3243,14 @@ impl RenderCommandEncoder {
+     ///
+     /// Err: as [`pixel_ordered`](Self::pixel_ordered).
+     fn in_place_ordered(&mut self) -> Result<(), Error> {
+-        // Even after an ordinary draw or a restart make the load visible to the first
+-        // input read. Rasterization order covers the later input reads in this subpass, except
+-        // after draws whose pipeline carries no rasterization-order flag (a fragment function
+-        // that reads no input attachment): their writes need a by-region barrier first.
++        // Even after an ordinary draw or a restart, make the load visible to the first input read.
++        // Rasterization order covers later reads in this subpass, including after non-fetching
++        // draws because every pipeline in an ordered `own_inputs` subpass takes the blend flag.
+         self.pixel_owed = self.in_place_first_pending
+             // Qualcomm's two-subpass path also needs the by-region barrier between reads.
+-            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
+-            || (self.in_place_unflagged && self.core.raster_order);
++            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses));
+         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
+         self.in_place_first_pending = false;
+-        self.in_place_unflagged = false;
+         self.building().count(Metric::AttachmentInPlaceReads);
+         Ok(())
+     }
+@@ -3447,12 +3437,7 @@ impl RenderCommandEncoder {
+     /// Ends the rendering, records one global memory barrier and begins the rendering again: the
+     /// encoder's draws so far are ordered before its later ones.
+     fn ordered(&mut self) -> Result<(), Error> {
+-        (
+-            self.drew,
+-            self.owed,
+-            self.pixel_owed,
+-            self.in_place_unflagged,
+-        ) = (false, false, false, false);
++        (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+         self.interrupt(false, |building, _| {
+             let command = building.ordered_command()?;
+             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
+@@ -3519,12 +3504,7 @@ impl RenderCommandEncoder {
+         self.declared.held |= held;
+         self.moved.extend(moves.into_iter().map(|m| m.moved));
+         self.push_filled = false;
+-        (
+-            self.drew,
+-            self.owed,
+-            self.pixel_owed,
+-            self.in_place_unflagged,
+-        ) = (false, false, false, false);
++        (self.drew, self.owed, self.pixel_owed) = (false, false, false);
+         self.interrupt(false, |building, core| {
+             let command = building.ordered_command()?;
+             let memory = [memory_barrier(Reach::Commands)];
+@@ -5100,9 +5080,6 @@ impl RenderCommandEncoder {
+             building.unseen.memory();
+         }
+         (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
+-        // A pipeline that reads no input attachment takes no rasterization-order flag
+-        // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
+-        self.in_place_unflagged |= own_inputs && !inputs;
+         self.fetch_tail = separate_fetches;
+         let (bind, first) =
+             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
+@@ -6608,11 +6585,10 @@ impl RenderCommandEncoder {
+         self.push_filled = false;
+     }
+ 
+-    /// Selects or upgrades a deferred Adreno pass to the `own_inputs` (two-subpass) form when
+-    /// `want` is true. Before the first draw (`!begun`) this materializes `own_inputs` directly
+-    /// with zero interruption; if earlier non-fetching draws already opened the pass in the
+-    /// single-subpass `no_inputs` form, ends it, inserts a global memory barrier and resumes in
+-    /// `own_inputs`.
++    /// Selects or upgrades a deferred pass to the `own_inputs` form when `want` is true. Before
++    /// the first draw (`!begun`) this materializes `own_inputs` directly with zero interruption;
++    /// if earlier non-fetching draws already opened the pass in `no_inputs`, ends it, inserts a
++    /// global memory barrier and resumes in `own_inputs`.
+     fn ensure_own_inputs(&mut self, want: bool) -> Result<(), Error> {
+         if !self.can_upgrade_own_inputs || !want {
+             return Ok(());
+@@ -6636,7 +6612,7 @@ impl RenderCommandEncoder {
+             self.can_upgrade_own_inputs = false;
+             return Ok(());
+         }
+-        // The upgraded pass loads the single-subpass prefix. Make that twin before
++        // The upgraded pass loads the `no_inputs` prefix. Make that twin before
+         // ending the current rendering, while failure can still leave it intact.
+         own.resume(&self.core)?;
+         self.execute_deferred(false);
+@@ -6653,9 +6629,12 @@ impl RenderCommandEncoder {
+             // pool until it retires.
+             unsafe { self.results.pause(building, &core.device, self.command) };
+         }
+-        // SAFETY: the command buffer is inside the single-subpass rendering, which nothing else
++        // SAFETY: the command buffer is inside the `no_inputs` rendering, which nothing else
+         // records into while the encoder holds it.
+-        unsafe { self.pass.end(&core.device, self.command) };
++        unsafe {
++            loop_ends(core, building, self.command);
++            self.pass.end(&core.device, self.command);
++        }
+         if let Some(trace) = building.pass_trace() {
+             trace.interrupt();
+         }
+@@ -6666,16 +6645,16 @@ impl RenderCommandEncoder {
+         self.pass.objects = Some(own);
+         self.can_upgrade_own_inputs = false;
+         // SAFETY: the command buffer records outside any rendering and keeps each attachment's
+-        // texture until it retires; every attachment remains in its general layout and all writes
+-        // from the single-subpass prefix are ordered by the barrier above.
++        // texture until it retires; every attachment remains in its general or feedback layout and
++        // all writes from the `no_inputs` prefix are ordered by the barrier above.
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.drew = false;
+         self.owed = false;
+         self.pixel_owed = false;
+         self.wrote = false;
+         self.in_place_first_pending = true;
+-        self.in_place_unflagged = false;
+         (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
++        self.inputs = None;
+         self.inputs_bound = false;
+         self.dirty = ALL;
+         self.topology = None;
+@@ -6763,7 +6742,6 @@ impl RenderCommandEncoder {
+         unsafe { self.pass.begin(&core.device, self.command, true) };
+         self.wrote = false;
+         self.in_place_first_pending = true;
+-        self.in_place_unflagged = false;
+         (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
+         recorded
+     }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 6195b2ef15bbd4c7a42375420da5f9a8d9cfc22f..95c5a903c5a6336655791c49ea76127193687b82 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -434,9 +434,8 @@ pub(crate) struct Object {
+     core: Arc<Core>,
+     pass: vk::RenderPass,
+     /// The subpass orders colour input attachment reads within a draw
+-    /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): a pipeline
+-    /// made against it that reads input attachments takes the blend flag that orders its reads
+-    /// (`RenderCompiled::create`), and one that reads none takes none.
++    /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): every
++    /// pipeline made against it takes the matching colour-blend flag (`RenderCompiled::create`).
+     pub(crate) ordered: bool,
+     subpass: u32,
+     granularity: vk::Extent2D,
+@@ -1020,16 +1019,17 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
+     }
+ }
+ 
+-/// Whether a pass on `adreno_two_subpasses` may defer choosing the two-subpass `own_inputs` form
+-/// until a draw actually reads a colour attachment in place.
++/// Whether a pass on a device using render-pass input attachments may defer choosing the
++/// `own_inputs` form until a draw actually reads a colour attachment in place.
+ ///
+ /// Single-sample passes without resolves or visibility buffers (including passes with discardable
+-/// memoryless attachments) avoid Adreno's two-subpass GMEM binning penalty whenever no draw uses
+-/// framebuffer fetch or own-pixel attachment reads. Passes with a visibility result buffer keep
+-/// `own_inputs` upfront so an active query never blocks an upgrade.
+-pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
+-    core.adreno_two_subpasses
+-        && !desc.prefer_own_inputs
++/// memoryless attachments) open as `no_inputs` (no input attachments, no input-attachment
++/// self-dependency, no raster-order subpass flag, and single subpass on Qualcomm) whenever no draw
++/// uses framebuffer fetch or own-pixel attachment reads, while keeping `GENERAL` (or feedback)
++/// attachment layouts so upgrading needs no layout transitions. Passes with a visibility result
++/// buffer keep `own_inputs` upfront so an active query never blocks an upgrade.
++pub(crate) fn can_defer_own_inputs(pass: &Pass, desc: &RenderPassDescriptor) -> bool {
++    !desc.prefer_own_inputs
+         && own_inputs(pass)
+         && pass.samples == vk::SampleCountFlags::TYPE_1
+         && !pass.resolving
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index d4db7e53cfca75f9b7dc82837395c01473327ce3..2bd5568a5c1f5f4e2e59aacb5c93b09c6c341a44 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -369,9 +369,9 @@ pub(crate) mod on_device {
+     /// without it, one of each render pass object form, the own inputs and the no inputs
+     /// (`crate::render_pass`).
+     pub(crate) fn forms(device: &Device) -> u64 {
+-        match device.core().feedback_loop {
+-            true => 1,
+-            false => 2,
++        match device.core().render_pass_inputs {
++            true => 2,
++            false => 1,
+         }
+     }
+ 
+@@ -4249,7 +4249,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             {
+                 let reading = state(name, &device, reading);
+                 let color = readable(&device, PixelFormat::RGBA8Unorm, 1, index);
+-                let in_place = !looped && case == "own pixel" && color.takes_input();
++                let in_place =
++                    device.core().render_pass_inputs && case == "own pixel" && color.takes_input();
++                let uses_loop = looped && !in_place;
+                 // The upload that moves the new target to its home layout, in a submission apart.
+                 let upload = queue.command_buffer().expect("a command buffer");
+                 (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+@@ -4289,12 +4291,20 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 // barrier's inside the subpass, the segment's end. Under unified image layouts the pass's start records nothing,
+                 // and its end only the feedback layout's move home.
+                 let start = u64::from(!color.renders_at_home());
+-                let home = u64::from(start != 0 || looped);
+-                let barriers = start + home + match (looped, in_place) {
+-                    (true, _) => 3,
+-                    (false, true) => 3,
+-                    (false, false) => 7,
++                let home = u64::from(start != 0 || uses_loop);
++                let c = device.core();
++                let in_pass = if c.raster_order && !c.adreno_two_subpasses {
++                    1
++                } else {
++                    2
+                 };
++                let barriers = start
++                    + home
++                    + match (uses_loop, in_place) {
++                        (true, _) => 3,
++                        (false, true) => 1 + in_pass,
++                        (false, false) => 7,
++                    };
+                 assert_eq!(
+                     (
+                         after.barriers - before.barriers,
+@@ -4320,9 +4330,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                     .zip(causes(&before))
+                     .map(|(after, before)| after - before)
+                     .collect();
+-                let expected = match (looped, in_place) {
++                let expected = match (uses_loop, in_place) {
+                     (true, _) => [start, home, 0, 0, 1, 0, 2],
+-                    (false, true) => [start, home, 0, 0, 1, 0, 2],
++                    (false, true) => [start, home, 0, 0, 1, 0, in_pass],
+                     (false, false) => [start, home, 0, 0, 1, 2, 4],
+                 };
+                 assert_eq!(grown, expected, "{name} {case}: barriers by cause");
+@@ -4343,7 +4353,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 );
+                 assert_eq!(
+                     moves.1,
+-                    if looped { 2 } else { 0 },
++                    if uses_loop { 2 } else { 0 },
+                     "{name} {case}: feedback moves recorded"
+                 );
+                 if unified {
+@@ -4358,9 +4368,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 assert_eq!(
+                     after.in_pass_barriers - before.in_pass_barriers,
+                     if in_place {
+-                        2
++                        in_pass
+                     } else {
+-                        u64::from(looped && own_pixel)
++                        u64::from(uses_loop && own_pixel)
+                     },
+                     "{name} {case}: barriers inside the rendering"
+                 );
+@@ -4405,7 +4415,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 // through a copy, neither.
+                 assert_eq!(
+                     after.attachment_loop_reads - before.attachment_loop_reads,
+-                    if looped { 2 } else { 0 },
++                    if uses_loop { 2 } else { 0 },
+                     "{name} {case}: draws that read an attachment through the loop"
+                 );
+                 assert_eq!(
+@@ -4561,16 +4571,16 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 draw(encoder.set_render_pipeline_state(&reading));
+                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
+             };
++            let in_place = device.core().render_pass_inputs && color.takes_input();
++            let uses_loop = looped && !in_place;
+             let one_pass = |first: bool| {
+-                let mut events = vec![
+-                    LoopEvent::Set(none),
+-                    drew(false),
+-                    LoopEvent::End,
+-                    LoopEvent::Set(colour),
+-                    drew(true),
+-                    LoopEvent::Set(none),
+-                    LoopEvent::End,
+-                ];
++                let mut events = vec![LoopEvent::Set(none), drew(false), LoopEvent::End];
++                if uses_loop {
++                    events.extend([LoopEvent::Set(colour), drew(true), LoopEvent::Set(none)]);
++                } else {
++                    events.push(drew(false));
++                }
++                events.push(LoopEvent::End);
+                 // A later pass of the command buffer holds none from the earlier one's end.
+                 if !first {
+                     events.remove(0);
+@@ -4599,9 +4609,14 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+                 );
+                 assert_eq!(
+                     after.attachment_loop_reads - before.attachment_loop_reads,
+-                    u64::from(looped),
++                    u64::from(uses_loop),
+                     "{name} pass {pass_index}: the reading draw through the loop"
+                 );
++                assert_eq!(
++                    after.attachment_in_place_reads - before.attachment_in_place_reads,
++                    u64::from(in_place),
++                    "{name} pass {pass_index}: the reading draw in place"
++                );
+                 assert_eq!(
+                     (
+                         after.pipelines_created - before.pipelines_created,
+@@ -4632,7 +4647,8 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             // rendering's end, with no end between the two reading draws.
+             let mut want = one_pass(true);
+             let mut second = one_pass(false);
+-            second.insert(second.len() - 2, drew(true));
++            let at = second.len() - if uses_loop { 2 } else { 1 };
++            second.insert(at, drew(uses_loop));
+             want.extend(second);
+             assert_eq!(
+                 seen(&command_buffer),
+@@ -4648,9 +4664,14 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             );
+             assert_eq!(
+                 after.attachment_loop_reads - before.attachment_loop_reads,
+-                3 * u64::from(looped),
++                3 * u64::from(uses_loop),
+                 "{name}: the two passes' reading draws through the loop"
+             );
++            assert_eq!(
++                after.attachment_in_place_reads - before.attachment_in_place_reads,
++                3 * u64::from(in_place),
++                "{name}: the two passes' reading draws in place"
++            );
+             match looped {
+                 true => println!(
+                     "{name}: none set for each draw that reads no attachment, the colour aspect \
+@@ -4804,7 +4825,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+             let colors = buffers.of(&device, &floats(&colors));
+             let queue = device.new_command_queue(4).expect("a queue");
+             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+-            let in_place = !looped && color.takes_input();
++            let in_place = device.core().render_pass_inputs && color.takes_input();
+             let counters = device.counters();
+             for (case, drawn) in [("no draw before", false), ("one draw before", true)] {
+                 settled(&device);
+diff --git a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+index c1f7968e452a637f88ab642e051e098083641522..b3be9b7673a06cc3dc1dc406936981229264ac82 100644
+--- a/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
++++ b/crates/metal2vulkan-runtime/src/tests/in_place_reads.rs
+@@ -41,9 +41,9 @@ mod on_device {
+     /// (`Metrics::in_pass_barriers` 1, `Metrics::rendering_interrupts` 1), and at the first texel
+     /// on the rendering ended and begun again (`Metrics::rendering_interrupts` 2). Without it,
+     /// where the target's image takes the input attachment usage, the own-pixel reads go in
+-    /// place: `Metrics::attachment_in_place_reads` grows by 2, each waits on an in-pass barrier
+-    /// (`Metrics::in_pass_barriers` 2: the pass's first read, and the one after a draw that reads
+-    /// none), and nothing is copied or ends the
++    /// place: `Metrics::attachment_in_place_reads` grows by 2, with 1 in-pass barrier under
++    /// rasterization order (load-to-first-read alone, since non-fetching pipelines in `own_inputs`
++    /// carry the raster-order blend flag) or 2 without it, and nothing is copied or ends the
+     /// rendering; the first-texel reads go through the shadow (the first draw clears it before
+     /// the rendering begins, the one after the barrier copies the target into it, the rendering
+     /// ended and begun again around the copy: one copy, one interrupt) and read nothing in place.
+@@ -122,8 +122,17 @@ mod on_device {
+                     after.first_use_waits - before.first_use_waits,
+                     after.rendering_interrupts - before.rendering_interrupts,
+                 ];
++                let c = device.core();
++                let in_pass = if c.raster_order && !c.adreno_two_subpasses {
++                    1
++                } else {
++                    2
++                };
+                 let (form, want) = match (inputs && own_pixel, looped, own_pixel) {
+-                    (true, _, _) => ("the input attachment, in place", [0, 2, 2, 0, 0, 0, 0]),
++                    (true, _, _) => (
++                        "the input attachment, in place",
++                        [0, 2, in_pass, 0, 0, 0, 0],
++                    ),
+                     (false, true, true) => (
+                         "the feedback loop, ordered at its pixels",
+                         [2, 0, 1, 0, 0, 0, 1],
+@@ -302,8 +311,9 @@ mod on_device {
+     /// alone (`Metrics::in_pass_barriers` 1); the third reads another pixel, so the barrier it
+     /// is still owed ends the rendering, records one barrier and begins it again
+     /// (`Metrics::rendering_interrupts` 2). Without the loop, where the target's image takes the
+-    /// input attachment usage, the own-pixel reads go in place, each after an in-pass barrier
+-    /// (the second after a draw that reads none), and the first-texel read copies the target into its shadow, the rendering ended
++    /// input attachment usage, the own-pixel reads go in place (1 in-pass barrier with
++    /// rasterization order, 2 without it), and the first-texel read uses the feedback loop where
++    /// available or copies the target into its shadow, the rendering ended
+     /// and begun again around the copy; where it takes none, every read goes through the shadow:
+     /// the first clears it before the rendering begins, the second copies the target into it, the
+     /// rendering ended and begun again around the copy, and the third finds it up to date. Each
+@@ -337,7 +347,7 @@ mod on_device {
+             let colors = buffers.of(&device, &floats(&colors));
+             let queue = device.new_command_queue(4).expect("a queue");
+             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+-            let inputs = !looped && color.takes_input();
++            let inputs = device.core().render_pass_inputs && color.takes_input();
+             // The upload that moves the new target to its home layout, in a submission apart.
+             let upload = queue.command_buffer().expect("a command buffer");
+             (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
+@@ -376,9 +386,22 @@ mod on_device {
+                 after.attachment_read_copies - before.attachment_read_copies,
+                 after.rendering_interrupts - before.rendering_interrupts,
+             ];
+-            let (form, want) = match (looped, inputs) {
+-                (true, _) => ("the feedback loop", [3, 0, 1, 0, 2]),
+-                (false, true) => ("the input attachment, then its shadow", [0, 2, 2, 1, 1]),
++            let c = device.core();
++            let in_pass = if c.raster_order && !c.adreno_two_subpasses {
++                1
++            } else {
++                2
++            };
++            let (form, want) = match (inputs, looped) {
++                (true, true) => (
++                    "the input attachment, then the feedback loop",
++                    [1, 2, in_pass, 0, 1],
++                ),
++                (true, false) => (
++                    "the input attachment, then its shadow",
++                    [0, 2, in_pass, 1, 1],
++                ),
++                (false, true) => ("the feedback loop", [3, 0, 1, 0, 2]),
+                 (false, false) => ("its shadow", [0, 0, 0, 1, 1]),
+             };
+             assert_eq!(
+@@ -398,13 +421,11 @@ mod on_device {
+ 
+     /// Forty times over, three draws that add 1 to an `R32Float` target by blending, whose
+     /// pipeline reads nothing, and a draw that reads the target in place and adds 1: every texel
+-    /// holds 160, which is so only where each read answers the blended draws before it. The
+-    /// blended pipeline has no rasterization-order flag where the device has the feature. Without
+-    /// the barrier between them an Adreno 830 gets texels wrong in a pass of more than one colour
+-    /// and this small a target, as WebKit's paths are drawn, so the pass has a second one, and is
+-    /// drawn several times. On the in-place form with a device that blends `R32Float` natively,
+-    /// each round's read pays an in-pass barrier (`Metrics::in_pass_barriers` grows by `ROUNDS`
+-    /// per pass): the read after the blended draws that read none, or the pass's first read.
++    /// holds 160, which is so only where each read answers the blended draws before it. On the
++    /// in-place form with rasterization order, every pipeline in the `own_inputs` subpass takes
++    /// the rasterization-order blend flag, so only the load-to-first-read barrier is emitted
++    /// (`Metrics::in_pass_barriers` grows by 1 per pass); without rasterization order, each
++    /// round's read pays an in-pass barrier (`ROUNDS` per pass).
+     #[test]
+     fn every_device_reads_in_place_what_the_blended_draws_before_wrote() {
+         use ash::vk;
+@@ -492,10 +513,16 @@ mod on_device {
+                 let after = counters.metrics();
+                 let in_place = core.render_pass_inputs && color.takes_input() && other.takes_input();
+                 if in_place && native_blend {
++                    let want_barriers = if core.raster_order && !core.adreno_two_subpasses {
++                        1
++                    } else {
++                        u64::from(ROUNDS)
++                    };
+                     assert_eq!(
+                         after.in_pass_barriers - before.in_pass_barriers,
+-                        u64::from(ROUNDS),
+-                        "{name}: pass {round}: a barrier for every read after a draw without the flag"
++                        want_barriers,
++                        "{name}: pass {round}: in-pass barriers (raster_order={})",
++                        core.raster_order
+                     );
+                 }
+                 let mut bytes = vec![0; (WIDE * WIDE * 4) as usize];
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index d1fe2954430b00147ea15a90d750447b58d29eca..6861ee81644506ba4244489aa2e38a3cf2fe033c 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -359,6 +359,7 @@ labels! {
+     DeepThreadgroupsGridWords = "deep_threadgroups_grid_words",
+     DeepThreadgroupsLiteralSizes = "deep_threadgroups_literal_sizes",
+     DefaultSamplePositions = "default_sample_positions",
++    DeferOwnInputsRasterOrder = "defer_own_inputs_raster_order",
+     DepthPlanes = "depth_planes",
+     DepthStencilCopy = "depth_stencil_copy",
+     DepthStencilRoute = "depth_stencil_route",
+diff --git a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
+index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..e738a47fbfe37595f7f2fb9c3e608c358b21de4f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
+@@ -97,9 +97,9 @@ mod on_device {
+     /// recorded outside it, so neither ends one. Then an encoder that loads it and whose first
+     /// draw reads it, adding blue everywhere: the move or the copy into the shadow goes before
+     /// the rendering, which ends none. Then an encoder whose first draw renders and whose second
+-    /// reads ends a rendering after its first draw, unless it began with input attachments.
+-    /// Deferring the two-subpass form until that read requires one restart too. No rendering
+-    /// ends before the first draw. Each device prints its form.
++    /// reads ends a rendering after its first draw (including on devices using render-pass input
++    /// attachments, which defer `own_inputs` until a draw reads in place unless `prefer_own_inputs`
++    /// is set). No rendering ends before the first draw. Each device prints its form.
+     #[test]
+     fn every_device_counts_the_renderings_an_encoder_ends_before_its_first_draw() {
+         let Some(library) = examples() else {
+@@ -118,7 +118,7 @@ mod on_device {
+             let (positions, colors) = vertices(&device, &mut buffers);
+             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
+             fill(&color, [255, 0, 0, 255]);
+-            let in_place = !looped && color.takes_input();
++            let in_place = device.core().render_pass_inputs && color.takes_input();
+             let queue = device.new_command_queue(4).expect("a queue");
+             // The upload that moves the new target to its home layout, in a submission apart.
+             let upload = queue.command_buffer().expect("a command buffer");
+@@ -149,9 +149,9 @@ mod on_device {
+                     to.renderings_before_first_draw - from.renderings_before_first_draw,
+                 ]
+             };
+-            let form = match (looped, in_place) {
+-                (true, _) => "the feedback loop",
+-                (false, true) => "the input attachment, in place",
++            let form = match (in_place, looped) {
++                (true, _) => "the input attachment, in place",
++                (false, true) => "the feedback loop",
+                 (false, false) => "the target's shadow",
+             };
+             let before = counters.metrics();
+@@ -178,13 +178,15 @@ mod on_device {
+                 half([0.0, 1.0, 1.0, 1.0], BLUE),
+                 "{name}: the loaded texels, read through {form} by the first draw, plus blue"
+             );
+-            // A draw, then one that reads the target.
++            // A draw, then one that reads the target. Without `prefer_own_inputs`, eligible passes
++            // using render-pass input attachments start in `no_inputs` and upgrade on the reading
++            // draw, so every form ends one rendering after the first draw.
+             encode(LoadAction::Load, &[(&plain, 3), (&own, 0)]);
+             let after = counters.metrics();
+-            let ends = u64::from(!in_place || device.core().adreno_two_subpasses);
++            let ends = 1;
+             assert_eq!(
+                 counts(&before, &cleared),
+-                [u64::from(looped); 2],
++                [u64::from(looped && !in_place); 2],
+                 "{name}: an encoder whose first draw reads its cleared target through {form}: \
+                  renderings ended, and of them before its first draw"
+             );
+diff --git a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+index c0d74d88fcd6eefc4e64ed62b59c9749176c233e..583eaf89e4203bc8742e809cec1ef856c5f86c63 100644
+--- a/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
++++ b/crates/metal2vulkan-runtime/src/tests/pipeline_libraries.rs
+@@ -15,10 +15,9 @@
+ //! call of such a content, a link's included, names its form's render pass object on a device
+ //! without the loop and none on a device with it. In that view, on a device that offers raster
+ //! order (`floor::Capabilities::raster_order`), the own inputs form's render pass object orders
+-//! input attachment reads within a draw and the no inputs form's does not, and of the calls that
+-//! set state only the own inputs form's of a content that reads input attachments take the blend
+-//! flag that orders them: a content of `colored_fragment`, which reads none, takes none in the
+-//! same ordered subpass.
++//! input attachment reads within a draw and the no inputs form's does not, and every call that
++//! sets state against the ordered own inputs form takes the blend flag (including a content of
++//! `colored_fragment` that reads no input attachment, while its no inputs form takes none).
+ //!
+ //! Under a device cfg, on every device of the cfg's kind, of the owned fixture
+ //! `examples/runtime_examples.ll`'s `colored_vertex` and `colored_fragment`, or for the view
+@@ -258,10 +257,9 @@ mod on_device {
+     /// `device`, a device without the feedback loop: the own inputs form's calls of both name
+     /// one render pass object, whose subpass orders input attachment reads within a draw where
+     /// the device does (`floor::Capabilities::raster_order`), and the no inputs form's calls
+-    /// one whose subpass does not; a call of `own`'s own inputs form that sets state takes the
+-    /// blend flag that orders its reads where its subpass orders them, and no other call takes
+-    /// it: not `plain`'s in that same ordered subpass, which reads no input attachment, nor a
+-    /// link, which sets no state.
++    /// one whose subpass does not; every call of either content's own inputs form that sets state
++    /// takes the blend flag where its subpass orders them, while no `no_inputs` call and no link
++    /// takes it.
+     fn orders(
+         name: &str,
+         device: &Device,
+@@ -302,7 +300,7 @@ mod on_device {
+                 );
+                 assert_eq!(
+                     call.ordered_blend,
+-                    reads && call.inputs && ordered && !call.linked,
++                    call.inputs && ordered && !call.linked,
+                     "{name}: the blend flag of {call:?} (reads input attachments: {reads})"
+                 );
+             }
+@@ -341,7 +339,7 @@ mod on_device {
+             false => 0,
+         };
+         assert_eq!(links, want, "{name}: the links of {passes:?}");
+-        let looped = device.core().feedback_loop;
++        let looped = !device.core().render_pass_inputs;
+         for inputs in [true, false] {
+             let form: Vec<_> = (passes.iter())
+                 .filter(|call| call.inputs == inputs)
+diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff57effb66 100644
+--- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
+@@ -736,9 +736,10 @@ mod on_device {
+         });
+     }
+ 
+-    /// On `adreno_two_subpasses`, inline single-sample colour passes defer choosing the
+-    /// two-subpass `own_inputs` form until a draw actually reads an attachment in place:
+-    /// - a plain non-fetching pass stays in single-subpass `no_inputs` with 0 interrupts,
++    /// On devices using render-pass input attachments (`render_pass_inputs`), eligible
++    /// single-sample colour passes defer choosing `own_inputs` until a draw actually reads an
++    /// attachment in place:
++    /// - a plain non-fetching pass stays in `no_inputs` with 0 interrupts,
+     /// - a pass whose first draw reads in place opens directly in `own_inputs` with 0 interrupts,
+     /// - a mixed pass (non-fetching draw 0 followed by an in-place read draw 1) upgrades cleanly
+     ///   and preserves exact pixel values.
+@@ -749,14 +750,15 @@ mod on_device {
+         };
+         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
+         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
++        let first = descriptor(&library, "first_texel_fragment", PixelFormat::RGBA8Unorm);
+         each_device(Label::LazyOwnInputs, |name, _, device| {
+-            let adreno = device.core().adreno_two_subpasses;
+             let looped = device.core().feedback_loop;
+             let uses_passes = device.core().render_pass_inputs;
+             (device.grant_indices(crate::IndexClass::Texture, 4096, 1))
+                 .unwrap_or_else(|error| panic!("{name}: {error}"));
+             let plain_state = state(name, &device, &plain);
+             let own_state = state(name, &device, &own);
++            let first_state = state(name, &device, &first);
+             let mut buffers = Buffers::new(&device);
+             let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
+             let positions = buffers.of(
+@@ -775,7 +777,7 @@ mod on_device {
+             let counters = device.counters();
+             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
+ 
+-            // 1. Plain non-fetching pass: stays `no_inputs` on Adreno, 0 interrupts.
++            // 1. Plain non-fetching pass: stays `no_inputs`, 0 interrupts.
+             let before = counters.metrics();
+             let cb = queue.command_buffer().expect("cb");
+             let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
+@@ -783,10 +785,10 @@ mod on_device {
+             draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+             draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+             draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+-            if adreno {
++            if uses_own {
+                 assert!(
+                     !enc.is_own_inputs(),
+-                    "{name}: plain pass stays single-subpass"
++                    "{name}: plain pass stays in no_inputs"
+                 );
+             }
+             enc.end_encoding();
+@@ -806,10 +808,10 @@ mod on_device {
+             draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+             draw(enc.set_render_pipeline_state(&plain_state));
+             draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+-            if adreno {
++            if uses_own {
+                 assert!(
+                     !enc.is_own_inputs(),
+-                    "{name}: mixed pass starts single-subpass on draw 0"
++                    "{name}: mixed pass starts in no_inputs on draw 0"
+                 );
+             }
+             draw(enc.memory_barrier());
+@@ -956,8 +958,8 @@ mod on_device {
+                 );
+             }
+ 
+-            // Case 7: a pass with discardable memoryless scratch still defers `own_inputs` on
+-            // Adreno and keeps deferred stores (`stores_deferred()`) without opening an eager
++            // Case 7: a pass with discardable memoryless scratch still defers `own_inputs`
++            // and keeps deferred stores (`stores_deferred()`) without opening an eager
+             // secondary; a mixed pass with memoryless scratch upgrades cleanly.
+             let mut scratch_td = crate::TextureDescriptor::new(
+                 crate::TextureType::Type2D,
+@@ -996,10 +998,10 @@ mod on_device {
+             draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
+             draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
+             draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+-            if adreno {
++            if uses_own {
+                 assert!(
+                     !enc.is_own_inputs(),
+-                    "{name}: memoryless scratch plain pass stays single-subpass"
++                    "{name}: memoryless scratch plain pass stays in no_inputs"
+                 );
+             }
+             assert!(
+@@ -1050,6 +1052,167 @@ mod on_device {
+                 texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
+                 "{name}: memoryless scratch mixed pass pixels (BLUE + GREEN)"
+             );
++
++            // Case 8: on mixed-capability devices (`feedback_loop && render_pass_inputs`), a
++            // deferred pass that first triggers `feedback_moves` in `no_inputs` (non-own-pixel
++            // read) upgrades cleanly to `own_inputs` on a later own-pixel read, ending the
++            // feedback loop before `vkCmdEndRenderPass` and writing Set 3 with the feedback layout.
++            if looped && uses_own {
++                let cb = queue.command_buffer().expect("cb");
++                let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
++                draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                draw(enc.set_fragment_texture(Some(&color), 0));
++                draw(enc.set_render_pipeline_state(&first_state));
++                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                assert!(
++                    !enc.is_own_inputs(),
++                    "{name}: non-own-pixel feedback read stays in no_inputs"
++                );
++                draw(enc.set_render_pipeline_state(&plain_state));
++                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                draw(enc.memory_barrier());
++                draw(enc.set_render_pipeline_state(&own_state));
++                draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                assert!(
++                    enc.is_own_inputs(),
++                    "{name}: own-pixel read upgrades feedback-moved pass to own_inputs"
++                );
++                enc.end_encoding();
++                run(name, &cb);
++                assert_eq!(
++                    read(&color, 4),
++                    texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
++                    "{name}: feedback-moved then upgraded pass pixels (BLUE + GREEN)"
++                );
++            }
+         });
+     }
++
++    /// On non-Qualcomm `!feedback_loop && raster_order` devices (such as Mali-G925 and lavapipe
++    /// without feedback-loop extensions):
++    /// - non-fetching passes without `prefer_own_inputs` defer `own_inputs` to `no_inputs`,
++    /// - non-fetching pipelines built for `own_inputs` carry
++    ///   `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` (while their `no_inputs` form does not),
++    /// - mixed non-fetching and fetching draws in an `own_inputs` pass emit only the single
++    ///   load-to-first-read barrier and 0 mid-subpass barriers between non-fetching and fetching
++    ///   draws.
++    #[test]
++    fn non_qualcomm_raster_order_defers_own_inputs_and_orders_all_own_inputs_pipelines() {
++        use crate::device::lock;
++        use crate::floor::ATTACHMENT_READ_EXTENSIONS;
++        use crate::tests::command::on_device::each_device_with;
++        use crate::tests::draw::on_device::{floats, readable};
++        use crate::DeviceOptions;
++
++        let Some(library) = examples() else { return };
++        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
++        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
++        let options = || DeviceOptions {
++            without: ATTACHMENT_READ_EXTENSIONS,
++            ..DeviceOptions::default()
++        };
++        each_device_with(
++            Label::DeferOwnInputsRasterOrder,
++            options,
++            |name, _, device| {
++                let core = device.core();
++                assert!(!core.feedback_loop, "{name}: feedback loop disabled");
++                #[cfg(m2v_cpu_icd)]
++                assert!(
++                    !core.adreno_two_subpasses && core.raster_order,
++                    "{name}: raster_order"
++                );
++                if core.adreno_two_subpasses || !core.raster_order {
++                    return;
++                }
++                device
++                    .grant_indices(crate::IndexClass::Texture, 4096, 1)
++                    .unwrap_or_else(|e| panic!("{name}: {e}"));
++                let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
++                #[cfg(m2v_cpu_icd)]
++                assert!(color.takes_input(), "{name}: RGBA8Unorm takes input");
++                if !color.takes_input() {
++                    return;
++                }
++                let plain_state = state(name, &device, &plain);
++                let own_state = state(name, &device, &own);
++                let mut buffers = Buffers::new(&device);
++                let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
++                let positions = buffers.of(&device, &floats(&[whole; 2].concat()));
++                let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0]]
++                    .iter()
++                    .flat_map(|c| [*c; 3].concat())
++                    .collect();
++                let colors = buffers.of(&device, &floats(&colors));
++                let queue = device.new_command_queue(4).expect("a queue");
++                let counters = device.counters();
++                let draw = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
++
++                // (a) Defer own_inputs when !prefer_own_inputs on a non-Qualcomm device.
++                let before = counters.metrics();
++                let cb = queue.command_buffer().expect("cb");
++                let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
++                draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                draw(enc.set_render_pipeline_state(&plain_state));
++                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                assert!(!enc.is_own_inputs(), "{name}: defers own_inputs");
++                enc.end_encoding();
++                run(name, &cb);
++                let after = counters.metrics();
++                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 0);
++                assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: plain pixels");
++
++                // (b) Mixed own_inputs pass emits only the 1 load-to-first-read barrier.
++                let before = counters.metrics();
++                let cb = queue.command_buffer().expect("cb");
++                let mut desc = pass(&color, None);
++                desc.prefer_own_inputs = true;
++                let mut enc = cb.render_command_encoder(&desc).expect("enc");
++                assert!(
++                    enc.is_own_inputs(),
++                    "{name}: prefer_own_inputs opens own_inputs"
++                );
++                draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                draw(enc.set_fragment_texture(Some(&color), 0));
++                for _ in 0..3 {
++                    draw(enc.set_render_pipeline_state(&plain_state));
++                    draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    draw(enc.memory_barrier());
++                    draw(enc.set_render_pipeline_state(&own_state));
++                    draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                    draw(enc.memory_barrier());
++                }
++                enc.end_encoding();
++                run(name, &cb);
++                let after = counters.metrics();
++                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 0);
++                assert_eq!(
++                    after.attachment_in_place_reads - before.attachment_in_place_reads,
++                    3
++                );
++                assert_eq!(after.in_pass_barriers - before.in_pass_barriers, 1);
++                assert_eq!(
++                    read(&color, 4),
++                    texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
++                    "{name}: mixed own_inputs pixels"
++                );
++
++                // (c) Non-fetching pipelines built for own_inputs carry the raster-order blend flag.
++                let calls = lock(&plain_state.inner.compiled.passes).clone();
++                assert!(calls.iter().any(|c| c.inputs && !c.linked), "{calls:?}");
++                assert!(calls.iter().any(|c| !c.inputs && !c.linked), "{calls:?}");
++                for call in &calls {
++                    assert_eq!(call.ordered, call.inputs, "{name}: {call:?}");
++                    assert_eq!(
++                        call.ordered_blend,
++                        call.inputs && !call.linked,
++                        "{name}: {call:?}"
++                    );
++                }
++            },
++        );
++    }
+ }
