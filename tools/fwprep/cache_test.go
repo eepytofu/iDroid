@@ -826,6 +826,34 @@ func TestCPUOverlay(t *testing.T) {
 	}
 }
 
+// Each overlay file must fit within ikernel's apply_cache_words limit (64 words, 4 KiB)
+// and have no duplicate target addresses.
+func TestOverlayWordLimits(t *testing.T) {
+	const maxOverlayWords = 64
+	seen := map[string]map[uint64]bool{}
+	for _, p := range codePatches {
+		if p.cpuSubcache == "" {
+			continue
+		}
+		file := overlayFile(p)
+		if seen[file] == nil {
+			seen[file] = map[uint64]bool{}
+		}
+		for i := range p.words {
+			a := p.addr + 4*uint64(i)
+			if seen[file][a] {
+				t.Errorf("%s: duplicate patch word at %#x", file, a)
+			}
+			seen[file][a] = true
+		}
+	}
+	for file, addrs := range seen {
+		if len(addrs) > maxOverlayWords {
+			t.Errorf("%s has %d words, exceeds ikernel's %d-word overlay limit", file, len(addrs), maxOverlayWords)
+		}
+	}
+}
+
 // PACGA becomes the UDF that names its registers only with Options.SoftPacga.
 func TestRewriteCodeSoftPacga(t *testing.T) {
 	for _, c := range []struct{ insn, udf uint32 }{

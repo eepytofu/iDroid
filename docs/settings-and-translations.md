@@ -16,7 +16,7 @@ Add a row to the page it belongs to, beside its peers.
 | Device (`device`) | Switch system, safe mode, watch charger, serial number, download connections, Sileo, delete a system | All devices. Safe mode and Sileo only on iPhone, charger only on Watch |
 | Display and graphics (`display`) | Interface size, rendering quality, cutout, brightness, refresh rate, performance overlay, advanced graphics | All devices. Size, quality and cutout only on iPhone. Driver choices only in builds carrying a bundled Mesa driver (Turnip or PanVK) |
 | Navigation and input (`controls`) | Quick actions, floating button, picture in picture, Android bars, iPad zoom, Mac touch input | iPhone, iPad and Mac. Check PiP support and the Android version for the respective controls |
-| Apps and files (`apps`) | Install an IPA, install history, iDroid Assistant, clipboard, shared Android folder | iPhone and iPad. Clipboard only on iPhone |
+| Apps and files (`apps`) | Install an IPA, install history, iDroid Assistant, clipboard, shared Android folder, extract Mac apps, Mac Downloads | iPhone, iPad and Mac. Clipboard only on iPhone. Mac only shows DMG extraction and Downloads |
 | Hardware and permissions (`hardware`) | Camera, microphone, system sound effects, location permission, local network | iPhone and iPad, and any device on Android 17+ for the local network. Camera and audio only on iPhone |
 | Language (`language`) | App language, guest system language | All devices. Guest language only on iPhone and iPad |
 | Feedback and diagnostics (`support`) | Feedback, share logs, network check, developer diagnostics | All devices. Network check and app crash reports only on iPhone and iPad |

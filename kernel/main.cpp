@@ -14,10 +14,12 @@
 #include <cstring>
 #include <string>
 
+#include "aks.h"
 #include "avc.h"
 #include "battery.h"
 #include "cpu_topo.h"
 #include "darwin.h"
+#include "diskimage.h"
 #include "fileport.h"
 #include "sensors.h"
 #include "gpu.h"
@@ -34,6 +36,7 @@
 #include "threads.h"
 #include "ipc.h"
 #include "iokit.h"
+#include "sandbox.h"
 #include "shm.h"
 #include "proc.h"
 #include "iokit.h"
@@ -54,7 +57,7 @@ void usage() {
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
-          "[--avc-decoder] [--hevc-decoder] "
+          "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -111,6 +114,8 @@ int main(int argc, char** argv) {
     if (!strcmp(argv[i], "--root") && i + 1 < argc) root = argv[++i];
     else if (!strcmp(argv[i], "--avc-decoder")) avc::requested |= avc::kAvc;
     else if (!strcmp(argv[i], "--hevc-decoder")) avc::requested |= avc::kHevc;
+    else if (!strcmp(argv[i], "--vp9-decoder")) avc::requested |= avc::kVp9;
+    else if (!strcmp(argv[i], "--av1-decoder")) avc::requested |= avc::kAv1;
     else if (!strcmp(argv[i], "--log") && i + 1 < argc) g_log_mask |= parse_log(argv[++i]);
     else if (!strcmp(argv[i], "-e") && i + 1 < argc && nenv < 62) envs[nenv++] = argv[++i];
     else if ((!strcmp(argv[i], "--guest-env") || !strcmp(argv[i], "--system-env")) && i + 1 < argc &&
@@ -219,6 +224,13 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+  // Load or persist the per-installation AppleKeyStore master key outside the canonical guest
+  // rootfs once before the first fork so every guest process shares the same key material.
+  // Keep aks.key alongside the Data volume when migrating an installation; legacy plaintext
+  // envelopes remain readable without authentication for pre-existing Data volumes.
+  if (!aks::init_master_key(path::root(), scratch)) {
+    logf("ikernel: cannot initialize AppleKeyStore master key beside %s (errno %d)", path::root(), errno);
+  }
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -275,9 +287,13 @@ int main(int argc, char** argv) {
   }
   cpu_topo::init();
   shm::init();
+  sandbox::init();
   trap::init_status_lock();  // serialize file status flag updates across guest processes
   hostlink::init_brightness();  // before fork: guest backlight publishes into shm for the panel
   trap::init_ino_cache();  // before the first fork: shared fsgetpath/openbyid inode cache
+  // The disk images' volumes an earlier boot left: gone. Only by the macOS system's own boot
+  // (not a --scratch run or a single program beside a running guest, whose volumes they are).
+  if (identity::mac() && !scratch && !strcmp(program, "/sbin/launchd")) diskimage::boot();
   trap::init_boot_session_uuid();  // before the first fork: single boot-wide kern.bootsessionuuid
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report

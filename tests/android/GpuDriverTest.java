@@ -154,6 +154,38 @@ public class GpuDriverTest {
         if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
     }
 
+    private static void checkCacheReset(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        Files.write(marker.toPath(), Arrays.asList("old"));
+        Files.createFile(cache.toPath());
+        try {
+            Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "new", "key");
+            throw new AssertionError("invalid cache root accepted");
+        } catch (java.io.IOException expected) {
+            if (marker.exists()) throw new AssertionError("failed cleanup left a reusable marker");
+        }
+        Files.delete(cache.toPath());
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        for (File f : Arrays.asList(rt, mesa)) {
+            Files.createDirectories(f.toPath());
+            Files.createFile(new File(f, "stale").toPath());
+        }
+        Gpu.updateCaches(home, marker, java.util.Collections.emptyList(), "new", "key");
+        if (rt.exists() || mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("new", "key")))
+            throw new AssertionError("cache retry");
+        Files.createDirectory(rt.toPath());
+        Files.createDirectory(mesa.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "again", "key");
+        if (!rt.exists() || !mesa.exists() || !Files.readAllLines(marker.toPath()).equals(Arrays.asList("again", "key")))
+            throw new AssertionError("same GPU inputs lost the cache on reinstall");
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "changed", "other");
+        if (rt.exists() || mesa.exists()) throw new AssertionError("different GPU inputs kept stale cache");
+        Files.createDirectory(rt.toPath());
+        Gpu.updateCaches(home, marker, Files.readAllLines(marker.toPath()), "unknown", null);
+        if (marker.exists() || rt.exists()) throw new AssertionError("unknown GPU inputs accepted");
+        Files.delete(cache.toPath());
+    }
+
     public static void main(String[] args) throws Exception {
         checkAttempts();
         checkDriverOrder();
@@ -166,6 +198,7 @@ public class GpuDriverTest {
         File driver = new File(home, "gpu-driver"), log = new File(home, "gpu-host.log");
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
+            checkCacheReset(home);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
                     "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));

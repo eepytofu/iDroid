@@ -99,6 +99,18 @@ IDROID_TARGET=local scripts/test-guest.sh
 - **Run a different guest binary instead of `launchd` in the app:** put the guest executable
   path in `files/ikernel.run`.
 
+### Checking Mac app registration
+
+Build [mac-app-probe](../spikes/mac-app-probe.m) with the command at the top of the file.
+Run it in Terminal inside the logged-in Mac guest. A standalone `--scratch` process doesn't
+have the user's Launch Services database. Pass the app path, or omit it for Safari.
+
+The probe compares the registered app with the specified bundle and checks whether Finder's
+directory enumeration and a file reference can both reach its executable. For Safari it also
+reports the HTTPS handler without opening a page or changing the default browser. Save the
+`reference=` value and pass it as the second argument after restarting the guest to check that
+the old reference resolves before the new lookup. Use the value from the same installation.
+
 ## `ikernel` CLI options
 
 Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`, or
@@ -115,8 +127,9 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
-| `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone guest. Off by default. |
-| `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guest. Can be combined with `--avc-decoder`. Off by default. |
+| `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone and macOS guests. Off by default. |
+| `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guests, including supported macOS Aerial movies. Off by default. |
+| `--vp9-decoder`, `--av1-decoder` | Experimental [macOS video playback](../spikes/avplayer/README.md#macos-video-playback) through Android hardware. Off by default. Each decoder flag can be used independently. |
 | `--pacga-trap` | On a core without PAuth, keep emulating every `pacga` in the SIGILL handler instead of rewriting the cache's trapping sites to stubs ([pacga.md](pacga.md)); for A/B measurements |
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |

@@ -84,7 +84,7 @@ bool has_prefix(const char* s, size_t len, const char* p, size_t plen) {
 bool is_cacheable_system_prefix(const char* guest, size_t len) {
   if (len < 4 || len >= 256 || guest[0] != '/') return false;
   if (has_prefix(guest, len, "/System", 7)) {
-    if (has_prefix(guest, len, "/System/Volumes/Data", 20)) return false;
+    // is_macos_sealed_guest_path already excludes the writable mounts.
     if (has_prefix(guest, len, "/System/Library/Caches", 22)) return false;
     return true;
   }
@@ -291,6 +291,21 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
     if (have_st) *have_st = false;
+    // Darwin names a PTY slave /dev/ttysNNN; the host's is /dev/pts/N.
+    // (The master, /dev/ptmx, and a slave named /dev/pts/N already pass
+    // through unchanged.) The guest name stays /dev/ttysNNN.
+    if (strncmp(out, "/dev/ttys", 9) == 0 && out[9]) {
+      unsigned ptn = 0;
+      bool digits = true;
+      for (const char* p = out + 9; *p; ++p) {
+        if (*p < '0' || *p > '9' || ptn > 1000000u) { digits = false; break; }
+        ptn = ptn * 10 + static_cast<unsigned>(*p - '0');
+      }
+      if (digits) {
+        snprintf(host_out, kMax, "/dev/pts/%u", ptn);
+        return 0;
+      }
+    }
     memcpy(host_out, out, olen + 1);
     return 0;
   }

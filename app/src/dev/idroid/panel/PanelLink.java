@@ -3,6 +3,7 @@
 package dev.idroid.panel;
 
 import android.os.Process;
+import android.os.SystemClock;
 
 import java.io.DataInputStream;
 import java.io.File;
@@ -70,6 +71,7 @@ final class PanelLink {
     private volatile int displayQuarterTurns;
     private final Object queueLock = new Object();
     private final PanelOutbox outbox = new PanelOutbox();
+    private long macTextUntil;
     private volatile boolean running = true;
     private boolean started;
     private File path;
@@ -229,6 +231,36 @@ final class PanelLink {
 
     void tapReturn() {
         keyPair(PAGE_KEYBOARD, USAGE_RETURN, true, USAGE_RETURN, false);
+    }
+
+    /** A complete IME commit or nothing. Never split the chord for a code point. */
+    boolean macText(String text) {
+        // CRLF is one line break. Check the queue limit after normalizing it.
+        if (text.length() > 512 || !MacKeyMap.canTypeText(text)) return false;
+        text = text.replace("\r\n", "\n");
+        synchronized (queueLock) {
+            if (!running || socket == null) return false;
+            if (text.length() > 256 - outbox.textPending()) return false;
+            for (int i = 0; i < text.length(); i++) {
+                int[] keys = MacKeyMap.textKeys(text.charAt(i));
+                ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
+                for (int k : keys)
+                    packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+                outbox.enqueueText(packet.array(), keys[0] == MacKeyMap.HID_LALT);
+            }
+            queueLock.notify();
+            return true;
+        }
+    }
+
+    boolean macTextBusy() {
+        synchronized (queueLock) {
+            return outbox.textPending() != 0 || SystemClock.uptimeMillis() < macTextUntil;
+        }
+    }
+
+    void cancelMacText() {
+        synchronized (queueLock) { outbox.cancelText(); }
     }
 
     /** The ring/silent switch's position: at ring, or at silent. Each new server is told it. */
@@ -399,8 +431,12 @@ final class PanelLink {
         } catch (SecurityException | IllegalArgumentException ignored) {
         }
         byte[] batch = new byte[1024];
+        long lastInput = 0;
+        PanelOutbox.Text previous = PanelOutbox.Text.NONE;
         while (true) {
             int len;
+            boolean input;
+            PanelOutbox.Text text;
             HostSocket s;
             synchronized (queueLock) {
                 while (running && (socket == null || outbox.isEmpty())) {
@@ -415,16 +451,38 @@ final class PanelLink {
                     if (!running) return;
                     continue;
                 }
+                // Wait before dequeue so focus loss can still cancel the text.
+                input = outbox.hasInput();
+                text = outbox.nextText();
+                int gap = text.delayFrom(previous);
+                if (input && gap != 0) {
+                    long delay = lastInput + gap - SystemClock.uptimeMillis();
+                    if (delay > 0) {
+                        try { queueLock.wait(delay); }
+                        catch (InterruptedException e) { return; }
+                        continue;
+                    }
+                }
                 len = outbox.drainBatch(batch);
+                // Don't switch the layout back while the final chord is in flight.
+                if (text != PanelOutbox.Text.NONE) macTextUntil = Long.MAX_VALUE;
             }
             if (len == 0) continue;
             try {
                 OutputStream out = s.getOutputStream();
                 out.write(batch, 0, len);
                 out.flush();
+                if (input) {
+                    previous = text;
+                    lastInput = SystemClock.uptimeMillis();
+                }
             } catch (IOException e) {
                 if (!running) return;
                 // The reader notices the broken connection and reconnects.
+            } finally {
+                if (text != PanelOutbox.Text.NONE) {
+                    synchronized (queueLock) { macTextUntil = SystemClock.uptimeMillis() + 240; }
+                }
             }
         }
     }

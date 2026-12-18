@@ -87,7 +87,7 @@ public final class SettingsActivity extends Activity {
     private android.content.SharedPreferences panelPrefs;
     private final android.content.SharedPreferences.OnSharedPreferenceChangeListener panelPrefListener =
             (prefs, key) -> {
-                if (PanelView.MAC_TRACKPAD.equals(key)) refreshMacTouchIfVisible();
+                if (MacTouchMode.changed(key)) refreshMacTouchIfVisible();
                 // The iPad's Panel zoom can change from the panel's own zoom button: keep the
                 // switch and its explanation in step while Settings is open.
                 if (PanelView.PAD_ZOOM.equals(key) && page == Page.CONTROLS) render();  // the switch follows the panel's zoom button
@@ -113,8 +113,7 @@ public final class SettingsActivity extends Activity {
     private void refreshMacTouchIfVisible() {
         if (isFinishing() || isDestroyed() || Device.current(this) != Device.MAC) return;
         if (page == Page.CONTROLS && macTouchDetail != null) {
-            boolean trackpad = getSharedPreferences("panel", MODE_PRIVATE).getBoolean(PanelView.MAC_TRACKPAD, false);
-            macTouchDetail.setText(trackpad ? R.string.settings_mac_trackpad : R.string.settings_mac_touchscreen);
+            macTouchDetail.setText(MacTouchMode.get(getSharedPreferences("panel", MODE_PRIVATE)).label);
         }
     }
 
@@ -466,7 +465,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         switch (p) {
             case CONTROLS: return current != Device.WATCH;
-            case APPS: return current.ios();
+            case APPS: return current.ios() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
@@ -1041,7 +1040,7 @@ public final class SettingsActivity extends Activity {
             }
             if (current == Device.MAC) {
                 indexSetting(R.string.settings_mac_touch,
-                        "trackpad touch input mac 触控板 触屏 鼠标", Page.CONTROLS,
+                        "trackpad touch mouse input mac 触控板 触屏 鼠标", Page.CONTROLS,
                         R.drawable.ic_ui_home_controls, purple);
                 indexSetting(R.string.settings_mac_keyboard_button,
                         "keyboard ime input modifier 键盘 输入法 按键", Page.CONTROLS,
@@ -1053,7 +1052,14 @@ public final class SettingsActivity extends Activity {
         }
 
         // APPS
-        if (available(Page.APPS)) {
+        if (current == Device.MAC) {
+            indexSetting(R.string.mac_dmg,
+                    "mac dmg disk image extract apps hfs apfs 安装 应用 解包 提取 磁盘映像", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+            indexSetting(R.string.files_mac_downloads,
+                    "mac downloads files finder 文件 下载 访达 传输", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+        } else if (available(Page.APPS)) {
             indexSetting(R.string.ipa_pick,
                     "ipa tipa install package 安装 应用 包", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
@@ -1552,19 +1558,9 @@ public final class SettingsActivity extends Activity {
         }
         if (current == Device.MAC) {
             android.content.SharedPreferences prefs = getSharedPreferences("panel", MODE_PRIVATE);
-            String label = getString(R.string.settings_mac_touch);
-            String[] modes = {getString(R.string.settings_mac_touchscreen), getString(R.string.settings_mac_trackpad)};
             LinearLayout input = group(null);
-            macTouchDetail = row(input, label,
-                    modes[prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0], v -> {
-                        int currentSelected = prefs.getBoolean(PanelView.MAC_TRACKPAD, false) ? 1 : 0;
-                        ui.choose(label, modes, currentSelected, which -> {
-                            boolean wantTrackpad = which == 1;
-                            if (wantTrackpad == prefs.getBoolean(PanelView.MAC_TRACKPAD, false)) return;
-                            prefs.edit().putBoolean(PanelView.MAC_TRACKPAD, wantTrackpad).apply();
-                            render();
-                        });
-                    });
+            macTouchDetail = row(input, getString(R.string.settings_mac_touch),
+                    getString(MacTouchMode.get(prefs).label), v -> MacTouchMode.choose(ui, prefs));
             boolean kbButton = prefs.getBoolean(MacControls.PREF_KEYBOARD_BUTTON, true);
             ui.switchRow(input, getString(R.string.settings_mac_keyboard_button),
                     getString(R.string.settings_mac_keyboard_button_detail), kbButton,
@@ -1573,7 +1569,8 @@ public final class SettingsActivity extends Activity {
             ui.switchRow(input, getString(R.string.settings_mac_top_handle),
                     getString(R.string.settings_mac_top_handle_detail), topHandle,
                     (button, checked) -> prefs.edit().putBoolean(MacControls.PREF_TOP_HANDLE, checked).apply());
-            ui.footer(input, getString(R.string.settings_mac_touch_external));
+            ui.footer(input, getString(R.string.settings_mac_mouse_detail) + "\n" +
+                    getString(R.string.settings_mac_touch_external));
         }
     }
 
@@ -1581,6 +1578,13 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_apps);
         Device current = Device.current(this);
         LinearLayout g = group(null);
+        if (current == Device.MAC) {
+            row(g, getString(R.string.mac_dmg), getString(R.string.mac_dmg_detail),
+                    v -> MacApps.choose(this));
+            row(g, getString(R.string.files_mac_downloads), getString(R.string.mac_downloads_detail),
+                    v -> MacApps.downloads(this));
+            return;
+        }
         row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                 v -> InstallActivity.pick(this));
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
@@ -2114,8 +2118,8 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+        if (Installer.busy()) {  // Deletion would wait for the installer worker.
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         java.util.List<Device> installed = new java.util.ArrayList<>();
@@ -2141,8 +2145,8 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
-                    if (Installer.busy()) {  // an IPA came while the dialog was open
-                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                    if (Installer.busy()) {  // Work started while the dialog was open.
+                        android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     deleting = true;
@@ -2833,7 +2837,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (Installer.busy()) {
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (Setup.needed(this)) {

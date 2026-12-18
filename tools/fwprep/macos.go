@@ -564,6 +564,9 @@ var macCoreDaemons = map[string]bool{
 // KeepAlive/LaunchEvents, and launchd spawns them on demand through MachServices.
 // Keep airportd on demand too. Even with only Ethernet, reopening Wi-Fi in System
 // Settings waits synchronously for CoreWLAN's isNetworkServiceEnabled reply.
+// Keep softwareupdated on demand as well. With only mobile.softwareupdated,
+// Safari repeatedly fails to connect to com.apple.softwareupdated and logs
+// each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
@@ -575,7 +578,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.osanalytics.osanalyticshelper":    true,
 	"com.apple.systemstats.daily":                true,
 	"com.apple.systemstats.analysis":             true,
-	"com.apple.softwareupdated":                  true,
 	"com.apple.mobileassetd":                     true,
 	"com.apple.wifid":                            true,
 	"com.apple.wifiFirmwareLoader":               true,
@@ -651,13 +653,17 @@ var macDisabledDaemons = map[string]bool{
 // stripped so it only spawns on demand via MachServices instead of launching ~180 idle cloud
 // and AI agents at login.
 var macCoreAgents = map[string]bool{
-	"com.apple.Dock":                                       true,
-	"com.apple.Dock.agent":                                 true,
-	"com.apple.Finder":                                     true,
-	"com.apple.WindowManager":                              true,
-	"com.apple.WindowManager.agent":                        true,
-	"com.apple.SystemUIServer":                             true,
-	"com.apple.SystemUIServer.agent":                       true,
+	"com.apple.Dock":                 true,
+	"com.apple.Dock.agent":           true,
+	"com.apple.Finder":               true,
+	"com.apple.WindowManager":        true,
+	"com.apple.WindowManager.agent":  true,
+	"com.apple.SystemUIServer":       true,
+	"com.apple.SystemUIServer.agent": true,
+	// macOS 27 moved the menu bar's status-item host (including third-party
+	// NSStatusItem scenes) into MenuBarAgent.  Its LaunchAgent is conditional on
+	// MenuBarQFA, which enableMacMenuBarHost keeps enabled.
+	"com.apple.MenuBarAgent":                               true,
 	"com.apple.controlcenter":                              true,
 	"com.apple.controlcenter.PreloginSystemBannerRenderer": true,
 	"com.apple.notificationcenterui":                       true,
@@ -693,6 +699,11 @@ var macCoreAgents = map[string]bool{
 // com.apple.chronod is deliberately absent: it is required by WidgetKit and lives in
 // macCoreAgents above.
 var macDisabledAgents = map[string]bool{
+	// On macOS 27.2.1, siriactionsd exits with status 1 during WFSandboxEnter
+	// before it can serve VoiceShortcuts. Publishing the on-demand endpoint
+	// makes launchd retry every 10 s and AppKit wait 3 s for Services on a
+	// Finder reveal. Keep this Mac-only until its sandbox is supported.
+	"com.apple.siriactionsd":                                 true,
 	"dev.idroid.macos.desktop":                               true,
 	"com.apple.Siri":                                         true,
 	"com.apple.Siri.agent":                                   true,
@@ -790,7 +801,22 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-8\n"
+const macLaunchdPruneVersion = "mac-11\n"
+
+// enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
+// feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
+// out, the right-side menu bar falls back to a partially working host, and third-party
+// AppKit NSStatusItem scenes never appear.  New roots are seeded in prepareMacOSData;
+// existing roots get the same state when the prune version advances.
+func enableMacMenuBarHost(root string) error {
+	dir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return writeXMLPlist(filepath.Join(dir, "MenuBar.plist"), map[string]any{
+		"MenuBarQFA": map[string]any{"Enabled": true},
+	})
+}
 
 // applyMacLaunchdPruning prunes System launchd jobs, removes legacy desktop backdrop
 // helper artifacts on upgrade, and writes the prune version stamp only once all writes succeed.
@@ -798,6 +824,9 @@ func applyMacLaunchdPruning(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
+	if err := enableMacMenuBarHost(root); err != nil {
+		return err
+	}
 	if err := pruneMacLaunchd(root); err != nil {
 		return err
 	}
@@ -961,11 +990,44 @@ func refreshMacLaunchd(root string) error {
 	return applyMacLaunchdPruning(root)
 }
 
-// ensureMacDNSJob registers dev.idroid.dns in macOS's launchd cache and LaunchDaemons
-// directory when /usr/libexec/idroid-dns is installed, taking com.apple.dnssd.service
-// over from mDNSResponder (mirroring ownJobs on iOS). Removing the binary restores
-// mDNSResponder's service cleanly.
-func ensureMacDNSJob(root string) error {
+const macInputJobKey = "/System/Library/LaunchAgents/dev.idroid.mac-input.plist"
+const macInputProgram = "/usr/libexec/idroid-mac-input"
+
+// The input source belongs to the logged-in user. Keep the on-disk agent and
+// launchd's cached job in sync, including after re-pruning from .orig.
+func syncMacInputJob(path string, jobs map[string]any, installed bool) (bool, error) {
+	if !installed {
+		_, changed := jobs[macInputJobKey]
+		delete(jobs, macInputJobKey)
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return false, err
+		}
+		return changed, nil
+	}
+	job := map[string]any{
+		"Label":                  "dev.idroid.mac-input",
+		"ProgramArguments":       []any{macInputProgram},
+		"LimitLoadToSessionType": "Aqua",
+		"RunAtLoad":              true,
+	}
+	b, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		return false, err
+	}
+	if prev, err := os.ReadFile(path); err != nil || !bytes.Equal(prev, b) {
+		if err := writeFileAtomicMode(path, b, 0o444); err != nil {
+			return false, err
+		}
+	}
+	changed := !reflect.DeepEqual(jobs[macInputJobKey], job)
+	jobs[macInputJobKey] = job
+	return changed, nil
+}
+
+// Register the Mac binaries installed by GuestFiles in one pass over launchd's
+// cache. dev.idroid.dns takes com.apple.dnssd.service over from mDNSResponder
+// while installed. The input agent is independent of the DNS service.
+func ensureMacGuestJobs(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
@@ -981,6 +1043,15 @@ func ensureMacDNSJob(root string) error {
 	if plistErr != nil && !os.IsNotExist(plistErr) {
 		return plistErr
 	}
+	inputPath := filepath.Join(root, macInputJobKey)
+	input, inputErr := os.Lstat(filepath.Join(root, macInputProgram))
+	if inputErr != nil && !os.IsNotExist(inputErr) {
+		return inputErr
+	}
+	_, agentErr := os.Lstat(inputPath)
+	if agentErr != nil && !os.IsNotExist(agentErr) {
+		return agentErr
+	}
 	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
 	raw, err := os.ReadFile(cachePath)
 	if err != nil {
@@ -989,9 +1060,9 @@ func ensureMacDNSJob(root string) error {
 		}
 		return err
 	}
-	// Fast path: when neither the binary nor its daemon plist exists and launchd.plist
-	// does not reference dev.idroid.dns, leave launchd.plist untouched.
-	if os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
+	// Older installations without either helper need no decoding or rewriting.
+	hasInput := inputErr == nil || agentErr == nil || bytes.Contains(raw, []byte(macInputJobKey))
+	if !hasInput && os.IsNotExist(binErr) && os.IsNotExist(plistErr) && !bytes.Contains(raw, []byte(dnsJobKey)) {
 		return nil
 	}
 	var doc map[string]any
@@ -1002,15 +1073,19 @@ func ensureMacDNSJob(root string) error {
 	if lds == nil {
 		return nil
 	}
-	mdns, _ := lds[mdnsJobKey].(map[string]any)
-	services, _ := mdns["MachServices"].(map[string]any)
-	if services == nil {
-		return nil
+	inputChanged := false
+	if hasInput {
+		inputChanged, err = syncMacInputJob(inputPath, lds, inputErr == nil && input.Mode().IsRegular())
+		if err != nil {
+			return err
+		}
 	}
 
+	mdns, _ := lds[mdnsJobKey].(map[string]any)
+	services, _ := mdns["MachServices"].(map[string]any)
 	changed := false
 	installed := false
-	if binErr == nil {
+	if services != nil && binErr == nil {
 		installed = true
 		job := map[string]any{
 			"Label":            "dev.idroid.dns",
@@ -1025,14 +1100,14 @@ func ensureMacDNSJob(root string) error {
 			lds[dnsJobKey] = job
 			changed = true
 		}
-	} else {
+	} else if services != nil {
 		if lds[dnsJobKey] != nil || services[service] == nil || plistErr == nil {
 			delete(lds, dnsJobKey)
 			services[service] = true
 			changed = true
 		}
 	}
-	if !changed {
+	if !changed && !inputChanged {
 		return nil
 	}
 	pruneMacSystemLibraryTreeState(doc)
@@ -1044,6 +1119,9 @@ func ensureMacDNSJob(root string) error {
 		return err
 	}
 	_ = os.Chmod(cachePath, 0o444)
+	if !changed {
+		return nil
+	}
 
 	ldDir := filepath.Join(root, "System/Library/LaunchDaemons")
 	if info, err := os.Stat(ldDir); err == nil && info.IsDir() {
@@ -1796,6 +1874,39 @@ func refreshMacDefaultWallpaper(root string) error {
 	return applyMacDefaultWallpaper(root)
 }
 
+// The Apps launcher asks Spotlight to show its application browser. This
+// release disables the Spotlight agent when Campo is enabled, but we prune
+// com.apple.campo. Keep the other feature flags and existing Dock layout.
+func enableMacApps(root string) error {
+	path := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	flags := map[string]any{}
+	raw, err := os.ReadFile(path)
+	if err == nil {
+		if _, err := plist.Unmarshal(raw, &flags); err != nil {
+			return err
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	campo, _ := flags["Campo"].(map[string]any)
+	if campo == nil {
+		campo = map[string]any{}
+	}
+	if campo["Enabled"] == false {
+		return nil
+	}
+	campo["Enabled"] = false
+	flags["Campo"] = campo
+	data, err := plist.Marshal(flags, plist.XMLFormat)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data)
+}
+
 // ensureMacFramebufferPrefs sets hardware cursor + 8-bit BGRA framebuffer keys without
 // discarding unrelated preferences already present in each dictionary.
 func ensureMacFramebufferPrefs(root string) error {
@@ -2169,7 +2280,11 @@ func prepareMacOSData(root string) error {
 		return err
 	}
 
+	if err := enableMacApps(root); err != nil {
+		return err
+	}
 	dockApps := [][2]string{
+		{"Apps", "file:///System/Applications/Apps.app"},
 		{"Safari", "file:///Applications/Safari.app"},
 		{"Terminal", "file:///System/Applications/Utilities/Terminal.app"},
 		{"TextEdit", "file:///System/Applications/TextEdit.app"},
@@ -2222,11 +2337,6 @@ func prepareMacOSData(root string) error {
 	}
 
 	ffDir := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain")
-	if err := writeXMLPlist(filepath.Join(ffDir, "MenuBar.plist"), map[string]any{
-		"MenuBarQFA": map[string]any{"Enabled": false},
-	}); err != nil {
-		return err
-	}
 	if err := writeXMLPlist(filepath.Join(ffDir, "IconServices.plist"), map[string]any{
 		"EnhancedGlass":           map[string]any{"Enabled": false},
 		"debug_placeholder_icons": map[string]any{"Enabled": false},

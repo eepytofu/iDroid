@@ -100,7 +100,6 @@ constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
-constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
@@ -1163,7 +1162,8 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
-  add_credential_manager();
+  // The iOS passcode model has no macOS prelogin context for SecurityAgent.
+  if (!identity::mac()) add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
   add_network_stack();
@@ -2082,6 +2082,7 @@ void swap_end(Swap swap) {
   release_swaps(dropped);
 }
 
+extern std::mutex g_hid_lock;  // (input, below)
 }  // namespace
 
 uint64_t g_cursor_hash = 0;
@@ -2172,6 +2173,9 @@ void reset_after_fork() {
   g_cursor_hash_h = 0;
   // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
   new (&g_composer) Composer();
+  // Held, perhaps, by the parent's panel link and button threads, which are not here.
+  new (&g_front.lock) std::mutex();
+  new (&g_hid_lock) std::mutex();
 }
 
 namespace {
@@ -2224,12 +2228,16 @@ struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
-  bool moved, two_finger, dragging;
+  bool moved, two_finger, tap_drag, dragging, scrolling;
   int source;
-  float start_x, start_y, last_x[2], last_y[2];
+  float start_x[2], start_y[2], last_x[2], last_y[2];
+  uint32_t pending_finger;
+  uint64_t sample_ns;
+  bool pending;
+  double scroll_x, scroll_y;
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
-constexpr uint32_t kPointerButtonCount = 3;  // IDPT: left, right, middle
+constexpr uint32_t kPointerButtonCount = 5;  // IDPT: left, right, middle, back, forward
 constexpr uint32_t kPointerButtonMask = (1u << kPointerButtonCount) - 1;
 struct PointerButtons { int source; uint32_t mask; };
 std::vector<PointerButtons> g_pointer_buttons;  // only connections holding physical buttons
@@ -2602,13 +2610,13 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
+void wheel_from_host(HidService& d, float dy, float dx, uint64_t time_ns = 0) {
   if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
+  q.h.timestamp = mach_time_of(d.input_time, time_ns);
   q.h.sender = g_nodes[d.node].id;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -2985,18 +2993,30 @@ void input_from_host(const hostlink::Input& in) {
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
       const uint64_t when = in.time_ns ? in.time_ns : now_ns();
+      auto finish_sample = [&] {
+        g_trackpad.pending = false;
+        const double sx = g_trackpad.scroll_x, sy = g_trackpad.scroll_y;
+        const double slop = g_trackpad.scrolling ? 0.5 : 4.0;
+        if (sx * sx + sy * sy <= slop * slop) return;
+        g_trackpad.moved = g_trackpad.scrolling = true;
+        // One Mac wheel unit moves a WebKit document by 40 points.
+        constexpr double kWheelPerPixel = -1.0 / 40.0;
+        wheel_from_host(*p, static_cast<float>(sy * kWheelPerPixel),
+                        static_cast<float>(sx * kWheelPerPixel), g_trackpad.sample_ns);
+        g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
+      };
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
-                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          // The first contact of a scroll can look like the second tap of
+          // a drag. Wait for motion before pressing the primary button.
+          g_trackpad.tap_drag = fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                                when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL;
           g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
-          g_trackpad.dragging = drag;
-          g_trackpad.start_x = cx;
-          g_trackpad.start_y = cy;
-          if (drag) pointer_from_host(*p, 0.0, 0.0, in.time_ns);
+          g_trackpad.dragging = false;
+          g_trackpad.pending = false;
         } else if (g_trackpad.source != in.source) {
           return;
         } else {
@@ -3005,7 +3025,11 @@ void input_from_host(const hostlink::Input& in) {
             pointer_from_host(*p, 0.0, 0.0, in.time_ns);
           }
           g_trackpad.two_finger = true;
+          g_trackpad.scrolling = false;
+          g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
         }
+        g_trackpad.start_x[fi] = cx;
+        g_trackpad.start_y[fi] = cy;
         g_trackpad.down[fi] = true;
         g_trackpad.last_x[fi] = cx;
         g_trackpad.last_y[fi] = cy;
@@ -3018,29 +3042,57 @@ void input_from_host(const hostlink::Input& in) {
         g_trackpad.last_y[fi] = cy;
         double dx = 0.0, dy = 0.0;
         rotate_delta(raw_dx, raw_dy, &dx, &dy);
-        if (fi == 0) {
-          const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
-          const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+        if (g_trackpad.two_finger) {
+          if (!g_trackpad.down[1 - fi]) return;
+          // Opposing fingers can move far without moving their midpoint.
+          // Suppress tap-to-click independently of the scroll threshold.
+          const double tx = (cx - g_trackpad.start_x[fi]) * kPanelWidth;
+          const double ty = (cy - g_trackpad.start_y[fi]) * kPanelHeight;
+          if (tx * tx + ty * ty > 8 * 8) g_trackpad.moved = true;
+
+          // PanelView gives both contacts in a sample the same timestamp.
+          // Decide on the combined movement, also accepting a client that
+          // sends only the changed contact (flush at next sample or lift).
+          if (g_trackpad.pending && (g_trackpad.sample_ns != in.time_ns || g_trackpad.pending_finger == fi))
+            finish_sample();
+          g_trackpad.scroll_x += dx * 0.5;
+          g_trackpad.scroll_y += dy * 0.5;
+          if (g_trackpad.pending) {
+            finish_sample();
+          } else {
+            g_trackpad.pending = true;
+            g_trackpad.pending_finger = fi;
+            g_trackpad.sample_ns = in.time_ns;
+            // Without IDTM each contact is a separate arrival.
+            if (!in.time_ns) finish_sample();
+          }
+          return;
+        }
+        if (fi == 0 && !g_trackpad.moved) {
+          const double tx = static_cast<double>(cx - g_trackpad.start_x[fi]) * kPanelWidth;
+          const double ty = static_cast<double>(cy - g_trackpad.start_y[fi]) * kPanelHeight;
+          if (tx * tx + ty * ty <= 64.0) {
+            if (g_trackpad.tap_drag) return;
+          } else {
+            // Start a tap-and-drag at the click, including the withheld motion.
+            if (g_trackpad.tap_drag) rotate_delta(tx, ty, &dx, &dy);
             // A title bar can consume tap-and-drag as a double click. Start a
             // single press only when a stationary hold turns into motion.
-            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
-                when - g_trackpad.down_ns >= 350'000'000ULL) {
+            if (g_trackpad.tap_drag ||
+                (when >= g_trackpad.down_ns && when - g_trackpad.down_ns >= 350'000'000ULL)) {
               g_trackpad.dragging = true;
               pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             }
             g_trackpad.moved = true;
           }
         }
-        if (g_trackpad.two_finger) {
-          if (fi == 0 && std::abs(dy) > 0.5) {
-            g_trackpad.moved = true;
-            wheel_from_host(*p, static_cast<float>(dy * 0.12));
-          }
-        } else if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
+        if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
           pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
       } else {  // finger up / cancel
+        if (g_trackpad.pending && in.b == 2) finish_sample();
+        g_trackpad.pending = false;
+        if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
         g_trackpad.down[fi] = false;
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
           const bool tap = (in.b == 2 && !g_trackpad.moved);
@@ -4176,31 +4228,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
         // from boot on (what waits for "first unlock" goes ahead).
         oscal[0] = 2 | 4;
-      } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
-        // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-        // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-        // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-        // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-        // that only unwraps as the class it was wrapped for.
-        uint32_t env[2] = {kWrappedKeyMagic, scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0};
-        if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = static_cast<uint32_t>(8 + inband.size());
-        obytes.resize(inband_out);
-        memcpy(obytes.data(), env, 8);
-        memcpy(obytes.data() + 8, inband.data(), inband.size());
-        if (scalar_out >= 1) oscal[0] = env[1];
+      } else if (cls == "AppleKeyStore" && selector == 10) {
+        // aks_wrap_key(handle, class, [flags]; inband=key) -> wrapped key, class.
+        const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
+        const uint32_t cls_id = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        std::vector<uint8_t> wrapped;
+        const int32_t r = aks::wrap_key(handle, cls_id,
+                                        reinterpret_cast<const uint8_t*>(inband.data()),
+                                        inband.size(), wrapped);
+        if (r) { out.ret = r; return true; }
+        if (inband_out < wrapped.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(wrapped.size());
+        obytes.assign(wrapped.begin(), wrapped.end());
+        if (scalar_out >= 1) oscal[0] = cls_id;
       } else if (cls == "AppleKeyStore" && selector == 11) {
-        // aks_unwrap_key(wrapped, class, handle) -> key
-        uint32_t env[2] = {};
-        if (inband.size() >= 8) memcpy(env, inband.data(), 8);
-        uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
-        if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
-            inband_out < inband.size() - 8) {
-          out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
-          return true;
-        }
-        inband_out = static_cast<uint32_t>(inband.size() - 8);
-        obytes.assign(inband.begin() + 8, inband.end());
+        // aks_unwrap_key(handle, class; inband=wrapped) -> key
+        const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
+        const uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        std::vector<uint8_t> plain;
+        const int32_t r = aks::unwrap_key(handle, cls_wanted,
+                                          reinterpret_cast<const uint8_t*>(inband.data()),
+                                          inband.size(), plain);
+        if (r) { out.ret = r; return true; }
+        if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(plain.size());
+        obytes.assign(plain.begin(), plain.end());
+        aks::crypto::secure_zero(plain.data(), plain.size());
       } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
         // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
         // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
