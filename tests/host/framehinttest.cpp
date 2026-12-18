@@ -1452,6 +1452,18 @@ void test_reporter_handoff_with_vgpu_ticks() {
     check(fake.sets == 2 && fake.closes == 0 && fake.reports.size() == 9,
           "refused reporter handoff with tick tracking does not retry every scan");
 
+    // Continuous activity below the 3-slot cutoff must not retry the refused handoff or
+    // trigger live TID rescans every refresh.
+    const int scans_before = fake.scans;
+    for (int i = 0; i < 3; ++i) {
+      ticks[201] += 10;
+      ticks[200] += 2;
+      second(hint);
+      second(hint);
+    }
+    check(fake.sets == 2 && fake.closes == 0 && fake.scans == scans_before + 3,
+          "continuous vGPU activity below the cap does not retry a refused reporter handoff");
+
     fake.refuse_above = 3;
     ticks[200] += 10;
     second(hint);
@@ -1481,6 +1493,15 @@ void test_reporter_handoff_with_vgpu_ticks() {
     for (int i = 0; i < 4; ++i) second(hint);
     check(fake.closes == 0 && fake.made.size() == 2,
           "without setThreads, an unheld reporter does not churn the session when vGPU ticks are idle");
+
+    for (int i = 0; i < 2; ++i) {
+      ticks[200] += 10;
+      ticks[201] += 2;
+      second(hint);
+      second(hint);
+    }
+    check(fake.closes == 0 && fake.made.size() == 2,
+          "without setThreads, activity below the cap does not recreate the session for an unheld reporter");
 
     ticks[201] += 10;
     second(hint);

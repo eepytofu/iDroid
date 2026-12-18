@@ -582,8 +582,7 @@ class FrameHint {
   // foreground control/ring0 and lane threads, then freshly arrived 0-tick control/ring0 and
   // lane threads, then held idle support/display-reader/driver-event and queue workers, and
   // finally remaining unheld idle threads by role and TID.
-  std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified,
-                                 bool promote_self = true) const {
+  std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
     struct VgpuCandidate {
       int32_t tid;
       VgpuRole role;
@@ -595,10 +594,7 @@ class FrameHint {
     std::vector<int32_t> chosen;
     for (const ClassifiedThread& entry : classified) {
       if (entry.is_self) {
-        if (promote_self)
-          chosen.push_back(entry.tid);
-        else
-          fresh_host.push_back(entry.tid);
+        chosen.push_back(entry.tid);
         continue;
       }
       const bool held = std::binary_search(tids_.begin(), tids_.end(), entry.tid);
@@ -709,27 +705,34 @@ class FrameHint {
     if (same_tids) {
       // Keep an accepted smaller cap while TIDs stand; rotate on a new reporter handoff
       // (including equal-sized handoffs after a worker rename) or when active kVgpu overtakes idle.
+      std::vector<int32_t> promoted_vgpu;
       if (reporter_handoff) {
         if (eligible.size() < tids_.size()) return;
       } else {
         if (eligible.size() <= tids_.size()) return;
-        const bool vgpu_promoted =
-            std::any_of(classified.begin(), classified.end(), [&](const ClassifiedThread& e) {
-              if (e.kind != ThreadKind::kVgpu ||
-                  std::binary_search(tids_.begin(), tids_.end(), e.tid))
-                return false;
-              return e.tick_delta >= kPromoteTickDelta ||
-                     (e.fresh_vgpu && (e.role == VgpuRole::kControl || e.role == VgpuRole::kLane));
-            });
-        if (!vgpu_promoted) return;
+        for (const ClassifiedThread& e : classified) {
+          if (e.kind != ThreadKind::kVgpu || std::binary_search(tids_.begin(), tids_.end(), e.tid))
+            continue;
+          if (e.tick_delta >= kPromoteTickDelta ||
+              (e.fresh_vgpu && (e.role == VgpuRole::kControl || e.role == VgpuRole::kLane)))
+            promoted_vgpu.push_back(e.tid);
+        }
+        if (promoted_vgpu.empty()) return;
       }
-      const bool promote_self = reporter_handoff || std::binary_search(tids_.begin(), tids_.end(), self);
-      ranked = preferred(classified, promote_self);
+      ranked = preferred(classified);
       n = std::min(tids_.size(), ranked.size());
-      if (matches_current_session({ranked.begin(), ranked.begin() + n})) return;
-      if (!promote_self) {
-        ranked = preferred(classified, true);
-        n = std::min(tids_.size(), ranked.size());
+      if (reporter_handoff) {
+        if (matches_current_session({ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(n)}))
+          return;
+      } else {
+        // Only rotate if an independently promoted kVgpu worker actually enters the final capped
+        // selection; otherwise activity below the cutoff would keep retrying a refused handoff.
+        std::sort(promoted_vgpu.begin(), promoted_vgpu.end());
+        const bool enters_cap = std::any_of(
+            ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(n), [&](int32_t tid) {
+              return std::binary_search(promoted_vgpu.begin(), promoted_vgpu.end(), tid);
+            });
+        if (!enters_cap) return;
       }
     } else if (session_ && eligible.size() > kMaxSessionThreads && tids_.size() == kMaxSessionThreads) {
       // Skip a Binder update or API 33 rebuild when only workers outside the cap changed.
