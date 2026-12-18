@@ -22,7 +22,8 @@ if [ "${IDROID_PREPARE:-}" != skip ]; then
 fi
 failed=0
 for t in $TESTS; do
-  if IDROID_PREPARE=skip scripts/run.sh /usr/local/bin/$t 2>&1 | grep -q '^done$'; then
+  if guest_out=$(IDROID_PREPARE=skip scripts/run.sh "/usr/local/bin/$t" 2>&1) &&
+     printf '%s\n' "$guest_out" | grep -q '^done$'; then
     echo "ok      $t"
   else
     echo "FAILED  $t"

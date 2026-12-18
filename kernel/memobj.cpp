@@ -309,11 +309,13 @@ void free_entry(int i) {
   g->used--;
 }
 
-bool scan_mapped_entries(bool (&mapped)[kEntries]) {
+bool scan_mapped_entries(bool (&cand)[kEntries], size_t remaining) {
+  // Preserve the existing full scan for an initially empty snapshot.
+  const bool scan_all = remaining == 0;
   int32_t pids[1024];
   int n = proc::host_pids(pids, 1024);
   bool complete = true;
-  for (int k = 0; k < n && complete; ++k) {
+  for (int k = 0; k < n && complete && (scan_all || remaining); ++k) {
     char p[64];
     path::format_proc_pid(p, sizeof p, pids[k], "/maps");
     int fd = open(p, O_RDONLY | O_CLOEXEC);
@@ -322,7 +324,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
       if (errno != ENOENT && errno != ESRCH) complete = false;
       continue;
     }
-    complete = mark_mapped_entries(mapped, [fd](char* buf, size_t n) { return read(fd, buf, n); });
+    complete = exclude_mapped_entries(cand, remaining, [fd](char* buf, size_t n) { return read(fd, buf, n); });
     close(fd);
   }
   return complete;
@@ -333,6 +335,7 @@ bool scan_mapped_entries(bool (&mapped)[kEntries]) {
 void collect_unlocked(uint64_t claim_token = 0) {
   bool cand[kEntries] = {};
   uint32_t cand_gen[kEntries] = {};
+  size_t remaining = 0;
   {
     shm::Hold h(g->lock);
     for (int i = 1; i < kEntries; ++i) {
@@ -340,11 +343,13 @@ void collect_unlocked(uint64_t claim_token = 0) {
           __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
         cand[i] = true;
         cand_gen[i] = g->entries[i].gen;
+        ++remaining;
       }
     }
   }
-  bool mapped[kEntries] = {};
-  const bool complete = scan_mapped_entries(mapped);
+  // Once every candidate has a mapping, no further scan can change what
+  // this pass can unlink.
+  const bool complete = scan_mapped_entries(cand, remaining);
   int freed = 0;
   int used = 0;
   {
@@ -360,7 +365,7 @@ void collect_unlocked(uint64_t claim_token = 0) {
       for (int i = 1; i < kEntries; ++i)
         if (cand[i] && g->entries[i].used && g->entries[i].gen == cand_gen[i] &&
             g->entries[i].backing == 0 &&
-            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0 && !mapped[i]) {
+            __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) <= 0) {
           free_entry(i);
           ++freed;
         }
@@ -556,9 +561,14 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
     return -1;
   }
   char p[path::kMax + 64];
-  mkdir(path::shm_dir(), 0777);
   file_of(idx, p, sizeof p);
-  int fd = open(p, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+  constexpr int kFlags = O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC;
+  int fd = open(p, kFlags, 0600);
+  if (fd < 0 && errno == ENOENT) {
+    // A peer may create the directory first. Let the single retry decide.
+    mkdir(path::shm_dir(), 0777);
+    fd = open(p, kFlags, 0600);
+  }
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(len)) != 0) {
     logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(errno));
     if (fd >= 0) close(fd);
@@ -1095,6 +1105,99 @@ void init() { ensure_table(); }
 
 namespace {
 
+// Point-queries an open `/proc/*/maps` fd via PROCMAP_QUERY for the first non-PROT_NONE VMA in
+// [glo, ghi) ending above `start`. Sets `*need_snapshot = true` if the VMA has sub-page boundaries
+// or immediately follows a sub-page-split VMA of the same file (so the caller falls through to
+// full-snapshot coalescing and returns order-independent guest-aligned regions).
+bool try_procmap_point(int fd, uint64_t start, uint64_t glo, uint64_t ghi, Region* out,
+                       bool* found, bool* need_snapshot) {
+  *found = false;
+  *need_snapshot = false;
+  if (!procmap_query_enabled().load(std::memory_order_relaxed)) return false;
+  uint64_t cur = start;
+  for (;;) {
+    struct procmap_query q{};
+    q.size = sizeof(q);
+    q.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+    q.query_addr = cur;
+    int r;
+    do {
+      r = ioctl(fd, PROCMAP_QUERY, &q);
+    } while (r < 0 && errno == EINTR);
+    if (r < 0) {
+      if (errno == ENOENT) return true;
+      if (errno == ENOTTY || errno == ENOSYS || errno == EOPNOTSUPP || errno == EINVAL ||
+          errno == EACCES || errno == EPERM) {
+        procmap_query_enabled().store(false, std::memory_order_relaxed);
+      }
+      return false;
+    }
+    if (q.vma_start >= ghi) return true;
+    const int prot = ((q.vma_flags & PROCMAP_QUERY_VMA_READABLE) ? PROT_READ : 0) |
+                     ((q.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) ? PROT_WRITE : 0) |
+                     ((q.vma_flags & PROCMAP_QUERY_VMA_EXECUTABLE) ? PROT_EXEC : 0);
+    if (prot == 0) {
+      if (q.vma_end <= cur) return true;
+      cur = q.vma_end;
+      continue;
+    }
+    const uint64_t clo = q.vma_start < glo ? glo : q.vma_start;
+    const uint64_t hi = q.vma_end;
+    const bool shared = (q.vma_flags & PROCMAP_QUERY_VMA_SHARED) != 0;
+    const uint64_t dev = (static_cast<uint64_t>(q.dev_major) << 32) | q.dev_minor;
+    const uint64_t inode = q.inode;
+    if (((clo | hi) & (vm::kPage - 1)) != 0) {
+      *need_snapshot = true;
+      return true;
+    }
+    // Check if an aligned private file VMA with offset >= 16 KiB continues a preceding
+    // sub-page-split VMA of the exact same file (file + anonymous tail + file remainder).
+    if (!shared && inode != 0 && q.vma_offset >= vm::kPage && clo >= glo + vm::kPage) {
+      struct procmap_query prev{};
+      prev.size = sizeof(prev);
+      prev.query_flags = PROCMAP_QUERY_COVERING_OR_NEXT_VMA;
+      prev.query_addr = clo - vm::kPage;
+      int pr;
+      do {
+        pr = ioctl(fd, PROCMAP_QUERY, &prev);
+      } while (pr < 0 && errno == EINTR);
+      if (pr == 0) {
+        const uint64_t pdev = (static_cast<uint64_t>(prev.dev_major) << 32) | prev.dev_minor;
+        if ((prev.vma_end & (vm::kPage - 1)) != 0 && prev.inode == inode && pdev == dev) {
+          *need_snapshot = true;
+          return true;
+        }
+      }
+    }
+    *out = {clo, hi, q.vma_offset, prot, shared, dev, inode};
+    *found = true;
+    return true;
+  }
+}
+
+bool read_maps_snapshot(int fd, uint64_t glo, uint64_t ghi, std::vector<Region>* regs) {
+  regs->clear();
+  MapsReader reader(0, glo, ghi);
+  char* chunk = maps_scratch().chunk;
+  constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
+  bool done = false;
+  while (!done) {
+    const ssize_t got = read(fd, chunk, kChunkCap);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      regs->clear();
+      return false;
+    }
+    if (got == 0) break;
+    done = reader.take_all(chunk, static_cast<size_t>(got),
+                           [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                             regs->push_back({lo, hi, off, prot, shared, reader.dev, reader.inode});
+                           });
+  }
+  coalesce_subpage_tails(*regs);
+  return true;
+}
+
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
 // reservation counts as unmapped). Uses Linux 6.11+ PROCMAP_QUERY for point probes so single
 // queries after mmap/mprotect do not serialize the whole /proc/self/maps, and falls back to
@@ -1129,47 +1232,19 @@ bool host_region(uint64_t at, Region* out) {
         snap.single_probes = 1;
       }
       if (snap.single_probes <= 4) {
-        bool found = false;
+        bool found = false, need_snapshot = false;
         const uint64_t start = at > glo ? at : glo;
-        if (try_procmap_query(
-                fd, start,
-                [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared, const char*) {
-                  if (lo >= ghi) return false;
-                  if (prot == 0) return true;
-                  const uint64_t clo = lo < glo ? glo : lo;
-                  *out = {clo, hi, off, logical_prot(clo, prot), shared};
-                  found = true;
-                  return false;
-                },
-                0, /*need_name=*/false)) {
+        if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
           close(fd);
+          if (found) out->prot = logical_prot(out->lo, out->prot);
           return found;
         }
       }
     }
-    snap.regs.clear();
-    MapsReader reader(0, glo, ghi);
-    char* chunk = maps_scratch().chunk;
-    constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
-    bool done = false;
-    bool read_err = false;
-    while (!done) {
-      const ssize_t got = read(fd, chunk, kChunkCap);
-      if (got < 0) {
-        if (errno == EINTR) continue;
-        read_err = true;
-        break;
-      }
-      if (got == 0) break;
-      done = reader.take_all(chunk, static_cast<size_t>(got),
-                             [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
-                               snap.regs.push_back({lo, hi, off, prot, shared});
-                             });
-    }
+    const bool ok = read_maps_snapshot(fd, glo, ghi, &snap.regs);
     close(fd);
-    if (read_err) {
+    if (!ok) {
       snap.gen = 0;
-      snap.regs.clear();
       return false;
     }
     snap.gen = gen;
@@ -1180,7 +1255,7 @@ bool host_region(uint64_t at, Region* out) {
   auto it = std::upper_bound(snap.regs.begin(), snap.regs.end(), at,
                              [](uint64_t addr, const Region& r) { return addr < r.hi; });
   if (it == snap.regs.end()) return false;
-  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared};
+  *out = {it->lo, it->hi, it->offset, logical_prot(it->lo, it->prot), it->shared, it->dev, it->inode};
   return true;
 }
 
@@ -1193,6 +1268,99 @@ bool noted_region(uint64_t at, Region* out) {
 }
 
 }  // namespace
+
+void coalesce_subpage_tails(std::vector<Region>& regs) {
+  if (regs.size() < 2) return;
+  size_t out = 0;
+  for (size_t i = 0; i < regs.size(); ++i) {
+    Region cur = regs[i];
+    if (!cur.shared && cur.inode != 0 && (cur.hi & (vm::kPage - 1)) != 0 && i + 1 < regs.size()) {
+      const uint64_t g_end = vm::round_up(cur.hi);
+      Region& tail = regs[i + 1];
+      if (!tail.shared && tail.inode == 0 && tail.lo == cur.hi && tail.offset == 0 &&
+          tail.prot == cur.prot && tail.hi >= g_end) {
+        cur.hi = g_end;
+        if (tail.hi == g_end) {
+          ++i;
+          // If the original private file mapping continued past the guest page (len > guest_end),
+          // rejoin its contiguous remainder only when it belongs to the exact same backing file
+          // and ends on a guest page boundary (so a separately mapped partial mapping of the same
+          // file keeps its own sub-page tail coalesced on the next iteration).
+          if (i + 1 < regs.size()) {
+            const Region& rest = regs[i + 1];
+            if (!rest.shared && rest.inode == cur.inode && rest.dev == cur.dev &&
+                rest.lo == cur.hi && rest.prot == cur.prot &&
+                (rest.hi & (vm::kPage - 1)) == 0 &&
+                rest.offset == cur.offset + (rest.lo - cur.lo)) {
+              cur.hi = rest.hi;
+              ++i;
+            }
+          }
+        } else {
+          // Linux merged an adjacent anonymous mapping (e.g. guard page at +16 KiB) with the
+          // sub-page tail: keep the guest page boundary between the file region and that mapping.
+          tail.lo = g_end;
+        }
+      }
+    }
+    regs[out++] = cur;
+  }
+  regs.resize(out);
+}
+
+bool region_from_maps_fd(int fd, uint64_t at, Region* out) {
+  const uint64_t glo = vm::kGuestLo;
+  const uint64_t ghi = vm::guest_hi();
+  const uint64_t start = at > glo ? at : glo;
+  bool found = false, need_snapshot = false;
+  if (try_procmap_point(fd, start, glo, ghi, out, &found, &need_snapshot) && !need_snapshot) {
+    return found;
+  }
+  // Streaming bounded fallback when PROCMAP_QUERY is unavailable or hits a sub-page split:
+  // retain the last two VMAs preceding the first region ending above `at` (regardless of how far
+  // inside a multi-page file remainder `at` falls) and stop as soon as up to two trailing VMAs
+  // (tail + optional remainder) have been observed.
+  MapsReader reader(glo, glo, ghi);
+  char* chunk = maps_scratch().chunk;
+  constexpr size_t kChunkCap = sizeof(maps_scratch().chunk);
+  std::vector<Region> window;
+  window.reserve(6);
+  size_t seen_above = 0;
+  bool done = false;
+  while (!done) {
+    const ssize_t got = read(fd, chunk, kChunkCap);
+    if (got < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (got == 0) break;
+    done = reader.take_all(chunk, static_cast<size_t>(got),
+                           [&](uint64_t lo, uint64_t hi, uint64_t off, int prot, bool shared) {
+                             if (seen_above >= 3) return;
+                             // Keep at most the two immediately preceding VMAs below `at` (file
+                             // prefix + anonymous tail of a split guest page) plus the first region
+                             // ending above `at` and up to two trailing VMAs.
+                             if (hi <= at) {
+                               if (window.size() >= 2) window.erase(window.begin());
+                               window.push_back(
+                                   {lo, hi, off, prot, shared, reader.dev, reader.inode});
+                               return;
+                             }
+                             window.push_back(
+                                 {lo, hi, off, prot, shared, reader.dev, reader.inode});
+                             ++seen_above;
+                           });
+    if (seen_above >= 3) break;
+  }
+  coalesce_subpage_tails(window);
+  for (const Region& r : window) {
+    if (r.hi > at) {
+      *out = r;
+      return true;
+    }
+  }
+  return false;
+}
 
 bool region(uint64_t at, Region* out) {
   if (noted_region(at, out)) return true;
@@ -1403,7 +1571,8 @@ void reset_local() {
   g_regions.reset(false);
   g_copy_busy.clear(std::memory_order_relaxed);
   new (&g_local_lock) Lock();
-  memset(g_local, 0, sizeof g_local);
+  // Readers stop at g_local_used and insertion overwrites a whole slot.
+  // Leave the inactive table pages shared instead of dirtying them at exec.
   g_local_used = 0;
   g_local_count.store(0, std::memory_order_relaxed);
   g_cow_count.store(0, std::memory_order_relaxed);

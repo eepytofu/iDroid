@@ -56,8 +56,9 @@ const char* routine_name(uint32_t id) {
 
 template <typename T>
 T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after NDR)
-  T v;
-  memcpy(&v, rq.data + off, sizeof v);
+  T v{};
+  // A request too short for the field reads as zero: never a byte past what was sent.
+  if (off <= rq.data_size && rq.data_size - off >= sizeof v) memcpy(&v, rq.data + off, sizeof v);
   return v;
 }
 
@@ -420,7 +421,8 @@ uint64_t limit_bytes_remaining_for_rss(uint64_t rss) {
   uint64_t limit = total / 2;
   if (limit < (1536ull << 20)) limit = 1536ull << 20;
   uint64_t remaining = limit > rss ? limit - rss : 0;
-  if (proc::memorystatus_level() < 25) {
+  const auto pressure = proc::memory_pressure();
+  if (pressure.incomplete || pressure.level < 25) {
     uint64_t host_avail = 0;
     if (proc::host_mem_available_bytes(&host_avail) && host_avail < remaining) remaining = host_avail;
   }
@@ -1308,34 +1310,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         path::format_proc_pid(maps_path, sizeof maps_path, hp, "/maps");
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          const uint64_t glo = vm::kGuestLo, ghi = vm::guest_hi();
-          if (!memobj::try_procmap_query(
-                  fd, want > glo ? want : glo,
-                  [&](uint64_t rlo, uint64_t rhi, uint64_t roff, int rprot, bool rshared, const char*) {
-                    if (rlo >= ghi) return false;
-                    if (rprot == 0) return true;
-                    lo = rlo < glo ? glo : rlo;
-                    hi = rhi;
-                    off = roff;
-                    prot = rprot;
-                    shared = rshared;
-                    return false;
-                  },
-                  0, /*need_name=*/false)) {
-            memobj::MapsReader reader(want, glo, ghi);
-            static thread_local char text[1 << 16];
-            for (;;) {
-              ssize_t got = read(fd, text, sizeof text);
-              if (got <= 0) break;
-              if (reader.take(text, static_cast<size_t>(got))) {
-                lo = reader.lo;
-                hi = reader.hi;
-                off = reader.offset;
-                prot = reader.prot;
-                shared = reader.shared;
-                break;
-              }
-            }
+          memobj::Region region{};
+          if (memobj::region_from_maps_fd(fd, want, &region)) {
+            lo = region.lo;
+            hi = region.hi;
+            off = region.offset;
+            prot = region.prot;
+            shared = region.shared;
           }
           close(fd);
         }

@@ -26,7 +26,7 @@ unbounded so sparse reaches past 64 never drain dirty atoms in untouched gaps):
   Point::Retirement, Point::EventSeen and Point::Staging settles unchanged,
   while draining only overlapping dirty spans for announced blocks before
   vkQueueSubmit2 (restoring drained spans if vkFlushMappedMemoryRanges fails).
-- Bump RUNTIME_VERSION 2630 -> 2631 for the changed submission coherence
+- Bump RUNTIME_VERSION 2631 -> 2632 for the changed submission coherence
   behavior.
 
 Upstream-Status: Pending
@@ -757,10 +757,10 @@ index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..b36902566f86a0697cd89cf5bc062a83
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 7ddd2461b433da79454684d06f5b65bc66ec081c..5c3eddcf1c4f3d6093b04be622ea8ed14fbdf3e6 100644
+index 0adc5fe45b6efebca741185a345a80e90f3188c8..28a22da73a35ac7b40f046bc65e041a490cbf2a7 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -2017,17 +2017,9 @@ impl Building {
+@@ -2020,17 +2020,9 @@ impl Building {
      /// through addresses alone (`crate::coherence`).
      pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
          self.keep_block(heap);
@@ -781,7 +781,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..5c3eddcf1c4f3d6093b04be622ea8ed1
          }
      }
  
-@@ -2578,7 +2570,8 @@ impl Building {
+@@ -2601,7 +2593,8 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -791,7 +791,7 @@ index 7ddd2461b433da79454684d06f5b65bc66ec081c..5c3eddcf1c4f3d6093b04be622ea8ed1
          }
      }
  
-@@ -2592,7 +2585,9 @@ impl Building {
+@@ -2615,7 +2608,9 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -940,7 +940,7 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..b0872dce12bcd957dac8ba44bd7370bc
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index 0ee4476029cf84d2f81edbbf66ae7063955a3149..7497d3c279b9a3e4d8e65af9d580c7643d787d6a 100644
+index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..b781f5f87cbeb76ec3c0b8766d9c11c5eef516e9 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -73,7 +73,7 @@
@@ -951,8 +951,8 @@ index 0ee4476029cf84d2f81edbbf66ae7063955a3149..7497d3c279b9a3e4d8e65af9d580c764
 +use crate::coherence::{self, Range, Ranges};
  use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pending, Segment};
  use crate::complete;
- use crate::counters::{home_moves, Counters, Gauge, Metric, Part, Site};
-@@ -3967,17 +3967,7 @@ fn submit(
+ use crate::counters::{Counters, Gauge, Metric, Part, Site, home_moves};
+@@ -4031,17 +4031,7 @@ fn submit(
          if let Some(flushes) = flushes {
              let Flushes { reached, copied } = *flushes;
              if let Some(coherence) = &core.coherence {
@@ -1312,7 +1312,7 @@ index ae4337093146c473c8d788d14f3dc4d67c298404..974515012177b8a510b712c4ef2cad7a
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 326b5755564ab8896096628d3e337a7f73f5c441..c38ff147c0ddb401d19f801d9f2a1e56eb0f37da 100644
+index 87f744127681b9f5d70b2ecfdbc42d535a37b320..39482c5a80ed33b9286f794f043eb44fab89ec45 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -176,6 +176,9 @@ labels! {
@@ -1326,10 +1326,10 @@ index 326b5755564ab8896096628d3e337a7f73f5c441..c38ff147c0ddb401d19f801d9f2a1e56
      CoherenceEvent = "coherence_event",
      CoherenceFunctionTable = "coherence_function_table",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index c0cb9bc927ede464a6868241c81f30c443a6995e..0de879e222c731bdde86cdfd83afb5da3f699143 100644
+index 86574f508dab264acd1c143670785f43fac13362..24354d2f61023d25a721bd2c87962090444c0855 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7862,19 +7862,18 @@ impl Texture {
+@@ -7985,19 +7985,18 @@ impl Texture {
                  }
              }
              // The image lies in the bytes shaders reach: a Managed buffer's device copy takes the
@@ -1355,7 +1355,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0de879e222c731bdde86cdfd83afb5da
              }
              return named.buffer.did_modify_range(start, span);
          }
-@@ -9287,11 +9286,15 @@ pub(crate) trait TextureObject {
+@@ -9427,11 +9426,15 @@ pub(crate) trait TextureObject {
          })
      }
  
@@ -1376,7 +1376,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0de879e222c731bdde86cdfd83afb5da
          if let Some(named) = &self.object().named {
              let has_second_plane = self.object().planes.is_some()
                  || self.object().two_plane
-@@ -9300,17 +9303,18 @@ pub(crate) trait TextureObject {
+@@ -9440,17 +9443,18 @@ pub(crate) trait TextureObject {
                      .view
                      .as_ref()
                      .is_some_and(|view| view.parent.planes.is_some());
@@ -1400,7 +1400,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0de879e222c731bdde86cdfd83afb5da
          }
          if let Body::Image(image) = &self.object().body {
              if let Some(Under::Heap {
-@@ -9318,12 +9322,19 @@ pub(crate) trait TextureObject {
+@@ -9458,12 +9462,19 @@ pub(crate) trait TextureObject {
                  at: Some(at),
              }) = &image._under
              {
@@ -1422,15 +1422,15 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..0de879e222c731bdde86cdfd83afb5da
      /// lies over ([`BufferObject::shared_block`]), or the Shared heap's its image is placed in
      /// (`crate::CommandBuffer::wrote_block`).
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 73cf70ef3a428867ededef46e33c7296b8029baa..393372e68cb31a1dbc307168317505c67aaca07e 100644
+index 65a0c05a045e81c65d4d86c4de2b1a0ed10b0461..3cbf146d8d3906337d9673390078a23ffc5951cd 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 633;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 635;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2630;
-+pub const RUNTIME_VERSION: u32 = 2631;
+-pub const RUNTIME_VERSION: u32 = 2631;
++pub const RUNTIME_VERSION: u32 = 2632;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {

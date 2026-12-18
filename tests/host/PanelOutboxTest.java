@@ -114,6 +114,29 @@ public final class PanelOutboxTest {
         }
         check(totalEvents == accepted, "expected all " + accepted + " sensor events drained, got " + totalEvents);
 
+        // Long commits should never split Option down/up or drop unrelated physical keys.
+        out.enqueueInput(false, 0, pkt20(KEY, 7, 227, 0, 0));
+        out.enqueueText(new byte[200], true);
+        out.enqueueText(new byte[40], false);
+        out.enqueueText(new byte[360], true);
+        out.enqueueInput(false, 0, pkt20(KEY, 7, 4, 0, 0));
+        check(out.nextText() == PanelOutbox.Text.NONE && out.drainBatch(buf) == 20
+                        && out.nextText() == PanelOutbox.Text.CHORD,
+                "separate a selection shortcut from its replacement");
+        PanelOutbox.Text chord = out.nextText();
+        check(out.drainBatch(buf) == 200 && out.nextText() == PanelOutbox.Text.KEY, "isolate Return");
+        PanelOutbox.Text enter = out.nextText();
+        check(enter.delayFrom(chord) > chord.delayFrom(chord) && chord.delayFrom(enter) > chord.delayFrom(chord),
+                "pace the input source change on either side of Return");
+        check(out.drainBatch(buf) == 40 && out.nextText() == chord, "resume normal chord pacing");
+        check(out.textPending() == 1, "one character left");
+        out.cancelText();
+        check(out.textPending() == 0 && out.nextText() == PanelOutbox.Text.NONE && out.drainBatch(buf) == 20,
+                "keep hardware key-up on cancellation");
+        out.enqueueText(new byte[360], true);
+        out.reset();
+        check(out.textPending() == 0 && out.isEmpty(), "reconnect clears text");
+
         // Compare the reusable path byte for byte against independently packed
         // events, including history, equal timestamps, trackpad and reconnect.
         PanelOutbox reference = new PanelOutbox();

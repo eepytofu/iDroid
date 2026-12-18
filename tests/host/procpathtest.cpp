@@ -11,11 +11,13 @@
 #include <sys/uio.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 
 #include "../../kernel/darwin.h"
 #include "../../kernel/path.h"
@@ -214,6 +216,46 @@ int main() {
   check("image_of long canonical path", proc::image_of(100, img_path, sizeof img_path, &img));
   check_str("image_of long canonical path untruncated", img_path, long_want.c_str());
   check("image_of long canonical path records inode", img.ino != 0);
+
+  // Concurrent container reassignment: every snapshot from proc::self_container() must be a
+  // complete published path (never a torn intermediate buffer).
+  {
+    const char* path_a =
+        "/private/var/mobile/Containers/Data/Application/11111111-1111-1111-1111-111111111111";
+    const char* path_b =
+        "/private/var/mobile/Containers/Data/Application/22222222-2222-2222-2222-222222222222";
+    check("set_container initial path_a", proc::set_container(0, path_a));
+    std::atomic<bool> stop{false};
+    std::atomic<int> torn{0};
+    std::thread writer([&] {
+      for (int i = 0; i < 20000; ++i) {
+        proc::set_container(0, (i & 1) ? path_b : path_a);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+    char snap[512];
+    int reads = 0;
+    while (!stop.load(std::memory_order_acquire) || reads < 1000) {
+      if (!proc::self_container(snap, sizeof snap) ||
+          (strcmp(snap, path_a) != 0 && strcmp(snap, path_b) != 0)) {
+        torn.fetch_add(1, std::memory_order_relaxed);
+      }
+      ++reads;
+    }
+    writer.join();
+    check("concurrent self_container snapshots never observe torn paths", torn.load() == 0);
+    check("clearing container resets has_container",
+          proc::set_container(0, "") && !proc::has_container() &&
+              !proc::self_container(snap, sizeof snap));
+
+    // Shared sandbox_bypass state reflects exec-time policy and stays independent of disk edits.
+    check("sandbox_bypass defaults false", !proc::sandbox_bypass_of_pid(100));
+    proc::set_sandbox_bypass(true);
+    check("sandbox_bypass reflects published true state", proc::sandbox_bypass_of_pid(100));
+    proc::set_sandbox_bypass(false);
+    check("sandbox_bypass reflects updated false state", !proc::sandbox_bypass_of_pid(100));
+    check("sandbox_bypass_of_pid returns false for unknown pid", !proc::sandbox_bypass_of_pid(99999));
+  }
 
   // 7. posix_spawn path resolution with PSFA_CHDIR and guest bounds checks.
   {

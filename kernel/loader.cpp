@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "codesign_parse.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gpu.h"
@@ -752,8 +753,14 @@ int g_nknown;
 
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path) {
   if (g_nknown < 16) {
-    g_known[g_nknown] = {dev, ino, {}};
-    snprintf(g_known[g_nknown].path, sizeof g_known[0].path, "%s", guest_path);
+    // Exec restarts at slot zero. Keep identical inherited records shared
+    // and write only the new C string when a path changes.
+    KnownFile& file = g_known[g_nknown];
+    if (file.dev != dev || file.ino != ino || strcmp(file.path, guest_path) != 0) {
+      file.dev = dev;
+      file.ino = ino;
+      snprintf(file.path, sizeof file.path, "%s", guest_path);
+    }
     ++g_nknown;
   }
 }
@@ -1003,21 +1010,16 @@ static void find_dyld_info(const uint8_t* seg, uint32_t cmdsize, uint64_t mapped
   }
 }
 
-static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
-  *out = Image{};
-  char host[path::kMax], canonical[path::kMax];
-  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
-  int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return darwin::err(errno);
-  struct stat st;
-  fstat(fd, &st);
-  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
-  uint8_t fat[8];
-  if (pread(fd, fat, 8, 0) == 8) {
-    uint32_t magic = be32(fat);
+// Reuse a complete thin-image probe; fat slices retain their own header read.
+static bool read_macho_header(int fd, const char* guest_path, uint64_t& base, uint64_t& limit,
+                              uint8_t (&hdr)[macho::kHeaderSize]) {
+  if (limit < sizeof hdr) return false;
+  const ssize_t got = pread(fd, hdr, sizeof hdr, 0);
+  if (got >= 8) {
+    uint32_t magic = be32(hdr);
     if (magic == 0xCAFEBABE || magic == 0xCAFEBABF) {
       bool wide = magic == 0xCAFEBABF;
-      uint32_t n = be32(fat + 4), entsize = wide ? 32 : 20;
+      uint32_t n = be32(hdr + 4), entsize = wide ? 32 : 20;
       std::vector<uint8_t> arch(entsize);
       bool found = false;
       // Universal Mac binaries can carry both arm64 and arm64e. Keep the first
@@ -1038,14 +1040,28 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
           if (arm64e || !identity::mac()) break;
         }
       }
-      if (!found) { close(fd); return 8; }
+      if (!found) return false;
       ILOG(kLoad, "fat %s: slice at %#llx+%#llx", guest_path, (unsigned long long)base,
            (unsigned long long)limit);
+    } else if (got == sizeof hdr) {
+      return true;
     }
   }
+  // Read the selected slice, or retry a short probe as before.
+  return limit >= sizeof hdr && pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) == sizeof hdr;
+}
+
+static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
+  *out = Image{};
+  char host[path::kMax], canonical[path::kMax];
+  if (int e = path::resolve(guest_path, true, host, canonical)) return e;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return darwin::err(errno);
+  struct stat st;
+  fstat(fd, &st);
+  uint64_t base = 0, limit = st.st_size > 0 ? static_cast<uint64_t>(st.st_size) : 0;
   uint8_t hdr[macho::kHeaderSize];
-  if (limit < macho::kHeaderSize ||
-      pread(fd, hdr, sizeof hdr, static_cast<off_t>(base)) != sizeof hdr) {
+  if (!read_macho_header(fd, guest_path, base, limit, hdr)) {
     close(fd);
     return 8;  // ENOEXEC
   }
@@ -1068,6 +1084,8 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
       static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
   uint32_t platform = 2;
+  uint8_t cdhash[20] = {};
+  bool has_cdhash = false;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   // PIE executables also receive a non-zero page-aligned ASLR slide, matching XNU
@@ -1123,6 +1141,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (!size) { close(fd); return 8; }
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
+    }
+    if (filetype == 2 && cmd == 0x1d /* LC_CODE_SIGNATURE */ && size >= 16) {
+      const uint32_t dataoff = rd<uint32_t>(cmds + off + 8);
+      const uint32_t datasize = rd<uint32_t>(cmds + off + 12);
+      if (datasize >= 12 && (!limit || (dataoff <= limit && datasize <= limit - dataoff))) {
+        has_cdhash = trap::codesign_parse::parse_cdhash_at(fd, base + dataoff, datasize, cdhash);
+      }
     }
     if (cmd == 0x5 /* LC_UNIXTHREAD */ && size >= 16 + 34 * 8 /* flavor, count, ARM_THREAD_STATE64 */ &&
         rd<uint32_t>(cmds + off + 8) == 6 /* ARM_THREAD_STATE64 */) {
@@ -1200,6 +1225,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->mh = mh;
   out->entry = entry;
   out->platform = platform;
+  out->has_cdhash = has_cdhash;
+  if (has_cdhash) memcpy(out->cdhash, cdhash, sizeof cdhash);
+  else memset(out->cdhash, 0, sizeof out->cdhash);
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
   register_file(dev, st.st_ino, canonical);
@@ -1247,7 +1275,19 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
            (unsigned long long)exe.ino);
   snprintf(apple[napple++], 160, "dyld_file=0x%llx,0x%llx", (unsigned long long)g_cache.dev,
            (unsigned long long)g_cache.ino);
-  snprintf(apple[napple++], 160, "executable_cdhash=%040llx", 0ull);
+  char cdhash_hex[41];
+  if (exe.has_cdhash) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int k = 0; k < 20; ++k) {
+      cdhash_hex[k * 2 + 0] = kHex[(exe.cdhash[k] >> 4) & 0xfu];
+      cdhash_hex[k * 2 + 1] = kHex[exe.cdhash[k] & 0xfu];
+    }
+    cdhash_hex[40] = '\0';
+  } else {
+    memset(cdhash_hex, '0', 40);
+    cdhash_hex[40] = '\0';
+  }
+  snprintf(apple[napple++], 160, "executable_cdhash=%s", cdhash_hex);
   snprintf(apple[napple++], 160, "executable_boothash=%040llx", 0ull);
   snprintf(apple[napple++], 160, "arm64e_abi=os");
   snprintf(apple[napple++], 160, "th_port=0x%x", main_thread_port);
