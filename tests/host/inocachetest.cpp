@@ -663,13 +663,77 @@ int main() {
     check(!recover(kSystem, download), "Mac home is not an iOS search root");
     darwin::g_macos_ssv = true;
     save_checks(root3_s + "/Users/darwin/Downloads");
-    check(recover(kData, download) && !recover(kSystem, download), "cold Mac Downloads bookmark on Data only");
-    check(trap::volume_dev((root3_s + "/private/var/folders").c_str()) == kData &&
+    check(recover(kSystem, download), "cold Mac Downloads bookmark on the device of /");
+    // Its physical identity, the Data volume's own fsid (statfs, ATTR_CMNEXT_REALFSID), names
+    // it too, cold and from the cache; a System volume file is not reached that way.
+    check(recover(kData, download), "cold Mac Downloads bookmark by the Data volume's fsid");
+    {
+      struct stat dst{};
+      char cached[512];
+      check(lstat((root3_s + download).c_str(), &dst) == 0 &&
+                trap::lookup_inode_path(kData, dst.st_ino, cached, sizeof cached) && std::string(download) == cached &&
+                trap::lookup_inode_path(kSystem, dst.st_ino, cached, sizeof cached) && std::string(download) == cached,
+            "the cache answers a firmlinked file by either fsid");
+      check(trap::identity_matches(kData, (root3_s + download).c_str()) &&
+                trap::identity_matches(kSystem, (root3_s + download).c_str()) &&
+                !trap::identity_matches(kData, (root3_s + "/System/Library").c_str()),
+            "Data's fsid matches firmlinked files only");
+    }
+    {
+      // A stale shared hint under the device of "/" (another process cached and dropped a
+      // second name) leaves this process's own entry reachable by the Data volume's fsid.
+      constexpr uint64_t kLibIno = 860001;
+      const char* lib = "/Users/darwin/Library/Containers/a/b/deep-note.txt";
+      trap::record_inode_path(kSystem, kLibIno, lib);
+      pid_t hint = fork();
+      if (hint == 0) {
+        trap::note_inode_path(kSystem, kLibIno, "/Users/darwin/Library/gone-second-link");
+        _exit(0);
+      }
+      int hint_status = 0;
+      check(hint > 0 && waitpid(hint, &hint_status, 0) == hint && WIFEXITED(hint_status) &&
+                WEXITSTATUS(hint_status) == 0,
+            "stale Mac hint child exited cleanly");
+      char local[512];
+      check(trap::lookup_local_inode_path(kData, kLibIno, local, sizeof local) && strcmp(local, lib) == 0,
+            "the local fallback answers the Data volume's fsid beside a stale shared hint");
+      trap::record_inode_path(kSystem, kLibIno + 1, "/System/Library/not-firmlinked");
+      check(!trap::lookup_local_inode_path(kData, kLibIno + 1, local, sizeof local),
+            "the local fallback keeps Data's fsid to firmlinked paths");
+      // Another process moves the file within ~/Library and records the new name: a lookup by
+      // Data's fsid takes that shared entry over this process's own older one.
+      constexpr uint64_t kMovedIno = 860101;
+      const char* before = "/Users/darwin/Library/Containers/a/before.txt";
+      const char* after = "/Users/darwin/Library/Containers/b/after.txt";
+      trap::record_inode_path(kSystem, kMovedIno, before);
+      pid_t mover = fork();
+      if (mover == 0) {
+        trap::record_inode_path(kSystem, kMovedIno, after);
+        _exit(0);
+      }
+      int mover_status = 0;
+      check(mover > 0 && waitpid(mover, &mover_status, 0) == mover && WIFEXITED(mover_status) &&
+                WEXITSTATUS(mover_status) == 0,
+            "moving child exited cleanly");
+      check(trap::lookup_inode_path(kData, kMovedIno, local, sizeof local) && strcmp(local, after) == 0,
+            "a lookup by Data's fsid takes the shared moved name over the local older one");
+    }
+    // macOS joins the System and Data volumes into one tree: "/" and the firmlinked trees on
+    // Data report one device, and /Users has its parent at that device's object 2, "/".
+    // Finder walks up to it from the home folder; on Data's own device, object 2 would be
+    // /System/Volumes/Data, which has no darwin in it. statfs still names Data (mount_of).
+    check(trap::volume_dev((root3_s + "/private/var/folders").c_str()) == kSystem &&
+              trap::volume_dev((root3_s + "/Users/darwin").c_str()) == kSystem &&
+              trap::volume_dev((root3_s + "/Users").c_str()) == trap::volume_dev(root3_s.c_str()),
+          "the Mac home folder shares the device of /");
+    check(trap::volume_dev((root3_s + "/System/Volumes/Data").c_str()) == kData &&
               trap::volume_dev((root3_s + "/Users2").c_str()) == kSystem &&
               trap::volume_dev((root3_s + "/System/Library").c_str()) == kSystem,
-          "temporary files share the document volume, lookalikes and system paths do not");
+          "the Data mount stays its own volume, lookalikes and system paths stay on /");
     check(recover(kSystem, editor) && recover(kSystem, std::string(editor) + "/Contents/MacOS/Editor"),
           "cold references to a Mac utility and its executable");
+    check(!recover(kData, std::string(editor) + "/Contents/MacOS/Editor"),
+          "a System volume file is not found by the Data volume's fsid");
     // Allow the root directory to open, but not its children. An interrupted
     // scan must not poison the shared index for a caller with more descriptors.
     auto limited_child = [&](bool expected) {

@@ -35,7 +35,9 @@
 #include "aks.h"
 #include "acm.h"
 #include "battery.h"
+#include "bluetooth.h"
 #include "commpage.h"
+#include "device_id.h"
 #include "frame_pace.h"
 #include "frame_phase.h"
 #include "gpu.h"
@@ -128,22 +130,15 @@ struct Value {
 
   const Value* get(const char* key) const;
 
-  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
-  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
-  // height as doubles).
+  // IOKit tags a double with 63 and a float with 31. Both carry a double payload.
   bool is_float() const { return bits == 63 || bits == 31; }
 
   // The number's value as a double.
   double real() const {
-    if (bits == 63) {
+    if (is_float()) {
       double d;
       memcpy(&d, &num, 8);
       return d;
-    }
-    if (bits == 31) {
-      float f;
-      memcpy(&f, &num, 4);
-      return f;
     }
     return static_cast<double>(static_cast<int64_t>(num));
   }
@@ -754,14 +749,36 @@ void add_virtual_services() {
     publish(std::move(disk));
   }
 
-  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
-  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
+  if (bluetooth::socket_path) {
+    // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
+    // tiann/iDroid#1684. The firmware selects its own radio image.
+    auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
+      Node n;
+      n.name = n.cls = cls;
+      n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+      if (base) n.chain.insert(n.chain.begin() + 1, base);
+      n.props.dict.emplace_back("IOClass", str(cls));
+      publish(std::move(n));
+      return g_nodes.back();
+    };
+    Value chip, ids;
+    chip.t = Value::kNumber;
+    chip.num = 0x4387;
+    ids.t = Value::kDict;
+    ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+    service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
+    service("AppleBluetoothModule");
+    service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
+  }
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto flag = [](bool b) {
     Value v;
     v.t = Value::kBool;
@@ -862,7 +879,7 @@ void add_network_stack() {
         dt.props.dict = {{"name", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
                          {"compatible", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
                          {"device_type", bytes(reinterpret_cast<const uint8_t*>("network"), 8)},
-                         {"mac-address-wifi0", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+                         {"mac-address-wifi0", bytes(device_id::mac_wifi(), 6)}};
         dt.parent = g_dt_root;
         g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
         g_nodes.push_back(std::move(dt));
@@ -893,7 +910,7 @@ void add_network_stack() {
       ctl.props.t = Value::kDict;
       ctl.props.dict = {{"IOClass", str("IO80211Controller")},
                         {"IOProviderClass", str("AppleARMIODevice")},
-                        {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)},
+                        {"IOMACAddress", bytes(device_id::mac_wifi(), 6)},
                         {"IOBuiltin", flag(true)}};
       ctl.parent = bus_idx;
       g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -918,7 +935,7 @@ void add_network_stack() {
                           {"IOBuiltin", flag(true)},
                           {"IOPrimaryInterface", flag(true)},
                           {"IO80211InterfaceRole", str("Infrastructure")},
-                          {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+                          {"IOMACAddress", bytes(device_id::mac_wifi(), 6)}};
       iface.parent = ctl_idx;
       g_nodes[ctl_idx].children.push_back(if_idx);
       g_nodes.push_back(std::move(iface));
@@ -928,7 +945,7 @@ void add_network_stack() {
     // IOService parents: interface (IOEthernetInterface "en0") -> controller
     // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
     // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
-    static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    const uint8_t* en0_mac = device_id::mac_wifi();
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
     bus.name = "idroid-net";
@@ -951,7 +968,7 @@ void add_network_stack() {
     ctl.props.t = Value::kDict;
     ctl.props.dict = {{"IOClass", str("IOEthernetController")},
                       {"IOProviderClass", str("IOService")},
-                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOMACAddress", bytes(en0_mac, 6)},
                       {"IOBuiltin", flag(true)}};
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -973,7 +990,7 @@ void add_network_stack() {
                         {"IOInterfaceType", num(6)},
                         {"IOBuiltin", flag(true)},
                         {"IOPrimaryInterface", flag(true)},
-                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+                        {"IOMACAddress", bytes(en0_mac, 6)}};
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
@@ -1139,6 +1156,18 @@ void sync_display_timing() {
       tval.b = true;
       set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
       set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
+      // WindowServer's display source limits (update_display_limits, reading
+      // IOMFBMaxSrcPixels): without this dictionary it caps scaled source surfaces at
+      // 1920x1200, so display overrides could not add modes larger than that. The flat
+      // budget is a 5120x4096 source raster, matching a Mac's IOMobileFramebufferShim.
+      Value src;
+      src.t = Value::kDict;
+      set_prop(src, "MaxSrcBufferWidth", make_num(16384, 32));
+      set_prop(src, "MaxSrcBufferHeight", make_num(16384, 32));
+      set_prop(src, "MaxSrcRectWidth", make_num(5120, 32));
+      set_prop(src, "MaxSrcRectTotal", make_num(5120ull * 4096, 32));
+      set_prop(src, "IOMFBMaxCompressedSizeInBytes", make_num(0, 32));
+      set_prop(n.props, "IOMFBMaxSrcPixels", std::move(src));
     }
   }
 }
@@ -1214,7 +1243,13 @@ void configure_platform() {
     if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
   }
 
-  const std::string serial = g_serial_override[0] ? std::string(g_serial_override) : g_default_serial;
+  const bool is_mac = identity::mac();
+  const bool is_pad = strncmp(identity::get().machine, "iPad", 4) == 0;
+  const bool apply_identity = device_id::active() || device_id::read_failed();
+  const std::string serial = g_serial_override[0]
+                                 ? std::string(g_serial_override)
+                                 : (apply_identity ? std::string(device_id::serial(is_mac, is_pad))
+                                                   : g_default_serial);
   Value serial_str;
   serial_str.t = Value::kString;
   serial_str.s = serial;
@@ -1222,6 +1257,34 @@ void configure_platform() {
   serial_data.t = Value::kData;
   serial_data.s = serial;
   serial_data.s.push_back('\0');
+
+  Value uuid_str;
+  Value mlb_data;
+  Value ecid_data;
+  Value mac_wifi_data;
+  Value mac_bt_data;
+  Value mac_eth_data;
+  if (apply_identity) {
+    uuid_str.t = Value::kString;
+    uuid_str.s = device_id::uuid_str(is_mac);
+
+    mlb_data.t = Value::kData;
+    mlb_data.s = device_id::mlb();
+    mlb_data.s.push_back('\0');
+
+    uint64_t ecid_le = device_id::ecid();
+    uint8_t ecid_bytes[8];
+    for (int i = 0; i < 8; ++i) ecid_bytes[i] = static_cast<uint8_t>((ecid_le >> (i * 8)) & 0xFFu);
+    ecid_data.t = Value::kData;
+    ecid_data.s.assign(reinterpret_cast<const char*>(ecid_bytes), sizeof ecid_bytes);
+
+    mac_wifi_data.t = Value::kData;
+    mac_wifi_data.s.assign(reinterpret_cast<const char*>(device_id::mac_wifi()), 6);
+    mac_bt_data.t = Value::kData;
+    mac_bt_data.s.assign(reinterpret_cast<const char*>(device_id::mac_bt()), 6);
+    mac_eth_data.t = Value::kData;
+    mac_eth_data.s.assign(reinterpret_cast<const char*>(device_id::mac_eth()), 6);
+  }
 
   if (platform >= 0) {
     if (g_nodes[platform].cls == "AppleARMPE") {
@@ -1234,6 +1297,7 @@ void configure_platform() {
     }
     set_prop(g_nodes[platform].props, "IOPlatformSerialNumber", serial_str);
     set_prop(g_nodes[platform].props, "serial-number", serial_data);
+    if (apply_identity) set_prop(g_nodes[platform].props, "IOPlatformUUID", uuid_str);
   }
 
   if (g_dt_root >= 0) {
@@ -1243,11 +1307,33 @@ void configure_platform() {
     dt.planes |= 1;  // present in both IOService and IODeviceTree planes, as in XNU
     set_prop(dt.props, "IOPlatformSerialNumber", serial_str);
     set_prop(dt.props, "serial-number", serial_data);
+    if (apply_identity) {
+      set_prop(dt.props, "IOPlatformUUID", uuid_str);
+      set_prop(dt.props, "mlb-serial-number", mlb_data);
+    }
     if (platform >= 0) {
       for (const char* k : {"IOPlatformUUID", "model", "compatible"}) {
         if (!dt.props.get(k)) {
           if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
         }
+      }
+    }
+  }
+
+  if (apply_identity) {
+    for (Node& n : g_nodes) {
+      if (!(n.planes & 2)) continue;
+      if (n.props.get("serial-number")) set_prop(n.props, "serial-number", serial_data);
+      if (n.props.get("mlb-serial-number")) set_prop(n.props, "mlb-serial-number", mlb_data);
+      if (n.props.get("unique-chip-id") || n.name == "chosen") set_prop(n.props, "unique-chip-id", ecid_data);
+      if (n.props.get("mac-address-wifi0")) set_prop(n.props, "mac-address-wifi0", mac_wifi_data);
+      if (n.props.get("mac-address-bluetooth0")) set_prop(n.props, "mac-address-bluetooth0", mac_bt_data);
+      if (n.props.get("mac-address-ethernet0")) set_prop(n.props, "mac-address-ethernet0", mac_eth_data);
+      if (n.props.get("local-mac-address")) {
+        const Value* mac = &mac_wifi_data;
+        if (n.name.find("bluetooth") != std::string::npos || n.name == "bt") mac = &mac_bt_data;
+        else if (n.name.find("ethernet") != std::string::npos) mac = &mac_eth_data;
+        set_prop(n.props, "local-mac-address", *mac);
       }
     }
   }

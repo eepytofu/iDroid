@@ -3,6 +3,8 @@
 #include "proc.h"
 
 #include "battery.h"
+#include "bluetooth.h"
+#include "bluetooth_audio.h"
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
@@ -106,6 +108,7 @@ pid_t fork_guest() {
   vm::after_fork();
   if (child == 0) {
     shm::reset_after_fork();
+    bluetooth::audio::reset_after_fork();
     trap::reset_fd_slots_after_fork();
     path::fork_child();
     g_reaper.store(kIdle, std::memory_order_relaxed);
@@ -430,6 +433,10 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  if (bluetooth::socket_path && bluetooth::daemon(gpath)) {
+    out[n++] = bluetooth::kTransport;
+    return n;
+  }
   // The Maps widget can request a snapshot before loading Metal. Load its MapKit
   // adapter at exec, only where installed and without replacing a developer's override.
   if (identity::phone() &&

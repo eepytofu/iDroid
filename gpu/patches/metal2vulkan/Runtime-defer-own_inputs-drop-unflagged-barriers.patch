@@ -57,10 +57,10 @@ index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..b2b30e07ad4654089305105a279c336d
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 161f3a5443778af5df35e6ae741e94bfe7245fe3..342c7e2e3962b0eedee84ecb97de94b271f08457 100644
+index 379a91f6494fad94db9a6343075aacf956ca4f75..04930e349464dfb7f073a74c1db0c49bd37a0e58 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3469,6 +3469,20 @@ impl RenderCompiled {
+@@ -3470,6 +3470,20 @@ impl RenderCompiled {
          }
      }
  
@@ -81,7 +81,7 @@ index 161f3a5443778af5df35e6ae741e94bfe7245fe3..342c7e2e3962b0eedee84ecb97de94b2
      /// The pipeline layout of a `VkPipeline` of the form (`inputs`).
      fn layout(&self, inputs: bool) -> vk::PipelineLayout {
          let (_, reads_inputs) = self.form(inputs);
-@@ -3637,19 +3651,11 @@ impl RenderCompiled {
+@@ -3638,19 +3652,11 @@ impl RenderCompiled {
          let (pass, reads_inputs) = self.form(inputs);
          info = match pass {
              Some(pass) => {
@@ -107,7 +107,7 @@ index 161f3a5443778af5df35e6ae741e94bfe7245fe3..342c7e2e3962b0eedee84ecb97de94b2
                          vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
                      );
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a6a4d1f64 100644
+index 23f491a6310d9a239946d45d1e18028503d12356..b505a2a5c47e699b0d724d24c6c2f61cbc174a63 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -961,9 +961,8 @@ pub struct RenderCommandEncoder {
@@ -135,7 +135,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
      in_place_unflagged: bool,
      /// Scissor cells an ordinary draw may have written since the last split restart.
      /// Until the first split, every cell requires a restart.
-@@ -1337,11 +1336,10 @@ fn begin(
+@@ -1341,11 +1340,10 @@ fn begin(
          }
      }
      // When using render pass input attachments, the pass renders through render pass objects
@@ -151,7 +151,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
      if core.render_pass_inputs && !can_upgrade_own_inputs {
          pass.objects = Some(crate::render_pass::begun(core, &pass)?);
      }
-@@ -3247,10 +3245,10 @@ impl RenderCommandEncoder {
+@@ -3251,10 +3249,10 @@ impl RenderCommandEncoder {
      ///
      /// Err: as [`pixel_ordered`](Self::pixel_ordered).
      fn in_place_ordered(&mut self) -> Result<(), Error> {
@@ -166,15 +166,15 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
          self.pixel_owed = self.in_place_first_pending
              // Qualcomm's two-subpass path also needs the by-region barrier between reads.
              || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
-@@ -4939,6 +4937,7 @@ impl RenderCommandEncoder {
+@@ -4957,6 +4955,7 @@ impl RenderCommandEncoder {
          let strides = draws.strides;
          let planes = draws.planes;
          let inputs = draws.inputs && own_inputs;
 +        let ordered_in_own_inputs = compiled.orders_in_own_inputs();
-         let in_place_colors = !draws.in_place_colors.is_empty();
+         let in_place_colors = draws.in_place_colors != 0;
          let building = (self.building.as_deref())
              .expect("an encoder holds its command buffer's recording until it ends");
-@@ -5135,9 +5134,11 @@ impl RenderCommandEncoder {
+@@ -5153,9 +5152,11 @@ impl RenderCommandEncoder {
              building.unseen.memory();
          }
          (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
@@ -186,10 +186,10 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
 +        self.in_place_unflagged |= own_inputs
 +            && (!ordered_in_own_inputs
 +                || (commands && self.pass.samples != vk::SampleCountFlags::TYPE_1));
-         self.fetch_tail = separate_fetches && !split_piece;
-         let (bind, first) =
-             building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
-@@ -6646,11 +6647,10 @@ impl RenderCommandEncoder {
+         if separate_fetches {
+             self.fetch_colors = fetch_colors;
+         }
+@@ -6664,11 +6665,10 @@ impl RenderCommandEncoder {
          self.push_filled = false;
      }
  
@@ -205,7 +205,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
      fn ensure_own_inputs(&mut self, want: bool) -> Result<(), Error> {
          if !self.can_upgrade_own_inputs || !want {
              return Ok(());
-@@ -6674,7 +6674,7 @@ impl RenderCommandEncoder {
+@@ -6692,7 +6692,7 @@ impl RenderCommandEncoder {
              self.can_upgrade_own_inputs = false;
              return Ok(());
          }
@@ -214,7 +214,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
          // ending the current rendering, while failure can still leave it intact.
          own.resume(&self.core)?;
          self.execute_deferred(false);
-@@ -6691,9 +6691,12 @@ impl RenderCommandEncoder {
+@@ -6709,9 +6709,12 @@ impl RenderCommandEncoder {
              // pool until it retires.
              unsafe { self.results.pause(building, &core.device, self.command) };
          }
@@ -229,7 +229,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
          if let Some(trace) = building.pass_trace() {
              trace.interrupt();
          }
-@@ -6704,8 +6707,8 @@ impl RenderCommandEncoder {
+@@ -6722,8 +6725,8 @@ impl RenderCommandEncoder {
          self.pass.objects = Some(own);
          self.can_upgrade_own_inputs = false;
          // SAFETY: the command buffer records outside any rendering and keeps each attachment's
@@ -240,7 +240,7 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.drew = false;
          self.owed = false;
-@@ -6714,6 +6717,7 @@ impl RenderCommandEncoder {
+@@ -6732,6 +6735,7 @@ impl RenderCommandEncoder {
          self.in_place_first_pending = true;
          self.in_place_unflagged = false;
          (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
@@ -587,10 +587,10 @@ index c1f7968e452a637f88ab642e051e098083641522..b3be9b7673a06cc3dc1dc40693698122
                  }
                  let mut bytes = vec![0; (WIDE * WIDE * 4) as usize];
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..80d7284f990cf18083b5608ee607bd30f038b769 100644
+index 26c57163571475daa2da9078a88cb220c55f0849..31f5ec7c9afc555dfaafb06a6048a1ed7d9b5ff8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -359,6 +359,7 @@ labels! {
+@@ -360,6 +360,7 @@ labels! {
      DeepThreadgroupsGridWords = "deep_threadgroups_grid_words",
      DeepThreadgroupsLiteralSizes = "deep_threadgroups_literal_sizes",
      DefaultSamplePositions = "default_sample_positions",
