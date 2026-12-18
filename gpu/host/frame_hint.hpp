@@ -652,6 +652,11 @@ class FrameHint {
       eligible = extract_tids(classified);
       if (matches_current_session(eligible)) return;
       if (try_initial(classified, eligible, ranked, n)) return;
+    } else if (same_tids && session_) {
+      // Live TIDs did not change and the previous session is still intact: keep its
+      // accepted size instead of halving down on a refused activity-only rotation.
+      refused(n);
+      return;
     }
 
     const size_t first = n;  // the largest count actually handed over, for the refusal line

@@ -962,6 +962,83 @@ void test_same_tid_activity_and_tier_precedence() {
   }
 }
 
+void test_refused_same_tid_rotation_keeps_session_size() {
+  static std::unordered_map<int32_t, FrameHint::VgpuRole> roles;
+  static std::unordered_map<int32_t, uint64_t> ticks;
+  auto make_seams = []() {
+    auto seams = test_seams();
+    seams.vgpu_role = [](int32_t tid) { return roles[tid]; };
+    seams.thread_ticks = [](int32_t tid, uint64_t* out) {
+      auto it = ticks.find(tid);
+      return it != ticks.end() && (*out = it->second, true);
+    };
+    return seams;
+  };
+  auto setup = [](Fake& fake) {
+    fake.self = 10;
+    fake.window = {11};
+    fake.frame = {12, 13, 14, 15};
+    fake.vgpu = {16};
+    fake.threads = {10, 11, 12, 13, 14, 15, 16};
+    roles = {{16, FrameHint::VgpuRole::kControl}};
+    ticks = {{16, 10}};
+    for (int32_t tid = 100; tid <= 130; ++tid) {
+      fake.vgpu.push_back(tid);
+      fake.threads.push_back(tid);
+      roles[tid] = FrameHint::VgpuRole::kQueue;
+      ticks[tid] = 10;
+    }
+  };
+  auto has_tid = [](const std::vector<int32_t>& tids, int32_t want) {
+    return std::find(tids.begin(), tids.end(), want) != tids.end();
+  };
+
+  // With setThreads: a refused same-TID activity rotation retains the existing 32-thread session
+  // instead of halving down to 16 and getting stuck at 16 on subsequent refreshes.
+  {
+    Fake fake;
+    g = &fake;
+    setup(fake);
+    FrameHint hint(seam_say, make_seams(), &fake);
+    second(hint);
+    check(fake.made.size() == 1 && fake.made[0].size() == 32,
+          "initial session starts at 32 threads before activity rotation");
+
+    fake.refuse_above = 16;
+    ticks[128] += 12;
+    second(hint);
+    second(hint);
+    check(fake.sets == 1 && fake.set_to[0].size() == 32 && fake.closes == 0,
+          "refused same-TID rotation does not shrink an intact 32-thread session");
+    check(logged("was refused") == 1, "refused rotation logs refusal once");
+
+    fake.refuse_above = static_cast<size_t>(-1);
+    ticks[129] += 12;
+    second(hint);
+    second(hint);
+    check(fake.sets == 2 && fake.set_to.back().size() == 32 && has_tid(fake.set_to.back(), 129),
+          "subsequent same-TID rotation keeps all 32 slots instead of shrinking to 16");
+  }
+
+  // Without setThreads (API 33): the previous session was closed, so refusal still falls back.
+  {
+    Fake fake;
+    g = &fake;
+    setup(fake);
+    auto seams = make_seams();
+    seams.set_threads = nullptr;
+    FrameHint hint(seam_say, seams, &fake);
+    second(hint);
+    fake.refuse_above = 16;
+    ticks[128] += 12;
+    second(hint);
+    second(hint);
+    check(fake.closes == 1 && fake.asked == std::vector<size_t>({32, 32, 16}) &&
+              fake.made.back().size() == 16,
+          "without setThreads, a refused same-TID recreate still falls back after closing the old session");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -989,6 +1066,7 @@ int main() {
   test_parse_proc_stat();
   test_active_vgpu_evicts_sleeping_queues_without_idle_churn();
   test_same_tid_activity_and_tier_precedence();
+  test_refused_same_tid_rotation_keeps_session_size();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;
