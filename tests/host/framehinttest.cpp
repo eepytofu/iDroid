@@ -6,6 +6,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -46,6 +47,9 @@ struct Fake {
   std::vector<std::vector<int32_t>> made;           // each create attempt
   std::vector<std::vector<int32_t>> set_to;         // each setThreads'
   std::vector<std::string> log;
+  std::map<int32_t, std::string> guests;  // iOS's threads that stand, by id, with their names
+  bool refuse_guests = false;             // a session with any of them in it is refused
+  int guest_reads = 0;                    // names of iOS's threads read
 };
 
 Fake* g;
@@ -65,10 +69,19 @@ FrameHint::ThreadKind seam_thread_kind(int32_t tid) {
   return FrameHint::ThreadKind::kHost;
 }
 bool has_refused_tid(const int32_t* tids, size_t size) {
+  for (size_t i = 0; i < size; ++i)
+    if (g->refuse_guests && g->guests.count(tids[i])) return true;
   if (!g->refuse_tid) return false;
   for (size_t i = 0; i < size; ++i)
     if (tids[i] == g->refuse_tid) return true;
   return false;
+}
+bool seam_guest_comm(int32_t tid, char (&comm)[64]) {
+  ++g->guest_reads;
+  auto it = g->guests.find(tid);
+  if (it == g->guests.end()) return false;
+  snprintf(comm, sizeof comm, "%s\n", it->second.c_str());
+  return true;
 }
 void* seam_create(void*, const int32_t* tids, size_t size, int64_t) {
   ++g->creates;
@@ -122,6 +135,7 @@ FrameHint::Seams test_seams() {
   seams.now = seam_now;
   seams.self = seam_self;
   seams.thread_kind = seam_thread_kind;
+  seams.guest_comm = seam_guest_comm;
   seams.create = seam_create;
   seams.update_target = seam_update_target;
   seams.report = seam_report;
@@ -671,6 +685,305 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+void test_guest_session() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  hint.add_guest(501);
+  hint.add_guest(777);  // no such thread
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 2 && fake.made[0] == std::vector<int32_t>({101, 102}) &&
+            fake.made[1] == std::vector<int32_t>({500, 501}),
+        "iOS's threads get a session of their own beside the host's");
+  check(fake.reports == std::vector<int64_t>({5000000, 5000000}), "each frame is reported to both sessions");
+  check(fake.targets == std::vector<int64_t>({6000000, 6000000}), "both sessions take the frame's target");
+
+  fake.guests.erase(500);
+  fake.now += 1000000000;
+  hint.report(5000000, 8000000);
+  check(fake.sets == 0, "a guest thread's end waits for the two-second scan");
+  fake.now += 1000000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.size() == 1 && fake.set_to[0] == std::vector<int32_t>({501}),
+        "a guest thread that ended leaves the session");
+
+  fake.guests[501] = "SpringBoard";  // the id is another thread's now
+  fake.guests[502] = "MobileSafari";
+  hint.add_guest(502);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.size() == 2 && fake.set_to[1] == std::vector<int32_t>({502}),
+        "a newly named thread joins at once, a renamed id leaves");
+
+  fake.guests.clear();
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  check(fake.closes == 1, "with none of iOS's threads left, its session closes");
+}
+
+// Where placement scans bring this process's threads, those wait, once due, for the scan's
+// snapshot, frame after frame. iOS's threads keep their own two-second clock all the same: one
+// that ended still leaves the guest's session, and their names are not read at every frame.
+void test_guest_with_placement_scans() {
+  Fake fake;
+  g = &fake;
+  fake.self = 10;
+  fake.threads = {10, 11};
+  fake.guests = {{500, "SpringBoard"}, {501, "backboardd"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  auto frame = [&] { hint.report(4000000, 8000000, true, true); };
+  hint.add_guest(500);
+  hint.add_guest(501);
+  frame();
+  check(fake.scans == 1 && fake.made.size() == 2 && fake.made[1] == std::vector<int32_t>({500, 501}),
+        "with placement scans iOS's threads get their session at the first frame");
+  const int reads = fake.guest_reads;
+  fake.guests.erase(500);
+  fake.now += 2100000000;
+  for (int i = 0; i < 10; ++i) {
+    frame();
+    fake.now += 8000000;
+  }
+  check(fake.scans == 1 && fake.sets == 1, "this process's threads wait for a placement scan");
+  check(fake.set_to.size() == 1 && fake.set_to[0] == std::vector<int32_t>({501}),
+        "a guest thread that ended leaves the session with no placement scan");
+  check(fake.guest_reads - reads == 2, "iOS's threads are read once in two seconds, not at every frame");
+}
+
+void test_guest_resume_and_refusal() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "a"}, {501, "b"}, {502, "c"}, {503, "d"}};
+  fake.refuse_above = 1;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int32_t tid : {500, 501, 502, 503}) hint.add_guest(tid);
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 4 && fake.made[3] == std::vector<int32_t>({503}),
+        "a refused guest session is tried with the latest named half, down to one");
+  fake.now += 300000000;
+  hint.report(5000000, 8000000);
+  check(fake.workload_increases.size() == 2, "idle resume notifies both sessions");
+}
+
+// A session the service holds to fewer threads than iOS named still follows them: the thread it
+// has ends, another is named.
+void test_guest_capped_session_follows() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "a"}, {501, "b"}, {502, "c"}, {503, "d"}};
+  fake.refuse_above = 1;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int32_t tid : {500, 501, 502, 503}) hint.add_guest(tid);
+  hint.report(5000000, 8000000);
+  check(logged("a session of 1 of iOS's 4 threads") == 1, "the log tells a session of part of iOS's threads");
+
+  fake.guests.erase(503);
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.size() == 3 && fake.set_to[0].size() == 3 && fake.set_to[1].size() == 2 &&
+            fake.set_to[2] == std::vector<int32_t>({502}),
+        "when the capped session's thread ends, a refused change is tried smaller, down to one that stands");
+
+  fake.guests[504] = "e";
+  hint.add_guest(504);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.back() == std::vector<int32_t>({504}), "a newly named thread takes the capped session's place");
+
+  // Without setThreads (API 33) the new session is made before the old one is closed.
+  Fake old;
+  g = &old;
+  old.threads = {101};
+  old.guests = {{500, "a"}, {501, "b"}};
+  old.refuse_above = 1;
+  auto seams = test_seams();
+  seams.set_threads = nullptr;
+  FrameHint recreated(seam_say, seams, &old);
+  for (int32_t tid : {500, 501}) recreated.add_guest(tid);
+  recreated.report(5000000, 8000000);
+  check(old.made.back() == std::vector<int32_t>({501}) && old.closes == 0, "a capped session without setThreads");
+  old.guests.erase(501);
+  old.now += 2000000000;
+  recreated.report(5000000, 8000000);
+  check(old.made.back() == std::vector<int32_t>({500}) && old.closes == 1,
+        "without setThreads a thread that stands takes the ended one's place in a new session");
+
+  // A thread the capped session left out, named the compositor's after a frame was reported:
+  // the same threads stand, in another rank, and the session is the compositor's.
+  for (bool set_threads : {true, false}) {
+    Fake late;
+    g = &late;
+    late.threads = {101};
+    late.guests = {{600, "WindowServer"}, {601, "a"}};
+    late.refuse_above = 1;
+    auto late_seams = test_seams();
+    if (!set_threads) late_seams.set_threads = nullptr;
+    FrameHint promoted(seam_say, late_seams, &late);
+    promoted.add_guest(600);
+    promoted.add_guest(601);
+    promoted.report(5000000, 8000000);
+    check(late.made.back() == std::vector<int32_t>({601}), "of two apps under a limit of one, the one named last has the session");
+    promoted.add_guest(600, true);
+    late.now += 10000000;
+    promoted.report(5000000, 8000000);
+    check(set_threads ? !late.set_to.empty() && late.set_to.back() == std::vector<int32_t>({600})
+                      : late.made.back() == std::vector<int32_t>({600}) && late.closes == 1,
+          set_threads ? "an app's thread named the compositor's after a frame takes the capped session"
+                      : "as it does in a new session where there is no setThreads");
+    const int creates = late.creates, sets = late.sets, closes = late.closes;
+    promoted.add_guest(600, true);
+    promoted.add_guest(600);
+    promoted.add_guest(601);
+    for (int i = 0; i < 3; ++i) {
+      late.now += 2000000000;
+      promoted.report(5000000, 8000000);
+    }
+    check(late.creates == creates && late.sets == sets && late.closes == closes,
+          "and nothing is asked for when they are named again as what they are");
+  }
+
+  // Where the session takes them all, a thread named the compositor's changes nothing to ask for.
+  Fake all;
+  g = &all;
+  all.threads = {101};
+  all.guests = {{600, "WindowServer"}, {601, "a"}};
+  FrameHint whole(seam_say, test_seams(), &all);
+  whole.add_guest(600);
+  whole.add_guest(601);
+  whole.report(5000000, 8000000);
+  const int creates = all.creates, sets = all.sets;
+  whole.add_guest(600, true);
+  all.now += 10000000;
+  whole.report(5000000, 8000000);
+  check(all.creates == creates && all.sets == sets && all.closes == 0,
+        "a session of all of iOS's threads is not asked for again when one is named the compositor's");
+}
+
+// What the service made of iOS's threads is not asked again while the same threads stand.
+void test_guest_no_retry_while_threads_stand() {
+  for (bool set_threads : {true, false}) {
+    Fake fake;
+    g = &fake;
+    fake.threads = {101};
+    fake.guests = {{500, "a"}, {501, "b"}, {502, "c"}, {503, "d"}};
+    fake.refuse_above = 1;
+    auto seams = test_seams();
+    if (!set_threads) seams.set_threads = nullptr;
+    FrameHint hint(seam_say, seams, &fake);
+    for (int32_t tid : {500, 501, 502, 503}) hint.add_guest(tid);
+    hint.report(5000000, 8000000);
+    const int creates = fake.creates, sets = fake.sets, closes = fake.closes;
+    for (int i = 0; i < 3; ++i) {
+      fake.now += 2000000000;
+      hint.report(5000000, 8000000);
+    }
+    check(fake.creates == creates && fake.sets == sets && fake.closes == closes,
+          set_threads ? "a session of part of iOS's threads is not asked for again while they stand"
+                      : "nor closed and made again where there is no setThreads");
+  }
+
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests = {{500, "a"}, {501, "b"}, {502, "c"}};
+  fake.refuse_guests = true;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int32_t tid : {500, 501, 502}) hint.add_guest(tid);
+  hint.report(5000000, 8000000);
+  check(fake.asked == std::vector<size_t>({1, 3, 2, 1}), "a refused session of iOS's threads is tried down to one");
+  for (int i = 0; i < 3; ++i) {
+    fake.now += 2000000000;
+    hint.report(5000000, 8000000);
+  }
+  check(fake.creates == 4 && logged("iOS's 3 threads were refused") == 1,
+        "a session of iOS's threads refused down to one is not asked for again while they stand");
+  hint.add_guest(501);  // named again: the same threads still
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.creates == 4, "nor when one of them is named again");
+  fake.guests[503] = "d";
+  hint.add_guest(503);
+  fake.now += 10000000;
+  hint.report(5000000, 8000000);
+  check(fake.creates == 7 && logged("were refused") == 1, "it is asked for again once another is named");
+  fake.refuse_guests = false;
+  fake.guests.erase(500);
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  check(fake.made.back() == std::vector<int32_t>({501, 502, 503}), "and when one ends");
+}
+
+// The thread that gives the compositor's swaps is named once: it keeps its place however many
+// apps are named after it.
+void test_guest_compositor_stays() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests[400] = "backboardd";
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(400, true);
+  for (int32_t tid = 500; tid < 540; ++tid) {
+    fake.guests[tid] = "app";
+    hint.add_guest(tid);
+  }
+  hint.report(5000000, 8000000);
+  std::vector<int32_t> want = {400};
+  for (int32_t tid = 509; tid < 540; ++tid) want.push_back(tid);
+  check(fake.made.size() == 2 && fake.made[1] == want,
+        "of more than 32 named, the session is the compositor's thread and the 31 apps named last");
+
+  for (int32_t tid = 515; tid < 540; ++tid) fake.guests.erase(tid);
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  want = {400};
+  for (int32_t tid = 500; tid < 515; ++tid) want.push_back(tid);
+  check(fake.set_to.size() == 1 && fake.set_to[0] == want,
+        "as apps end, those named before them have their place again beside the compositor's");
+
+  // Far more named than are kept: those that are gone are forgotten first, then the apps named
+  // longest ago, and never the compositor's.
+  for (int32_t tid = 1000; tid < 1400; ++tid) {
+    fake.guests[tid] = "app";
+    hint.add_guest(tid);
+    if (tid < 1390) fake.guests.erase(tid);
+  }
+  for (int32_t tid = 500; tid < 510; ++tid) fake.guests.erase(tid);
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  want = {400, 510, 511, 512, 513, 514};
+  for (int32_t tid = 1390; tid < 1400; ++tid) want.push_back(tid);
+  check(fake.set_to.back() == want, "named threads that ended make room for the ones that stand");
+  for (int32_t tid = 2000; tid < 2400; ++tid) {
+    fake.guests[tid] = "app";
+    hint.add_guest(tid);
+  }
+  for (int32_t tid = 2000; tid < 2400; ++tid) fake.guests.erase(tid);
+  fake.now += 2000000000;
+  hint.report(5000000, 8000000);
+  check(fake.set_to.back() == std::vector<int32_t>({400}),
+        "the compositor's thread is still there after hundreds of apps were named and ended");
+
+  // An app's thread named again as the compositor's is the compositor's from then on.
+  Fake both;
+  g = &both;
+  both.threads = {101};
+  both.guests = {{600, "WindowServer"}, {601, "a"}, {602, "b"}};
+  both.refuse_above = 1;
+  FrameHint second_hint(seam_say, test_seams(), &both);
+  second_hint.add_guest(600);
+  second_hint.add_guest(600, true);
+  second_hint.add_guest(600);
+  second_hint.add_guest(601);
+  second_hint.add_guest(602);
+  second_hint.report(5000000, 8000000);
+  check(both.made.back() == std::vector<int32_t>({600}), "under a limit the compositor's thread comes before the apps'");
+}
+
 void test_driver_and_display_reader_classification() {
   for (const char* comm :
        {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
@@ -763,6 +1076,22 @@ void test_driver_and_display_reader_classification() {
 
 }  // namespace
 
+// A HAL with no sessions is asked for none over iOS's threads either.
+void test_no_hal_no_guest_session() {
+  Fake fake;
+  g = &fake;
+  fake.rate = -1;
+  fake.refuse_above = 0;
+  fake.threads = {101};
+  fake.guests = {{500, "SpringBoard"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(500);
+  second(hint);
+  second(hint);
+  check(fake.asked == std::vector<size_t>({1}) && logged("iOS's") == 0,
+        "without a HAL, no session of iOS's threads is asked for");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -786,6 +1115,13 @@ int main() {
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
+  test_guest_session();
+  test_guest_with_placement_scans();
+  test_guest_resume_and_refusal();
+  test_guest_capped_session_follows();
+  test_guest_no_retry_while_threads_stand();
+  test_guest_compositor_stays();
+  test_no_hal_no_guest_session();
   test_driver_and_display_reader_classification();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);

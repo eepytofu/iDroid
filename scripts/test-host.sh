@@ -51,6 +51,7 @@ HOST_TESTS="
   xattrtest
   pkgspawntest
   bundletest
+  audiolinktest
   torchtest
   wifitest
   fileporttest
@@ -73,6 +74,8 @@ HOST_TESTS="
   framehinttest
   gpulocktest
   frametracetest
+  framepacetest
+  swapimagestest
   peerwatchtest
   keventidletest
   signalkevtest
@@ -202,6 +205,7 @@ if [ -x "$CXX" ]; then
   link_test pkgspawntest  tests/host/pkgspawntest.cpp
   link_test bundletest     tests/host/bundletest.cpp "$OBJ/darwin.o" "$OBJ/path.o" "$OBJ/log.o"
   link_test fileporttest   -Wl,-z,separate-code tests/host/fileporttest.cpp "$OBJ/fileport.o" "$OBJ/ipc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/log.o"
+  link_test audiolinktest  tests/host/audiolinktest.cpp "$OBJ/hostlink.o"
   link_test torchtest      -Wl,-z,separate-code tests/host/torchtest.cpp "$OBJ/torch.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test wifitest       -Wl,-z,separate-code tests/host/wifitest.cpp "$OBJ/wifi.o" "$OBJ/hostlink.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test sensorstest    tests/host/sensorstest.cpp "$OBJ/sensors.o" "$OBJ/shm.o" "$OBJ/counter.o"
@@ -223,6 +227,8 @@ if [ -x "$CXX" ]; then
   link_test framehinttest  tests/host/framehinttest.cpp -ldl
   link_test gpulocktest    tests/host/gpulocktest.cpp kernel/gpu.cpp
   link_test frametracetest tests/host/frametracetest.cpp
+  link_test framepacetest  tests/host/framepacetest.cpp
+  link_test swapimagestest tests/host/swapimagestest.cpp
   link_test peerwatchtest  tests/host/peerwatchtest.cpp
   link_test tsdtest        tests/host/tsdtest.cpp
   link_test pacgatest      tests/host/pacgatest.cpp kernel/pacga.cpp
@@ -261,7 +267,7 @@ if [ -x "$CXX" ]; then
   link_test clipboardrestoretest tests/host/clipboardrestoretest.cpp
   link_test coalitionpolicytest tests/host/coalitionpolicytest.cpp "$OBJ/proc.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/commpage.o"
   link_test systemeventtest tests/host/systemeventtest.cpp
-  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
+  link_test diskimagetest  -Wl,--wrap=opendir tests/host/diskimagetest.cpp "$OBJ/diskimage.o" "$OBJ/bsd_fs.o" "$OBJ/sandbox.o" "$OBJ/path.o" "$OBJ/darwin.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/commpage.o"
   link_test mmaptailtest tests/host/mmaptailtest.cpp
   link_test workqueue_pending tests/host/workqueue_pending.cpp
   link_test sandboxtest    tests/host/sandboxtest.cpp
@@ -394,6 +400,14 @@ if [ "$TARGET" = local ] && [ ! -x build/host/frametracetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/frametracetest.cpp -o build/host/frametracetest
 fi
+if [ "$TARGET" = local ] && [ ! -x build/host/framepacetest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/framepacetest.cpp -o build/host/framepacetest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/swapimagestest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/swapimagestest.cpp -o build/host/swapimagestest
+fi
 if [ "$TARGET" = local ] && [ ! -x build/host/peerwatchtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     tests/host/peerwatchtest.cpp -o build/host/peerwatchtest
@@ -460,6 +474,11 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/acmtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/acmtest.cpp -o build/host/acmtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/audiolinktest ]; then
+    "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+      -ffunction-sections -fdata-sections -Wl,--gc-sections \
+      tests/host/audiolinktest.cpp kernel/hostlink.cpp -o build/host/audiolinktest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/wifitest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
@@ -556,7 +575,7 @@ fi
 if [ "$TARGET" = local ] && [ ! -x build/host/diskimagetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
-    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/path.cpp kernel/darwin.cpp \
+    -Wl,--wrap=opendir tests/host/diskimagetest.cpp kernel/diskimage.cpp kernel/bsd_fs.cpp kernel/sandbox.cpp kernel/path.cpp kernel/darwin.cpp \
     kernel/shm.cpp kernel/counter.cpp kernel/proc.cpp kernel/cred.cpp kernel/commpage.cpp \
     -o build/host/diskimagetest
 fi

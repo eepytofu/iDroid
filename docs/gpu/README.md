@@ -7,6 +7,10 @@ drivers). For build instructions, architecture overview, and test commands, see
 
 ## Documents
 
+- [Compiling iOS pipelines ahead of first use](pipeline-precompile.md) — how gpu-host keeps
+  each pipeline create across GPU cache wipes and compiles them again in the background after
+  a wipe, the narrower cache key, and how to measure
+  first-open hitches with and without it.
 - [Where the frame threads run: the host's CPU placement](soc-cpu-placement.md) — how `gpu-host`
   reads a heterogeneous CPU's clusters from its `cpufreq` policies, which threads it places and
   how often it looks, what a Snapdragon 8s Gen 4 (SM8735) gives, and the log lines that say

@@ -55,7 +55,7 @@ namespace {
 void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... "
-          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
+          "[--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--glass-lead US] [--adaptive-phase] [--no-frame-pace] [--serial SERIAL] [--sileo] [--tweaks] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... "
           "[--scratch DIR] [--pacga-trap] [--battery-socket PATH] [--torch-socket PATH] [--wifi-socket PATH] "
           "[--gamepad SLOT VID PID FLAGS UUID NAME]... [--keyboard SLOT VID PID FLAGS UUID NAME]... [--mouse SLOT VID PID FLAGS UUID NAME]... "
           "[--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] "
@@ -188,9 +188,12 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--serial") && i + 1 < argc) iokit::set_serial(argv[++i]);
     else if (!strcmp(argv[i], "--refresh") && i + 1 < argc) {
-      // The panel's refresh rate. The framebuffer here reports no timing, so Core Animation
-      // takes its display's beat from its default (60 a second) or from this variable of its
-      // render server's environment; its clients learn the rate from the server.
+      // The panel's refresh rate. The framebuffer here reports no timing of its own, so Core
+      // Animation takes its display's beat from its default (60 a second) or from this
+      // variable of its render server's environment; its clients learn the rate from the
+      // server. Where the screen tells when each swap was on the glass, the beat keeps this
+      // rate and takes the screen's phase and exact period (kernel/iokit.cpp, the display's
+      // frame info).
       const int hz = atoi(argv[++i]);
       static char beat[40];
       if (hz >= 10 && hz <= 240) {
@@ -199,6 +202,9 @@ int main(int argc, char** argv) {
         proc::g_panel_env = beat;
       }
     }
+    else if (!strcmp(argv[i], "--glass-lead") && i + 1 < argc) iokit::g_glass_lead_us = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--adaptive-phase")) iokit::g_adaptive_phase = true;
+    else if (!strcmp(argv[i], "--no-frame-pace")) iokit::g_frame_pace = false;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
     else if (!strcmp(argv[i], "--gpu-only") && i + 1 < argc) gpu::allow_only(argv[++i]);
