@@ -3682,6 +3682,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
+        if (d::g_macos_ssv && call >= 80 && call <= 83) return quarantine_file(call, a[2]);
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
         if (call == 182) {
           // Process responsibility query (libquarantine responsibility_get_*).
@@ -3754,15 +3755,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
         memcpy(&threads::g_reg.mach_thread_self_offset, data + 32, 4);
-        // main_qos: the main thread's QoS as a pthread priority. A thread without one is
-        // given the legacy class when it registers (qos_class_main() is then
-        // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
-        // user-interactive instead; spawn's process type is not kept here to tell.
-        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull;
+        // main_qos: the main thread's QoS as a pthread priority (1 << (8 + class - 1), the
+        // relative priority 0xff). As XNU starts it: user-interactive (class 6) where the
+        // process was spawned as an app, otherwise the legacy class (4: qos_class_main() is then
+        // QOS_CLASS_DEFAULT, never unspecified).
+        const bool app = proc::spawned_as_app();
+        uint64_t main_qos = 1u << (8 + (app ? 6 : 4) - 1) | 0xff, hint = 0x16f000000ull;
         memcpy(data + 16, &main_qos, 8);
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
         memcpy(data + 48, &policy, 4);
+        // An app's main thread draws its frames: the GPU's host gives it the frame's
+        // performance hint (gpu.h).
+        if (app) gpu::frame_thread();
       }
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
