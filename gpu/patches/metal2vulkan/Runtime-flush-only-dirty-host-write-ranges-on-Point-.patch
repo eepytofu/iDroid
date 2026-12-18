@@ -845,7 +845,7 @@ index efdc5e51f240a6132298523ee95cbdfc5d3506e4..d2c587ff5a4406b1e31decc6081ca2cd
          Ok(())
      }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index c78ce4ab392ed214a0bbfa060ed580b8d3ee048d..f700cbff570393edba42fd3bcd033a4399f219a0 100644
+index 3a1ac02278adf2a58e0a27dcd840652f38293456..40e6b840bcbb8e3903a12133e226365c44cff5ce 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
 @@ -741,9 +741,11 @@ pub(crate) struct Block {
@@ -933,7 +933,7 @@ index c78ce4ab392ed214a0bbfa060ed580b8d3ee048d..f700cbff570393edba42fd3bcd033a43
          }
      }
  }
-@@ -4199,6 +4244,7 @@ pub(crate) fn sparse_block(
+@@ -4211,6 +4256,7 @@ pub(crate) fn sparse_block(
          dma_buf: None,
          announced: AtomicBool::new(false),
          padded_planes: Default::default(),

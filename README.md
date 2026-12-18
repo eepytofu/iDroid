@@ -117,6 +117,58 @@ The in-app setup guide checks your device automatically. See
    newly restored iPhone. Later boots take under a minute and go straight to the Home Screen
    (there is no lock screen, and the side button does not lock).
 
+### External keyboards
+
+Connect a physical keyboard to Android before boot or while iOS is running. The phone
+accepts up to eight keyboards independently, including standalone keypads that
+Android identifies by their ten numeric keypad keys. To select a layout in iOS, open
+**Settings → General → Keyboard → Hardware Keyboard**. Android forwards key presses.
+iOS handles input methods and key repeat. Leaving the panel releases held keys.
+Unplugging the last keyboard removes it from iOS and restores software input.
+Android can reserve system shortcuts and some keyboards handle Fn internally. Lock lights
+can follow iOS only when Android exposes them as individually controllable lights.
+
+### External mice
+
+Connect a mouse to Android before or while iOS is running. iOS receives up to eight
+independent mice with relative movement, horizontal and vertical scrolling and up to
+eight buttons when Android delivers the extra buttons as distinct keys. Apps can
+use `GCMouse` directly. iDroid does not draw a cursor or turn clicks into touches.
+If a typing keyboard also advertises a mouse, its pointer appears only after actual
+movement, a mouse button press or scrolling. Typing alone does not capture the pointer.
+
+For the iPhone system pointer, enable **Settings → Accessibility → Touch → AssistiveTouch**
+in iOS. **Pointer Style** controls automatic hiding. **Always Show Menu** controls the
+floating menu button.
+
+### Game controllers
+
+Connect up to four controllers to Android before boot or while iOS is running.
+Each has its own sticks, triggers, buttons, player indicator and vibration output.
+Disconnecting one releases its controls without resetting the others. Games use the
+system Game Controller framework. Controller-specific features depend on what Android
+exposes. Player lights and independent motors require support from the controller and
+Android. Nintendo player assignment stays in iOS because Android's Switch LED driver can
+block input across the entire phone. iDroid never opens a light session on these
+controllers or drives raw brightness LEDs as player indicators. Rumble needs Android
+to expose a controller vibrator. For instance, a Switch-compatible controller can
+provide motion but not vibration on a kernel built without Nintendo force feedback.
+
+A left and right Joy-Con automatically share one slot. Existing pairs stay together.
+Disconnect either half to use the other separately. With several unmatched
+halves, Android device order decides the pairs.
+
+On Android 12 or later, controllers can supply their own accelerometer and gyroscope
+and receive RGB light commands. DualShock 4 and DualSense touchpads need absolute
+Android touchpad events. Elite paddles and M1–M4 need distinct key codes. Buttons
+that firmware maps to the same codes as face buttons remain indistinguishable.
+An unambiguously matched USB controller headset can play the guest's audio. Other
+audio routes stay with Android. There is no controller microphone input, programmable
+DualSense trigger resistance, HD audio haptics or vendor configuration editor.
+
+For local builds, run `scripts/build-gamepad.sh` before `scripts/build-apk.sh` to include
+the feedback plug-in. No USB takeover or root is needed.
+
 ### Running in Docker
 
 You can also run iDroid on an `arm64` Linux host (Linux 5.13+) or an Apple Silicon Mac
