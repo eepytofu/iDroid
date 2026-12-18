@@ -35,6 +35,19 @@ inline bool device_owner_policy(const void* request, size_t size) {
   return memchr(name, 0, size - kName) && !strncmp(name, kPrefix, sizeof kPrefix - 1);
 }
 
+// GetEnvironmentVariable (command 0x19): header (8 bytes) followed by the variable's u32
+// id. On macOS, SecurityAgent queries variables 16 and 20 at login for preboot/SmartCard
+// token credentials; answering them with 4 zero bytes makes SecurityAgent treat "" as a
+// paired SmartCard user and poll ctkd for 120 seconds before showing the login window.
+// Answering them as absent (kIOReturnNotFound) lets login proceed immediately, while other
+// variables keep their 4-byte zero reply.
+inline bool absent_env_variable(const void* request, size_t size) {
+  if (size < 8 + 4) return false;
+  uint32_t id = 0;
+  memcpy(&id, static_cast<const uint8_t*>(request) + 8, 4);
+  return id == 16 || id == 20;
+}
+
 // SEPControl's request: the command header (8 bytes: 'DRCS', 0x33, version), the context
 // (16), a parameter count (u32) and that many parameters (type u32, length u32, data), then
 // the input's length (u32) and the input. Sets `length` to the number of bytes the answer

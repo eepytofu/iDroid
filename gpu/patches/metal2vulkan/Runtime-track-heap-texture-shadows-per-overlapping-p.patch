@@ -216,7 +216,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
      }
      unmoved
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5475a0a05 100644
+index 7ddd2461b433da79454684d06f5b65bc66ec081c..3007e7a8d185dd9a6e5f5d935d577d73dddd7cec 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -387,9 +387,9 @@ pub(crate) struct Building {
@@ -240,7 +240,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
                      })),
                      ended: None,
                      times: Times::default(),
-@@ -1653,6 +1653,7 @@ impl Building {
+@@ -1654,6 +1654,7 @@ impl Building {
                  // The images commands wrote go back to their buffers first (`crate::over`).
                  let back = self.last().overs.end();
                  if !back.is_empty() {
@@ -248,7 +248,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
                      // SAFETY: the command buffer records outside any render pass and keeps each
                      // texture, which holds its buffer, until it retires; each image is in its
                      // home layout between commands.
-@@ -1919,9 +1920,6 @@ impl Building {
+@@ -1920,9 +1921,6 @@ impl Building {
          uses: &[(&Arc<Placement>, Access)],
          rendering: bool,
      ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
@@ -258,7 +258,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
          if !rendering && !self.last().signals.is_empty() {
              self.split()?;
          }
-@@ -1936,6 +1934,7 @@ impl Building {
+@@ -1937,6 +1935,7 @@ impl Building {
              .aliased
              .get_or_insert_with(Box::default);
          let marks = self.marks.get_or_insert_with(Box::default);
@@ -266,7 +266,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
          Ok(marks.used(uses, segment, part))
      }
  
-@@ -2761,9 +2760,7 @@ impl Building {
+@@ -2762,9 +2761,7 @@ impl Building {
          if copies.is_empty() {
              return Ok(());
          }
@@ -277,7 +277,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
          let command = self.ordered_command()?;
          let core = Arc::clone(self.device.core());
          // SAFETY: the command buffer records outside any render pass and keeps each texture,
-@@ -2845,10 +2842,7 @@ impl Building {
+@@ -2846,10 +2843,7 @@ impl Building {
      /// Clean shadow subresources known to match the attachment image of `hazard` at this point in
      /// the command buffer.
      pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
@@ -289,7 +289,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
      }
  
      /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
-@@ -2858,33 +2852,23 @@ impl Building {
+@@ -2859,33 +2853,23 @@ impl Building {
          hazard: u32,
          areas: impl IntoIterator<Item = crate::shadow::Area>,
      ) {
@@ -332,7 +332,7 @@ index 1173c807923a580e2e96a9e8fd4a81a99f81cd2e..f4ff0181ba7a3a300cd582f11bffdff5
          }
      }
  
-@@ -2895,15 +2879,8 @@ impl Building {
+@@ -2896,15 +2880,8 @@ impl Building {
          level: u32,
          layers: [u32; 2],
      ) {
@@ -892,7 +892,7 @@ index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..ee3ea3a39c6337ba052c6e9d60e3591e
 +    assert!(clean.is_empty());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..1619bff068e32822af26c2bf08d1173018c258f2 100644
+index c0cb9bc927ede464a6868241c81f30c443a6995e..efbbab007ed2e4359167222e09d73a073e297ddd 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -1502,6 +1502,9 @@ impl Drop for TextureInner {
@@ -934,7 +934,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..1619bff068e32822af26c2bf08d11730
              heap: heap_id,
              place,
              named,
-@@ -6720,9 +6734,12 @@ impl TextureInner {
+@@ -6877,9 +6891,12 @@ impl TextureInner {
          }
      }
  
@@ -949,7 +949,7 @@ index 87b2154e0e0b600ea9f5f24a63a015f36a3fe3c9..1619bff068e32822af26c2bf08d11730
      }
  
      /// Its image: its own, or a view's parent's; `None` for a texture buffer.
-@@ -8973,11 +8990,11 @@ pub(crate) trait TextureObject {
+@@ -9130,11 +9147,11 @@ pub(crate) trait TextureObject {
      }
  
      /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this

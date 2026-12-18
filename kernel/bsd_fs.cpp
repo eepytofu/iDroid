@@ -118,6 +118,13 @@ void fill_statfs(const Mount& m, const char* host_path, uint8_t* out) {
   int32_t iosize = 1 << 20;
   uint64_t blocks = hs.f_blocks * hs.f_bsize / bsize, bfree = hs.f_bfree * hs.f_bsize / bsize,
            bavail = hs.f_bavail * hs.f_bsize / bsize, files = hs.f_files, ffree = hs.f_ffree;
+  // On iOS, "/" is a read-only APFS System snapshot distinct from "/private/var" (Data).
+  // Both back onto the same host partition here, so reporting host used space on "/" makes
+  // lockdownd's com.apple.disk_usage double-count it as TotalSystemCapacity and underflow
+  // TotalDataAvailable negative (TotalDataCapacity - TotalSystemCapacity < 0).
+  if (!d::g_macos_ssv && strcmp(m.on, "/") == 0) {
+    bfree = blocks;
+  }
   memcpy(out + 0, &bsize, 4);
   memcpy(out + 4, &iosize, 4);
   memcpy(out + 8, &blocks, 8);
@@ -141,9 +148,7 @@ int fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return d::EBADF_;
   host_path[n] = 0;
-  size_t rl = path::root_len();
-  if (strncmp(host_path, path::root(), rl) == 0) strcpy(out, host_path[rl] ? host_path + rl : "/");
-  else strcpy(out, host_path);
+  if (!path::strip_root(host_path, out)) strcpy(out, host_path);
   return 0;
 }
 
@@ -576,6 +581,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     struct statfs hs{};
     statfs(host_path, &hs);
     uint64_t total = hs.f_blocks * hs.f_bsize, freeb = hs.f_bfree * hs.f_bsize, avail = hs.f_bavail * hs.f_bsize;
+    if (!d::g_macos_ssv && strcmp(mnt.on, "/") == 0) {
+      freeb = total;
+    }
     // Not in the order of their bits: SPACEUSED follows SPACEAVAIL, the three of the top
     // come before FSTYPENAME, and OWNER before FSSUBTYPE (tests/abi/volattr.c finds XNU's
     // order from pairs of them).
@@ -1198,6 +1206,63 @@ int fchmod_extended(int fd, uint32_t uid, uint32_t gid, int32_t mode) {
   return r;
 }
 
+Sys named_sem_open(const char* nm, int oflag, uint32_t value) {
+  char safe[256], hp[path::kMax];
+  size_t k = 0;
+  for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+  safe[k] = 0;
+  const char* hdir = path::shm_dir();
+  mkdir(hdir, 0777);
+  snprintf(hp, sizeof hp, "%s/sem-%s", hdir, safe);
+  int lf = O_RDWR | O_CLOEXEC;
+  if (oflag & d::O_CREAT_) lf |= O_CREAT;
+  if (oflag & d::O_EXCL_) lf |= O_EXCL;
+  // Created under a private name and linked when its value is in place, so nobody
+  // opens a semaphore without one.
+  int fd = open(hp, O_RDWR | O_CLOEXEC);
+  if (fd >= 0 && (lf & O_EXCL) && (lf & O_CREAT)) { close(fd); return Sys::fail(d::EEXIST_); }
+  if (fd < 0 && (lf & O_CREAT)) {
+    static std::atomic<uint64_t> g_sem_tmp_seq{0};
+    char tmp[path::kMax + 64];
+    for (int attempt = 0; attempt < 256; ++attempt) {
+      snprintf(tmp, sizeof tmp, "%s.%d.%llu", hp, static_cast<int>(getpid()),
+               static_cast<unsigned long long>(g_sem_tmp_seq.fetch_add(1, std::memory_order_relaxed)));
+      fd = open(tmp, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0666);
+      if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0 && errno == EEXIST) errno = EIO;
+    if (fd >= 0) {
+      bool ok = pwrite(fd, &value, 4, 0) == 4 && ftruncate(fd, 4096) == 0;
+      int err = ok ? 0 : errno;
+      // (Not link(): Android's policy forbids hard links here.)
+      if (ok && syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, hp, 1 /*RENAME_NOREPLACE*/) != 0) {
+        err = errno;
+        ok = false;
+      }
+      if (!ok) {
+        close(fd);  // lost a race or failed: clean up staging file
+        unlink(tmp);
+        if (err == EEXIST && !(lf & O_EXCL)) {
+          fd = open(hp, O_RDWR | O_CLOEXEC);
+        } else {
+          fd = -1;
+          errno = err;
+        }
+      }
+    }
+  }
+  return host(fd);
+}
+
+Sys named_sem_unlink(const char* nm) {
+  char safe[256], hp[path::kMax];
+  size_t k = 0;
+  for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
+  safe[k] = 0;
+  snprintf(hp, sizeof hp, "%s/sem-%s", path::shm_dir(), safe);
+  return host(unlink(hp));
+}
+
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
   char hp[path::kMax], hp2[path::kMax], gpath[path::kMax];
   int e;
@@ -1488,7 +1553,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
       std::vector<struct pollfd> fds(gfds, gfds + nfds);
       for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
-      int r = poll(fds.data(), nfds, static_cast<int>(a[2]));
+      const int timeout = static_cast<int>(a[2]);
+      int r;
+      {
+        threads::BlockingGuard bg(timeout != 0);
+        r = poll(fds.data(), nfds, timeout);
+      }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (uint32_t i = 0; i < nfds; ++i) {
         short ev = fds[i].revents & 0x3f;
@@ -1527,7 +1597,11 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         int64_t ms = sec * 1000 + (sub + 999999) / 1000000;
         timeout = ms > INT32_MAX ? INT32_MAX : static_cast<int>(ms);
       }
-      int r = poll(fds.data(), fds.size(), timeout);
+      int r;
+      {
+        threads::BlockingGuard bg(timeout != 0);
+        r = poll(fds.data(), fds.size(), timeout);
+      }
       if (r < 0) { *out = Sys::fail(d::err(errno)); return true; }
       for (int k = 0; k < 3; ++k)
         if (sets[k]) memset(sets[k], 0, (static_cast<size_t>(nd) + 31) / 32 * 4);
@@ -1546,7 +1620,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = Sys::ok(static_cast<uint64_t>(ready));
       return true;
     }
-    case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
+    case B_flock: {
+      const int op = static_cast<int>(a[1]);
+      threads::BlockingGuard bg(!(op & LOCK_NB));
+      *out = host(flock(static_cast<int>(a[0]), op));
+      return true;
+    }
     case B_getdtablesize: *out = Sys::ok(1000); return true;
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
     case B_mkfifo:
@@ -1683,45 +1762,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
       return true;
     }
-    case B_sem_open: case B_sem_unlink: {
-      // POSIX named semaphores: a counter in a file every process can map, kept beside
-      // the shared memory objects (so they too last until the next boot). The guest's
-      // sem_t* is the descriptor.
-      const char* nm = gstr(a[0]);
-      char safe[256];
-      size_t k = 0;
-      for (const char* q = nm; *q && k < sizeof safe - 1; ++q) safe[k++] = *q == '/' ? '_' : *q;
-      safe[k] = 0;
-      const char* hdir = path::shm_dir();
-      mkdir(hdir, 0777);
-      snprintf(hp, sizeof hp, "%s/sem-%s", hdir, safe);
-      if (n == B_sem_unlink) { *out = host(unlink(hp)); return true; }
-      int oflag = static_cast<int>(a[1]);
-      int lf = O_RDWR | O_CLOEXEC;
-      if (oflag & d::O_CREAT_) lf |= O_CREAT;
-      if (oflag & d::O_EXCL_) lf |= O_EXCL;
-      // Created under a private name and linked when its value is in place, so nobody
-      // opens a semaphore without one.
-      int fd = open(hp, O_RDWR | O_CLOEXEC);
-      if (fd >= 0 && (lf & O_EXCL) && (lf & O_CREAT)) { close(fd); *out = Sys::fail(d::EEXIST_); return true; }
-      if (fd < 0 && (lf & O_CREAT)) {
-        char tmp[path::kMax + 32];
-        snprintf(tmp, sizeof tmp, "%s.%d", hp, getpid());
-        fd = open(tmp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
-        if (fd >= 0) {
-          uint32_t v = static_cast<uint32_t>(a[3]);
-          bool ok = pwrite(fd, &v, 4, 0) == 4 && ftruncate(fd, 4096) == 0;
-          // (Not link(): Android's policy forbids hard links here.)
-          if (!ok || syscall(SYS_renameat2, AT_FDCWD, tmp, AT_FDCWD, hp, 1 /*RENAME_NOREPLACE*/) != 0) {
-            close(fd);  // lost a race: the other one's is the semaphore
-            unlink(tmp);
-            fd = ok ? open(hp, O_RDWR | O_CLOEXEC) : -1;
-          }
-        }
-      }
-      *out = host(fd);
+    case B_sem_open:
+      *out = named_sem_open(gstr(a[0]), static_cast<int>(a[1]), static_cast<uint32_t>(a[3]));
       return true;
-    }
+    case B_sem_unlink:
+      *out = named_sem_unlink(gstr(a[0]));
+      return true;
     case B_sem_close: *out = host(close_guest_slot(static_cast<int>(a[0]))); return true;
     case B_sem_wait: case B_sem_wait_nocancel: case B_sem_trywait: case B_sem_post: {
       void* m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, static_cast<int>(a[0]), 0);
@@ -1751,7 +1797,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       char dir_host[path::kMax];
-      path::resolve(dir_guest, true, dir_host);
+      if ((e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
       char ch[path::kMax], cg[path::kMax];
       const size_t hlen = strlen(dir_host);
       const size_t glen = (dir_guest[0] == '/' && dir_guest[1] == '\0') ? 0 : strlen(dir_guest);
@@ -1775,21 +1821,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           auto* de = reinterpret_cast<struct dirent64*>(dbuf + i);
           i += de->d_reclen;
           if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) { pos = de->d_off; continue; }
-          const size_t nlen = strlen(de->d_name);
-          if (hbase < sizeof ch) {
-            const size_t hc = (nlen < sizeof ch - hbase) ? nlen : (sizeof ch - hbase - 1);
-            memcpy(ch + hbase, de->d_name, hc);
-            ch[hbase + hc] = '\0';
-          } else {
-            ch[0] = '\0';
+          const size_t bytes = strlen(de->d_name) + 1;
+          if (hbase + bytes > sizeof ch || gbase + bytes > sizeof cg) {
+            pos = de->d_off;  // Never use a truncated name to look up another entry.
+            continue;
           }
-          if (gbase < sizeof cg) {
-            const size_t gc = (nlen < sizeof cg - gbase) ? nlen : (sizeof cg - gbase - 1);
-            memcpy(cg + gbase, de->d_name, gc);
-            cg[gbase + gc] = '\0';
-          } else {
-            cg[0] = '\0';
-          }
+          memcpy(ch + hbase, de->d_name, bytes);
+          memcpy(cg + gbase, de->d_name, bytes);
           // Built aside: an entry is returned whole or not at all (getattrlist itself
           // truncates what does not fit, and a cut-off record would end the buffer).
           uint64_t left = a[3] - used;
@@ -1797,12 +1835,13 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
                                  1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
                                  /*listed=*/true);
+          if (r.err) { pos = de->d_off; continue; }
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks
           // them by length).
           uint64_t adv = (len + 7) & ~7ull;
-          if (r.err || len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
+          if (len < 4 || len > sizeof rec - 8) { pos = de->d_off; continue; }  // gone meanwhile
           if (adv > left) { full = true; break; }
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
@@ -1974,10 +2013,16 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();
       return true;
-    case B_getpriority: *out = Sys::ok(0); return true;
+    case B_getpriority:
+      *out = a[0] == 6 ? proc::get_darwin_role(static_cast<int32_t>(a[1])) : Sys::ok(0);
+      return true;
     case B_setpriority:
       // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state,
       // as the host's niceness (threads.h). Anything else is accepted and does nothing.
+      if (a[0] == 6) {  // PRIO_DARWIN_ROLE
+        *out = proc::set_darwin_role(static_cast<int32_t>(a[1]), static_cast<int32_t>(a[2]));
+        return true;
+      }
       if (a[0] == 3 && a[1] == 0) threads::qos_nice_background(a[2] & 0x1000);
       *out = Sys::ok();
       return true;

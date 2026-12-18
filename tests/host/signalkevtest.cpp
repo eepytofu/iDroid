@@ -23,6 +23,8 @@
 #include "../../kernel/trap.h"
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 
 ThreadHost* current_thread() { return nullptr; }
 
