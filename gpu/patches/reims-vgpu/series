@@ -51,3 +51,4 @@ bundle-expand-direct-OpenGL-ES-triangle-fans-into-in.patch
 bundle-preserve-OpenGL-ES-clip-and-window-depth-on-i.patch
 reims-vgpu-c-use-jemalloc-on-Android.patch
 Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch
+graphics-show-a-present-once-its-writers-are-submitt.patch

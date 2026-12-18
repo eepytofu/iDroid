@@ -37,7 +37,7 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  8 files changed, 734 insertions(+), 74 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36427cc56b 100644
+index d8788d8ff9c0c94d21ded671f6b7841c8bb397b9..aed27f49c5b3a43bedbadfb552e8bc111ca51da6 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -340,6 +340,8 @@ pub(crate) struct Building {
@@ -49,7 +49,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
      /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
      /// between dispatches leaves them out unless the dispatch after it is indirect, so an
      /// indirect dispatch after such a write needs one that reaches them.
-@@ -710,6 +712,7 @@ impl CommandBuffer {
+@@ -714,6 +716,7 @@ impl CommandBuffer {
                          owed: None,
                          owed_all: false,
                          unseen: Unseen::default(),
@@ -57,7 +57,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
                          args_unordered: false,
                          bound: None,
                          views: crate::bound::Held::default(),
-@@ -1676,6 +1679,7 @@ impl Building {
+@@ -1704,6 +1707,7 @@ impl Building {
                  self.owed = None;
                  self.owed_all = false;
                  self.unseen.seen();
@@ -65,7 +65,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
                  self.args_unordered = false;
                  if let Some(recorder) = &mut self.gpu.recorder {
                      recorder.hazards.clear();
-@@ -1802,6 +1806,7 @@ impl Building {
+@@ -1830,6 +1834,7 @@ impl Building {
      /// signal go in a new segment.
      pub(crate) fn command(&mut self, reach: Reach) -> Result<vk::CommandBuffer, Error> {
          let command = self.current()?;
@@ -73,7 +73,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
          if let Some(owed) = self.owed {
              self.barrier(command, reach, owed.metric());
              self.hazards().clear();
-@@ -1813,7 +1818,9 @@ impl Building {
+@@ -1841,7 +1846,9 @@ impl Building {
      /// ([`owed`](Self::owed)): a dispatch's, which counts its barrier by all of its causes.
      /// Commands after a signal go in a new segment.
      pub(crate) fn current_command(&mut self) -> Result<vk::CommandBuffer, Error> {
@@ -84,7 +84,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
      }
  
      /// The barrier owed before the next command, by the first of its causes; `None` where none
-@@ -1830,23 +1837,28 @@ impl Building {
+@@ -1858,23 +1865,28 @@ impl Building {
          self.owed = None;
          self.owed_all = false;
          self.unseen.seen();
@@ -119,7 +119,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
          match self.unseen.pass(self.owed) {
              reach @ Reach::Fragments if narrow => {
                  // Every earlier command is before the pass's fragments, and what pays what a pass
-@@ -1856,12 +1868,22 @@ impl Building {
+@@ -1884,12 +1896,22 @@ impl Building {
                  self.owed_all = false;
                  self.hazards().clear();
                  self.unseen.narrowed();
@@ -144,7 +144,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
      /// Makes the current segment the next command's, a new one where the last signals, and
      /// begins its command buffer where it has none, what is owed left owed: called before a
      /// command marks what it does in its segment ([`managed_reach`], [`wrote_managed`],
-@@ -1907,6 +1929,7 @@ impl Building {
+@@ -1935,6 +1957,7 @@ impl Building {
          self.tally.count(cause);
          self.owed = None;
          self.owed_all = false;
@@ -152,7 +152,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
          if reach.reaches_indirect() {
              self.args_unordered = false;
          }
-@@ -2038,6 +2061,7 @@ impl Building {
+@@ -2066,6 +2089,7 @@ impl Building {
      /// argument read.
      pub(crate) fn wrote(&mut self) {
          self.args_unordered = true;
@@ -160,7 +160,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
      }
  
      /// Marks the current segment as having executed a compute dispatch that writes buffer memory.
-@@ -2080,6 +2104,7 @@ impl Building {
+@@ -2108,6 +2132,7 @@ impl Building {
      /// everything before it: the command that pays it reads them first, to count it by what that
      /// command depends on.
      pub(crate) fn owe(&mut self, cause: Owed) {
@@ -520,10 +520,10 @@ index 23f491a6310d9a239946d45d1e18028503d12356..aaae1c90e3ef87c41fc5c777a49be5d3
          // A resolve into a resolve image copies its render area into the buffer's bytes, at the
          // texture's pitch, after the barrier that moved the image home; the barrier that orders
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 712b0af34765655b87b4463e647c086b1908a56a..6aaaa805b33a2d2b07c00541bf2c3e7b322ff2a2 100644
+index 26c57163571475daa2da9078a88cb220c55f0849..1f1aa2b840ed17b71c9f84906cec1ff8336a3e9e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -762,6 +762,8 @@ labels! {
+@@ -763,6 +763,8 @@ labels! {
      NarrowClamps = "narrow_clamps",
      NarrowConversions = "narrow_conversions",
      NarrowFloats = "narrow_floats",
