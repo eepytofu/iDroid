@@ -209,6 +209,7 @@ bool on_attached_volume(const char* host_path);
 // the file is outside the guest's root (pipes, sockets, the host's device nodes).
 int32_t volume_dev(const char* host_path, bool* at_root = nullptr);
 int32_t volume_dev(int fd);
+Sys quarantine_file(uint32_t call, uint64_t arg);
 Sys unlink_file(const char* name);
 Sys rename_files(const char* from, const char* to, unsigned flags);
 bool volume_root(const char* guest);

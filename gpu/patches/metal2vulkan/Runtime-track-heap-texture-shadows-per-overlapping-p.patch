@@ -13,34 +13,40 @@ makeAliasable placement remained retained or an unrelated range of any heap
 was written.
 
 Track heap shadow invalidation per overlapping image hazard_id instead:
-- Carry each heap texture's image hazard_id on Moved and texture Links
-  (retaining HeapId on Placement and dropping Placement before recycling the
-  texture id), expose underlying heap-buffer placements from buffer-backed
-  textures, and allow Under::Heap images in TextureObject::shadow_trackable().
-- Invalidate only linked overlapping texture hazard_ids on heap writes (and
-  the written texture itself when not yet State::Fresh in Marks, where a
-  transition from VK_IMAGE_LAYOUT_UNDEFINED discards the whole image).
-- Exclude attachments that overlap another attachment or resolve placement in
-  the same render pass, keep intra-pass Held conservatism on draw_aliases()
-  moves without wiping unrelated cross-pass shadows, and invalidate shadows on
-  post-copy written heap placements, visibility result buffers, and segment
-  end over-buffer write-backs.
+- Carry each heap texture's image hazard_id on Moved, texture Links, and
+  heap Places entries (retaining HeapId on Placement and dropping Placement
+  before recycling the texture id), keep TextureInner::placement() scoped
+  to heap images while exposing in-place buffer-backed textures' exact byte
+  ranges via shadow_buffer_range(), and allow Under::Heap images in
+  TextureObject::shadow_trackable().
+- Invalidate linked overlapping texture hazard_ids on heap writes and on
+  first-use reads of unmoved heap textures (including implicit useHeap:
+  reads) that schedule a transition from VK_IMAGE_LAYOUT_UNDEFINED, plus
+  the texture itself when not yet State::Fresh in Marks.
+- Exclude attachments that overlap another attachment, resolve placement,
+  or in-place buffer-backed attachment range in the same render pass, keep
+  intra-pass Held conservatism on draw_aliases() moves and render-pass
+  useHeap: reads without wiping unrelated cross-pass shadows, and
+  invalidate shadows selectively by Span on image-to-buffer write-backs
+  (record_overs, managed_backs, and segment-end close) so unrelated
+  standalone and non-overlapping heap shadows stay intact.
 
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/alias.rs      |  90 +++++++-
- crates/metal2vulkan-runtime/src/command.rs    |  59 ++----
- crates/metal2vulkan-runtime/src/encoder.rs    |   5 +
- crates/metal2vulkan-runtime/src/hazard.rs     |  78 ++++---
- .../src/render_encoder.rs                     |  48 ++++-
- crates/metal2vulkan-runtime/src/shadow.rs     |  63 ++++++
- .../metal2vulkan-runtime/src/tests/shadow.rs  | 196 +++++++++++++++++-
- crates/metal2vulkan-runtime/src/texture.rs    |  31 ++-
- 8 files changed, 479 insertions(+), 91 deletions(-)
+ crates/metal2vulkan-runtime/src/alias.rs      | 147 +++++-
+ crates/metal2vulkan-runtime/src/command.rs    |  97 ++--
+ crates/metal2vulkan-runtime/src/encoder.rs    |   9 +
+ crates/metal2vulkan-runtime/src/hazard.rs     |  78 ++--
+ .../src/render_encoder.rs                     |  62 ++-
+ crates/metal2vulkan-runtime/src/shadow.rs     |  63 +++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   3 +
+ .../metal2vulkan-runtime/src/tests/shadow.rs  | 436 +++++++++++++++++-
+ crates/metal2vulkan-runtime/src/texture.rs    |  59 ++-
+ 9 files changed, 863 insertions(+), 91 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/alias.rs b/crates/metal2vulkan-runtime/src/alias.rs
-index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e094128cf6e06 100644
+index ad86bc4d7d49837c337b2ea03169a5aeace403b5..cc63872f8c093b566eabb47f1a2c13babc7ccb66 100644
 --- a/crates/metal2vulkan-runtime/src/alias.rs
 +++ b/crates/metal2vulkan-runtime/src/alias.rs
 @@ -61,7 +61,7 @@ use crate::command::DeviceLoss;
@@ -77,7 +83,22 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
  }
  
  /// A placement's links: to textures, which its writes make stale, and a texture's to buffers,
-@@ -202,7 +206,10 @@ impl Places {
+@@ -167,11 +171,12 @@ impl Links {
+     }
+ }
+ 
+-/// A placement in its heap's [`Places`]: its first and past-last byte in the heap's block, and
+-/// itself held weakly.
++/// A placement in its heap's [`Places`]: its first and past-last byte in the heap's block,
++/// its image hazard id (0 for a buffer), and itself held weakly.
+ struct Entry {
+     start: u64,
+     end: u64,
++    hazard: u32,
+     place: Weak<Placement>,
+ }
+ 
+@@ -202,7 +207,10 @@ impl Places {
  
  /// A resource's bytes in its heap: a heap texture's or a heap buffer's.
  pub(crate) struct Placement {
@@ -89,7 +110,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
      /// A texture's image; `None` for a buffer.
      moved: Option<Moved>,
      /// The placements of its heap whose bytes meet its, a buffer's textures alone, changed under
-@@ -232,8 +239,29 @@ impl Placement {
+@@ -232,8 +240,29 @@ impl Placement {
          start: u64,
          end: u64,
          moved: Option<Moved>,
@@ -119,7 +140,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
              heap: Arc::clone(heap),
              moved,
              links: Mutex::new(Links::default()),
-@@ -242,6 +270,7 @@ impl Placement {
+@@ -242,6 +271,7 @@ impl Placement {
              unmoved: AtomicBool::new(false),
          });
          let texture = moved.is_some();
@@ -127,7 +148,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
          let mut places = lock(heap.places());
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          {
-@@ -261,6 +290,7 @@ impl Placement {
+@@ -261,6 +291,7 @@ impl Placement {
              let link = Link {
                  place: Arc::downgrade(&place),
                  stale: Arc::clone(&place.stale),
@@ -135,7 +156,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
              };
              theirs.push(link, texture);
              if !other.linked.swap(true, Relaxed) {
-@@ -269,6 +299,7 @@ impl Placement {
+@@ -269,6 +300,7 @@ impl Placement {
              let link = Link {
                  place: Arc::downgrade(other),
                  stale: Arc::clone(&other.stale),
@@ -143,7 +164,15 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
              };
              links.push(link, other.moved.is_some());
          }
-@@ -301,6 +332,28 @@ impl Placement {
+@@ -286,6 +318,7 @@ impl Placement {
+         let entry = Entry {
+             start,
+             end,
++            hazard,
+             place: Arc::downgrade(&place),
+         };
+         places.of(texture).insert(place.key(), entry);
+@@ -301,6 +334,58 @@ impl Placement {
          self.linked.load(Relaxed)
      }
  
@@ -159,6 +188,18 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
 +            .any(|link| link.hazard == hazard)
 +    }
 +
++    /// Whether a live heap texture with image hazard id `hazard` in this placement's heap meets
++    /// bytes `start..end` of the heap's block.
++    pub(crate) fn overlaps_texture_range(&self, start: u64, end: u64, hazard: u32) -> bool {
++        if !self.linked() || start >= end {
++            return false;
++        }
++        lock(self.heap.places())
++            .textures
++            .values()
++            .any(|entry| entry.hazard == hazard && entry.start < end && start < entry.end)
++    }
++
 +    /// Invalidates in `shadows` every overlapping heap texture linked to this placement.
 +    pub(crate) fn invalidate_linked_shadows(&self, shadows: &mut crate::shadow::Clean) {
 +        if !self.linked() || shadows.is_empty() {
@@ -169,17 +210,35 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
 +        }
 +    }
 +
++    /// Invalidates in `shadows` every live heap texture in this placement's heap whose bytes meet
++    /// `start..end` of the heap's block.
++    pub(crate) fn invalidate_shadows_in_range(
++        &self,
++        start: u64,
++        end: u64,
++        shadows: &mut crate::shadow::Clean,
++    ) {
++        if !self.linked() || start >= end || shadows.is_empty() {
++            return;
++        }
++        for entry in lock(self.heap.places()).textures.values() {
++            if entry.start < end && start < entry.end {
++                shadows.invalidate_image(entry.hazard);
++            }
++        }
++    }
++
      /// A texture that is stale, as the submit thread has staged the segments: its next write
      /// moves it, whether or not a link is left.
      fn owes_move(&self) -> bool {
-@@ -458,6 +511,33 @@ impl Marks {
+@@ -458,6 +543,35 @@ impl Marks {
              .any(|(place, _)| lock(&place.links).all().any(read_here))
      }
  
-+    /// Invalidates in `shadows` every heap texture whose bytes a write in `uses` may change or
-+    /// discard: each overlapping texture linked to a written placement, and any written texture
-+    /// placement not yet [`State::Fresh`] in this command buffer (whose write may move its whole
-+    /// image from `VK_IMAGE_LAYOUT_UNDEFINED`).
++    /// Invalidates in `shadows` every heap texture whose bytes a write or first-use read move in
++    /// `uses` may change or discard: each overlapping texture linked to a written placement or an
++    /// unmoved texture on its first read (`checks`), and any texture placement whose use may move
++    /// its whole image from `VK_IMAGE_LAYOUT_UNDEFINED`.
 +    pub(crate) fn invalidate_shadows(
 +        &self,
 +        uses: &[(&Arc<Placement>, Access)],
@@ -189,13 +248,15 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
 +            return;
 +        }
 +        for &(place, access) in uses {
-+            if !access.writes() {
++            let writes = access.writes();
++            let first_read_move = !writes && place.moved.is_some() && self.checks(place, false);
++            if !writes && !first_read_move {
 +                continue;
 +            }
 +            for link in &lock(&place.links).textures {
 +                shadows.invalidate_image(link.hazard);
 +            }
-+            if self.state(place) != State::Fresh {
++            if first_read_move || self.state(place) != State::Fresh {
 +                if let Some(moved) = place.moved {
 +                    shadows.invalidate_image(moved.hazard);
 +                }
@@ -206,7 +267,33 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
      /// The command's uses `uses` in segment `segment` (from 0), whose part is `part`: the checks
      /// it adds there and its writes, its marks, and the moves it records in place before it, a
      /// texture's once.
-@@ -680,7 +760,7 @@ pub(crate) fn unmoved(core: &Core, block: BlockId) -> Vec<Arc<Placement>> {
+@@ -671,6 +785,25 @@ pub(crate) unsafe fn host_read(core: &Core, command: vk::CommandBuffer, place: &
+     place.left_undefined();
+ }
+ 
++/// Invalidates in `shadows` every live heap texture in `span.block` whose bytes meet
++/// `span.start..span.end`.
++pub(crate) fn invalidate_shadows_in_span(
++    core: &Core,
++    span: crate::over::Span,
++    shadows: &mut crate::shadow::Clean,
++) {
++    if shadows.is_empty() || span.start >= span.end {
++        return;
++    }
++    for heap in core.heap_ids.heaps_in(span.block) {
++        for entry in lock(heap.places().places()).textures.values() {
++            if entry.start < span.end && span.start < entry.end {
++                shadows.invalidate_image(entry.hazard);
++            }
++        }
++    }
++}
++
+ /// The unmoved textures of the heaps in `block` (a `useHeap:`'s), each of which a command may
+ /// reach next through the heap with no declaration: nothing, with no lock taken, where the device
+ /// has none.
+@@ -680,7 +813,7 @@ pub(crate) fn unmoved(core: &Core, block: BlockId) -> Vec<Arc<Placement>> {
      }
      let mut unmoved = Vec::new();
      for heap in core.heap_ids.heaps_in(block) {
@@ -216,7 +303,7 @@ index ad86bc4d7d49837c337b2ea03169a5aeace403b5..ced8c73365158faa8418422cd43e0941
      }
      unmoved
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7dbb3d1bb0f 100644
+index 0adc5fe45b6efebca741185a345a80e90f3188c8..a4563773a1d22f318ebbc6065f3e617ffa3b9682 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -387,9 +387,9 @@ pub(crate) struct Building {
@@ -240,15 +327,38 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7db
                      })),
                      ended: None,
                      times: Times::default(),
-@@ -1657,6 +1657,7 @@ impl Building {
+@@ -1437,6 +1437,22 @@ impl CommandBuffer {
+             .collect()
+     }
+ 
++    /// For the device tests: records clean shadow areas for `texture` in this open command buffer.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn shadow_record_for_test(&self, texture: &Texture, areas: &[crate::shadow::Area]) {
++        let mut state = self.state();
++        let building = (state.building.as_deref_mut()).expect("a command buffer not yet committed");
++        building.shadow_record_clean(texture.hazard_id(), areas.iter().copied());
++    }
++
++    /// For the device tests: clean shadow areas currently tracked for `texture`.
++    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    pub(crate) fn shadow_clean_for_test(&self, texture: &Texture) -> Vec<crate::shadow::Area> {
++        let state = self.state();
++        let building = (state.building.as_deref()).expect("a command buffer not yet committed");
++        building.shadow_clean_for(texture.hazard_id()).to_vec()
++    }
++
+     /// For the device tests: keeps `textures` and `states` until the command buffer retires, as
+     /// an encoder that binds them does.
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1657,6 +1673,7 @@ impl Building {
                  // The images commands wrote go back to their buffers first (`crate::over`).
                  let back = self.last().overs.end();
                  if !back.is_empty() {
-+                    self.shadow_invalidate_all();
++                    self.shadow_invalidate_over_backs(&back);
                      // SAFETY: the command buffer records outside any render pass and keeps each
                      // texture, which holds its buffer, until it retires; each image is in its
                      // home layout between commands.
-@@ -1923,9 +1924,6 @@ impl Building {
+@@ -1923,9 +1940,6 @@ impl Building {
          uses: &[(&Arc<Placement>, Access)],
          rendering: bool,
      ) -> Result<Vec<vk::ImageMemoryBarrier2<'static>>, Error> {
@@ -258,7 +368,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7db
          if !rendering && !self.last().signals.is_empty() {
              self.split()?;
          }
-@@ -1940,6 +1938,7 @@ impl Building {
+@@ -1940,6 +1954,7 @@ impl Building {
              .aliased
              .get_or_insert_with(Box::default);
          let marks = self.marks.get_or_insert_with(Box::default);
@@ -266,18 +376,24 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7db
          Ok(marks.used(uses, segment, part))
      }
  
-@@ -2785,9 +2784,7 @@ impl Building {
-         if copies.is_empty() {
-             return Ok(());
+@@ -2787,6 +2802,8 @@ impl Building {
          }
--        if !copies.into.is_empty() {
--            self.shadow_invalidate_all();
--        }
-+        self.shadow_invalidate_all();
+         if !copies.into.is_empty() {
+             self.shadow_invalidate_all();
++        } else {
++            self.shadow_invalidate_over_backs(&copies.back);
+         }
          let command = self.ordered_command()?;
          let core = Arc::clone(self.device.core());
-         // SAFETY: the command buffer records outside any render pass and keeps each texture,
-@@ -2869,10 +2866,7 @@ impl Building {
+@@ -2810,6 +2827,7 @@ impl Building {
+         let command = self.ordered_command()?;
+         let core = Arc::clone(self.device.core());
+         let copies: Vec<OverCopy> = backs.iter().map(|(_, copy, _)| *copy).collect();
++        self.shadow_invalidate_over_backs(&copies);
+         // SAFETY: the command buffer records outside any render pass and keeps each image, and
+         // each buffer through its texture or below, until it retires; each image is in its home
+         // layout between commands.
+@@ -2869,10 +2887,7 @@ impl Building {
      /// Clean shadow subresources known to match the attachment image of `hazard` at this point in
      /// the command buffer.
      pub(crate) fn shadow_clean_for(&self, hazard: u32) -> &[crate::shadow::Area] {
@@ -289,7 +405,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7db
      }
  
      /// Records non-rendered areas just copied into `hazard`'s shadow so later passes in this
-@@ -2882,33 +2876,23 @@ impl Building {
+@@ -2882,33 +2897,44 @@ impl Building {
          hazard: u32,
          areas: impl IntoIterator<Item = crate::shadow::Area>,
      ) {
@@ -329,10 +445,31 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7db
 +    pub(crate) fn shadow_invalidate_placement(&mut self, place: Option<&Arc<Placement>>) {
 +        if let Some(place) = place {
 +            place.invalidate_linked_shadows(&mut self.shadow_clean);
++        }
++    }
++
++    /// Invalidates tracked heap shadows overlapping an in-place buffer-backed texture's bytes.
++    pub(crate) fn shadow_invalidate_texture_buffer(&mut self, texture: &TextureInner) {
++        if self.shadow_clean.is_empty() {
++            return;
++        }
++        if let Some((place, start, end)) = texture.shadow_buffer_range() {
++            place.invalidate_shadows_in_range(start, end, &mut self.shadow_clean);
++        }
++    }
++
++    /// Invalidates tracked heap shadows whose bytes meet any image-to-buffer write-back in `back`.
++    fn shadow_invalidate_over_backs(&mut self, back: &[crate::texture::OverCopy]) {
++        if self.shadow_clean.is_empty() || back.is_empty() {
++            return;
++        }
++        let core = self.device.core();
++        for copy in back {
++            crate::alias::invalidate_shadows_in_span(core, copy.memory, &mut self.shadow_clean);
          }
      }
  
-@@ -2919,15 +2903,8 @@ impl Building {
+@@ -2919,15 +2945,8 @@ impl Building {
          level: u32,
          layers: [u32; 2],
      ) {
@@ -350,22 +487,42 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..ac7a4191b60ef6cf36ba031b7d94b7db
      }
  
      /// A command writes `texture`: invalidates any cross-pass shadow state for its image and,
+@@ -2935,6 +2954,7 @@ impl Building {
+     /// (`crate::over::ManagedOvers`).
+     pub(crate) fn wrote_texture_managed(&mut self, texture: &impl TextureObject) {
+         self.shadow_invalidate_image(texture.hazard_id());
++        self.shadow_invalidate_texture_buffer(texture.object());
+         self.mark_texture_managed_written(texture);
+     }
+ 
+@@ -2948,6 +2968,7 @@ impl Building {
+         layers: [u32; 2],
+     ) {
+         self.shadow_invalidate_subresource(texture.hazard_id(), level, layers);
++        self.shadow_invalidate_texture_buffer(texture.object());
+         self.mark_texture_managed_written(texture);
+     }
+ 
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..ef84fc5e274de6787bfb63b1535628b6b05b212b 100644
+index 6acdaa0f8785c5913b6c3b8868e409b585cc4e47..3398dc91e00c7e44cf2fa6398e6094c69f8224e7 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
-@@ -1726,6 +1726,11 @@ impl ComputeCommandEncoder {
+@@ -1724,6 +1724,15 @@ impl ComputeCommandEncoder {
+                         (access.writes(), self.textures.get(slot as usize))
+                     {
                          building.shadow_invalidate_image(texture.hazard_id());
-                     }
-                 }
-+                for &(id, access, ref texture, ..) in &self.declared {
-+                    if access.writes() && texture.is_some() {
-+                        building.shadow_invalidate_image(id[0]);
++                        building.shadow_invalidate_texture_buffer(texture);
 +                    }
 +                }
++                for &(id, access, ref texture, ..) in &self.declared {
++                    if access.writes() {
++                        if let Some(texture) = texture.as_deref() {
++                            building.shadow_invalidate_image(id[0]);
++                            building.shadow_invalidate_texture_buffer(texture);
++                        }
+                     }
+                 }
              }
-             let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
-             let written = accesses.overs(interface, true, true);
 diff --git a/crates/metal2vulkan-runtime/src/hazard.rs b/crates/metal2vulkan-runtime/src/hazard.rs
 index a140f044a0fd5ef9f012984f0aa055b5bb90a3f3..ca2af538bc6a47dc61cf82b3278288f782315c90 100644
 --- a/crates/metal2vulkan-runtime/src/hazard.rs
@@ -504,7 +661,7 @@ index a140f044a0fd5ef9f012984f0aa055b5bb90a3f3..ca2af538bc6a47dc61cf82b3278288f7
          state.heaps.insert((block, offset), Arc::downgrade(&id));
          id
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9ab469816 100644
+index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..ffd9d8cf33635809334865eed8650b84d0f99d0c 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -329,8 +329,8 @@ struct Shadowed {
@@ -518,7 +675,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9
      resolved: bool,
      /// Whether non-rendered subresources copied into this shadow can be reused by later passes in
      /// the same command buffer (`TextureObject::shadow_trackable` and not resolved into).
-@@ -3018,6 +3018,7 @@ impl RenderCommandEncoder {
+@@ -3015,6 +3015,7 @@ impl RenderCommandEncoder {
              false,
          );
          building.wrote_managed(&**buffer);
@@ -526,7 +683,17 @@ index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9
          if buffer.is_shared() {
              building.wrote_host();
          }
-@@ -3577,8 +3578,24 @@ impl RenderCommandEncoder {
+@@ -3387,9 +3388,6 @@ impl RenderCommandEncoder {
+         for shadowed in &mut self.shadowed {
+             shadowed.held.written();
+         }
+-        if let Some(building) = self.building.as_deref_mut() {
+-            building.shadow_invalidate_all();
+-        }
+     }
+ 
+     /// Where a copy back the encoder's work took before or inside its rendering left the pass's
+@@ -3579,8 +3577,31 @@ impl RenderCommandEncoder {
                          .expect("an attachment a draw reads is one of its pass's");
                      let a = &target.attachment;
                      let same = texture.shadow_format() == Some(a.format);
@@ -542,9 +709,16 @@ index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9
 +                                        .into_iter()
 +                                        .flatten(),
 +                                )
-+                                .filter_map(|other| TextureObject::object(other).placement())
 +                                .any(|other| {
-+                                    !Arc::ptr_eq(place, other) && other.overlaps_texture(hazard)
++                                    let other = TextureObject::object(other);
++                                    other.placement().is_some_and(|other_place| {
++                                        !Arc::ptr_eq(place, other_place)
++                                            && other_place.overlaps_texture(hazard)
++                                    }) || other.shadow_buffer_range().is_some_and(
++                                        |(buf_place, start, end)| {
++                                            buf_place.overlaps_texture_range(start, end, hazard)
++                                        },
++                                    )
 +                                })
 +                        });
 +                    let resolved = (self.pass.resolving
@@ -553,7 +727,27 @@ index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9
                      let trackable = texture.shadow_trackable() && !resolved;
                      let held = if trackable {
                          let building = (self.building.as_deref()).expect(
-@@ -5053,13 +5070,30 @@ impl RenderCommandEncoder {
+@@ -3895,7 +3916,8 @@ impl RenderCommandEncoder {
+         building.declare_heap(&block);
+         let unmoved = alias::unmoved(building.device.core(), heap);
+         let uses = alias::uses(unmoved.iter().map(|place| (Some(place), Access::Read)));
+-        if !uses.is_empty() {
++        let moved = !uses.is_empty();
++        if moved {
+             // A read moves nothing in place, so the rendering goes on.
+             building.aliases(&uses, true)?;
+         }
+@@ -3904,6 +3926,9 @@ impl RenderCommandEncoder {
+             self.declared.held |= (self.pass.held())
+                 .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
+         }
++        if moved {
++            self.shadows_written();
++        }
+         Ok(())
+     }
+ 
+@@ -5088,11 +5113,30 @@ impl RenderCommandEncoder {
              {
                  building.shadow_invalidate_all();
              } else if let Some(state) = &self.pipeline {
@@ -564,6 +758,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9
                          if let Some(texture) = self.tables[table].texture(slot) {
                              building.shadow_invalidate_image(texture.hazard_id());
 +                            building.shadow_invalidate_placement(texture.placement());
++                            building.shadow_invalidate_texture_buffer(texture);
 +                        }
 +                    }
 +                }
@@ -571,31 +766,19 @@ index 6af935a868ecc742114cc70a1633419d985be806..52c22d3d74791953a0e3f42ee5f822f9
 +                    if access.writes() {
 +                        if let Some(buffer) = self.tables[table].buffer(slot) {
 +                            building.shadow_invalidate_placement(buffer.placement());
-                         }
-                     }
-                 }
-+                for (id, access, texture, _, place) in &self.declared.each {
-+                    if access.writes() {
-+                        if texture.is_some() {
-+                            building.shadow_invalidate_image(id[0]);
 +                        }
-+                        building.shadow_invalidate_placement(place.as_ref());
 +                    }
 +                }
++                for (id, access, texture, _, place) in &self.declared.each {
++                    if access.writes() {
++                        if let Some(texture) = texture.as_deref() {
++                            building.shadow_invalidate_image(id[0]);
++                            building.shadow_invalidate_texture_buffer(texture);
+                         }
++                        building.shadow_invalidate_placement(place.as_ref());
+                     }
+                 }
              }
-         }
-         // A state whose functions may reach a resource no encoder call named, and an execution
-@@ -6248,7 +6282,9 @@ impl RenderCommandEncoder {
-         if moves.is_empty() {
-             return Ok(());
-         }
--        self.shadows_written();
-+        for shadowed in &mut self.shadowed {
-+            shadowed.held.written();
-+        }
-         self.interrupt(false, |building, core| {
-             let command = building.current_command()?;
-             // SAFETY: the rendering ended, and the command buffer keeps each texture it uses
 diff --git a/crates/metal2vulkan-runtime/src/shadow.rs b/crates/metal2vulkan-runtime/src/shadow.rs
 index da5f194f5e077414e904b4349ea6722a48fde49b..0e3e194790219e29762da8ba517ef4db2ce7c3e3 100644
 --- a/crates/metal2vulkan-runtime/src/shadow.rs
@@ -667,8 +850,22 @@ index da5f194f5e077414e904b4349ea6722a48fde49b..0e3e194790219e29762da8ba517ef4db
 +        }
 +    }
 +}
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..3d2cc41d405c8c2310ce874551d7040333f729e1 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -959,6 +959,9 @@ labels! {
+     SetPools = "set_pools",
+     SetPoolsLoop = "set_pools_loop",
+     SetPoolsThreads = "set_pools_threads",
++    ShadowDisjointBufferTexture = "shadow_disjoint_buffer_texture",
++    ShadowFirstReadAlias = "shadow_first_read_alias",
++    ShadowUnrelatedWriteBack = "shadow_unrelated_write_back",
+     SharedOverPassingAGroup = "shared_over_passing_a_group",
+     SignedZeros = "signed_zeros",
+     SimdNanMinMax = "simd_nan_min_max",
 diff --git a/crates/metal2vulkan-runtime/src/tests/shadow.rs b/crates/metal2vulkan-runtime/src/tests/shadow.rs
-index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..ee3ea3a39c6337ba052c6e9d60e3591e5de8fcc8 100644
+index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..68aa2a8d98d58a3fbd889100414bde1b1fd8263e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/shadow.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/shadow.rs
 @@ -26,9 +26,13 @@
@@ -686,116 +883,89 @@ index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..ee3ea3a39c6337ba052c6e9d60e3591e
  
  /// An area of level 0, layer 0.
  fn rect(x: [u32; 2], y: [u32; 2]) -> Area {
-@@ -692,3 +696,193 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
+@@ -692,3 +696,433 @@ fn seeded_shadow_skips_clean_mipmap_levels_across_passes() {
          144 * 144 + 72 * 72 + 36 * 36 * 2 + 18 * 18 * 2 + 9 * 9
      );
  }
 +
-+fn test_texture_placement(
-+    heap: &Arc<HeapPlaces>,
-+    range: std::ops::Range<u64>,
-+    hazard: u32,
-+) -> Arc<Placement> {
++const K: u64 = 1024;
++
++fn heap_tex(heap: &Arc<HeapPlaces>, s: u64, e: u64, hazard: u32) -> Arc<Placement> {
++    let own = Homed {
++        image: vk::Image::from_raw(u64::from(hazard)),
++        home: vk::ImageLayout::GENERAL,
++        aspects: vk::ImageAspectFlags::COLOR,
++    };
 +    let moved = Moved {
 +        hazard,
-+        own: Homed {
-+            image: vk::Image::from_raw(u64::from(hazard)),
-+            home: vk::ImageLayout::GENERAL,
-+            aspects: vk::ImageAspectFlags::COLOR,
-+        },
++        own,
 +        plane: None,
 +    };
-+    Placement::new_for_test(heap, range.start, range.end, Some(moved))
++    Placement::new_for_test(heap, s, e, Some(moved))
 +}
 +
-+fn test_buffer_placement(heap: &Arc<HeapPlaces>, range: std::ops::Range<u64>) -> Arc<Placement> {
-+    Placement::new_for_test(heap, range.start, range.end, None)
++fn heap_buf(heap: &Arc<HeapPlaces>, s: u64, e: u64) -> Arc<Placement> {
++    Placement::new_for_test(heap, s, e, None)
 +}
 +
-+fn apply_heap_uses(
-+    marks: &mut Marks,
-+    aliased: &mut Aliased,
-+    clean: &mut Clean,
-+    raw: &[(&Arc<Placement>, Access)],
-+) {
-+    let linked = alias::uses(raw.iter().map(|&(place, access)| (Some(place), access)));
-+    if !linked.is_empty() {
-+        marks.invalidate_shadows(&linked, clean);
-+        marks.used(&linked, 0, aliased);
++#[derive(Default)]
++struct Track {
++    marks: Marks,
++    aliased: Aliased,
++    clean: Clean,
++}
++
++impl Track {
++    fn apply(&mut self, raw: &[(&Arc<Placement>, Access)]) {
++        let linked = alias::uses(raw.iter().map(|&(p, a)| (Some(p), a)));
++        if !linked.is_empty() {
++            self.marks.invalidate_shadows(&linked, &mut self.clean);
++            self.marks.used(&linked, 0, &mut self.aliased);
++        }
 +    }
 +}
 +
 +#[test]
 +fn non_overlapping_heap_and_standalone_shadows_survive_heap_writes() {
 +    let counts = Arc::new(HeapCounts::default());
-+    let heap_a = HeapPlaces::new(&counts);
-+    let heap_b = HeapPlaces::new(&counts);
-+
-+    let _blur_old = test_texture_placement(&heap_a, 0..256 * 1024, 10);
-+    let blur = test_texture_placement(&heap_a, 0..256 * 1024, 11);
-+    let _other_old = test_texture_placement(&heap_a, 256 * 1024..512 * 1024, 20);
-+    let other = test_texture_placement(&heap_a, 256 * 1024..512 * 1024, 21);
-+    let unlinked = test_texture_placement(&heap_a, 512 * 1024..768 * 1024, 22);
-+    let _tex_under_buf = test_texture_placement(&heap_a, 768 * 1024..832 * 1024, 23);
-+    let buf = test_buffer_placement(&heap_a, 768 * 1024..832 * 1024);
++    let (ha, hb) = (HeapPlaces::new(&counts), HeapPlaces::new(&counts));
++    let _blur_old = heap_tex(&ha, 0, 256 * K, 10);
++    let blur = heap_tex(&ha, 0, 256 * K, 11);
++    let _other_old = heap_tex(&ha, 256 * K, 512 * K, 20);
++    let other = heap_tex(&ha, 256 * K, 512 * K, 21);
++    let unlinked = heap_tex(&ha, 512 * K, 768 * K, 22);
++    let _under_buf = heap_tex(&ha, 768 * K, 832 * K, 23);
++    let buf = heap_buf(&ha, 768 * K, 832 * K);
++    let _hb_old = heap_tex(&hb, 0, 128 * K, 30);
++    let hb_tex = heap_tex(&hb, 0, 128 * K, 31);
 +    assert!(blur.linked() && !unlinked.linked() && buf.linked());
 +
-+    let _heap_b_old = test_texture_placement(&heap_b, 0..128 * 1024, 30);
-+    let heap_b_tex = test_texture_placement(&heap_b, 0..128 * 1024, 31);
-+    let standalone_id = 40;
-+
-+    let mut marks = Marks::default();
-+    let mut aliased = Aliased::default();
-+    let mut clean = Clean::default();
-+
-+    apply_heap_uses(
-+        &mut marks,
-+        &mut aliased,
-+        &mut clean,
-+        &[(&blur, Access::Write), (&heap_b_tex, Access::Write)],
-+    );
-+    clean.record(22, [rect([0, 64], [0, 64])]);
-+    clean.record(23, [rect([0, 32], [0, 32])]);
-+    clean.record(31, [rect([0, 64], [0, 64])]);
-+    clean.record(standalone_id, [rect([0, 128], [0, 128])]);
-+
-+    let pyramid = whole(0, 5, 0, 1, [144, 144]);
-+    let reads: Vec<(Area, bool)> = pyramid.iter().map(|&area| (area, false)).collect();
-+
++    let mut t = Track::default();
++    t.apply(&[(&blur, Access::Write), (&hb_tex, Access::Write)]);
++    for (id, side) in [(22, 64), (23, 32), (31, 64), (40, 128)] {
++        t.clean.record(id, [rect([0, side], [0, side])]);
++    }
++    let pyr = whole(0, 5, 0, 1, [144, 144]);
++    let reads: Vec<_> = pyr.into_iter().map(|a| (a, false)).collect();
 +    for level in 1..5u32 {
-+        apply_heap_uses(
-+            &mut marks,
-+            &mut aliased,
-+            &mut clean,
-+            &[(&blur, Access::Write)],
-+        );
-+        clean.invalidate_subresource(11, level, [0, 1]);
-+
-+        let mut held = Held::seeded(clean.for_image(11));
-+        let planned = held.plan(&reads);
-+        let planned_levels: Vec<u32> = planned.iter().map(|c| c.area.level).collect();
-+        if level == 1 {
-+            assert_eq!(planned_levels, vec![0, 1, 2, 3, 4]);
++        t.apply(&[(&blur, Access::Write)]);
++        t.clean.invalidate_subresource(11, level, [0, 1]);
++        let planned = Held::seeded(t.clean.for_image(11)).plan(&reads);
++        let got: Vec<u32> = planned.iter().map(|c| c.area.level).collect();
++        let want = if level == 1 {
++            vec![0, 1, 2, 3, 4]
 +        } else {
-+            assert_eq!(planned_levels, vec![level - 1, level]);
-+        }
-+        let copied = planned
-+            .iter()
-+            .map(|c| c.area)
-+            .filter(|area| area.level != level);
-+        clean.record(11, copied);
++            vec![level - 1, level]
++        };
++        assert_eq!(got, want);
++        let kept = planned.iter().map(|c| c.area).filter(|a| a.level != level);
++        t.clean.record(11, kept);
 +
-+        apply_heap_uses(
-+            &mut marks,
-+            &mut aliased,
-+            &mut clean,
-+            &[(&other, Access::Write), (&buf, Access::Write)],
-+        );
-+        assert!(clean.for_image(23).is_empty());
-+        assert_eq!(clean.for_image(22), &[rect([0, 64], [0, 64])]);
-+        assert_eq!(clean.for_image(31), &[rect([0, 64], [0, 64])]);
-+        assert_eq!(clean.for_image(standalone_id), &[rect([0, 128], [0, 128])]);
-+        assert!(!clean.for_image(11).is_empty());
++        t.apply(&[(&other, Access::Write), (&buf, Access::Write)]);
++        assert!(t.clean.for_image(23).is_empty() && !t.clean.for_image(11).is_empty());
++        assert_eq!(t.clean.for_image(22), &[rect([0, 64], [0, 64])]);
++        assert_eq!(t.clean.for_image(31), &[rect([0, 64], [0, 64])]);
++        assert_eq!(t.clean.for_image(40), &[rect([0, 128], [0, 128])]);
 +    }
 +}
 +
@@ -803,88 +973,364 @@ index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..ee3ea3a39c6337ba052c6e9d60e3591e
 +fn overlapping_heap_writes_and_mid_command_buffer_aliases_invalidate_shadows_soundly() {
 +    let counts = Arc::new(HeapCounts::default());
 +    let heap = HeapPlaces::new(&counts);
++    let left = heap_tex(&heap, 0, 256 * K, 50);
++    let mid = heap_tex(&heap, 256 * K, 512 * K, 51);
++    let right = heap_tex(&heap, 512 * K, 768 * K, 52);
++    assert!(!left.linked() && !mid.linked() && !right.linked());
 +
-+    // Start with three non-overlapping heap textures (`linked() == false`).
-+    let t_left = test_texture_placement(&heap, 0..256 * 1024, 50);
-+    let t_mid = test_texture_placement(&heap, 256 * 1024..512 * 1024, 51);
-+    let t_right = test_texture_placement(&heap, 512 * 1024..768 * 1024, 52);
-+    assert!(!t_left.linked() && !t_mid.linked() && !t_right.linked());
-+
-+    let mut marks = Marks::default();
-+    let mut aliased = Aliased::default();
-+    let mut clean = Clean::default();
-+
-+    let full = rect([0, 64], [0, 64]);
++    let (mut t, full) = (Track::default(), rect([0, 64], [0, 64]));
 +    for id in [50, 51, 52, 99] {
-+        clean.record(id, [full]);
++        t.clean.record(id, [full]);
 +    }
 +
-+    // Mid-command-buffer `makeAliasable` + sub-allocation spanning the boundary of `t_left` and
-+    // `t_mid` ([128k, 320k)), leaving `t_right` ([512k, 768k)) and standalone `99` untouched.
-+    let bridge_alias = test_texture_placement(&heap, 128 * 1024..320 * 1024, 53);
-+    assert!(t_left.linked() && t_mid.linked() && !t_right.linked());
-+    assert!(bridge_alias.overlaps_texture(50) && bridge_alias.overlaps_texture(51));
-+    assert!(!bridge_alias.overlaps_texture(52));
-+
-+    // Writing `bridge_alias` invalidates both overlapped textures (`50` and `51`) -> zero stale
-+    // shadow reads when `t_left` or `t_mid` is sampled next, while `52` and `99` stay clean.
-+    apply_heap_uses(
-+        &mut marks,
-+        &mut aliased,
-+        &mut clean,
-+        &[(&bridge_alias, Access::Write)],
-+    );
-+    assert!(clean.for_image(50).is_empty());
-+    assert!(clean.for_image(51).is_empty());
-+    assert_eq!(clean.for_image(52), &[full]);
-+    assert_eq!(clean.for_image(99), &[full]);
++    // Mid-CB alias spanning `left` and `mid`, leaving `right` and standalone `99` untouched.
++    let bridge = heap_tex(&heap, 128 * K, 320 * K, 53);
++    assert!(left.linked() && mid.linked() && !right.linked());
++    assert!(bridge.overlaps_texture(50) && bridge.overlaps_texture(51));
++    assert!(!bridge.overlaps_texture(52));
++    t.apply(&[(&bridge, Access::Write)]);
++    assert!(t.clean.for_image(50).is_empty() && t.clean.for_image(51).is_empty());
++    assert_eq!(t.clean.for_image(52), &[full]);
++    assert_eq!(t.clean.for_image(99), &[full]);
 +    assert_eq!(
-+        plan(&mut Held::seeded(clean.for_image(50)), &[full]),
++        plan(&mut Held::seeded(t.clean.for_image(50)), &[full]),
 +        vec![full]
 +    );
 +
-+    // Even if `t_left` had clean areas recorded before a post-alias write moves `t_left` from
-+    // `VK_IMAGE_LAYOUT_UNDEFINED` (`State::Stale`), writing `t_left` discards its whole image first.
-+    clean.record(50, [Area { level: 1, ..full }]);
-+    apply_heap_uses(
-+        &mut marks,
-+        &mut aliased,
-+        &mut clean,
-+        &[(&t_left, Access::Write)],
-+    );
-+    assert!(clean.for_image(50).is_empty());
++    // Writing stale `left` moves its whole image from UNDEFINED and clears its shadow.
++    t.clean.record(50, [Area { level: 1, ..full }]);
++    t.apply(&[(&left, Access::Write)]);
++    assert!(t.clean.for_image(50).is_empty());
 +
-+    // Now `t_left` is `State::Fresh`; a heap buffer (or texture over a heap buffer exposing its
-+    // buffer's placement) overlapping `t_left` reports `overlaps_texture(50)` for same-pass checks
-+    // and invalidates `t_left` on direct placement or encoder writes without touching `52` or `99`.
-+    clean.record(50, [full]);
-+    let overlapping_buf = test_buffer_placement(&heap, 64 * 1024..96 * 1024);
-+    assert!(!Arc::ptr_eq(&t_left, &overlapping_buf) && overlapping_buf.overlaps_texture(50));
-+    assert!(!overlapping_buf.overlaps_texture(52));
-+    overlapping_buf.invalidate_linked_shadows(&mut clean);
-+    assert!(clean.for_image(50).is_empty());
-+    assert_eq!(clean.for_image(52), &[full]);
++    // Overlapping heap buffer invalidates `left` directly, by subrange, and via Marks.
++    let buf = heap_buf(&heap, 0, 512 * K);
++    assert!(!Arc::ptr_eq(&left, &buf) && buf.overlaps_texture(50));
++    assert!(!buf.overlaps_texture(52) && !buf.overlaps_texture_range(256 * K, 512 * K, 50));
++    t.clean.record(50, [full]);
++    buf.invalidate_shadows_in_range(256 * K, 512 * K, &mut t.clean);
++    assert_eq!(t.clean.for_image(50), &[full]);
++    assert!(buf.overlaps_texture_range(64 * K, 128 * K, 50));
++    buf.invalidate_shadows_in_range(64 * K, 128 * K, &mut t.clean);
++    assert!(t.clean.for_image(50).is_empty() && t.clean.for_image(52) == [full]);
 +
-+    clean.record(50, [full]);
-+    apply_heap_uses(
-+        &mut marks,
-+        &mut aliased,
-+        &mut clean,
-+        &[(&overlapping_buf, Access::Write)],
-+    );
-+    assert!(clean.for_image(50).is_empty());
-+    assert_eq!(clean.for_image(52), &[full]);
-+    assert_eq!(clean.for_image(99), &[full]);
++    t.clean.record(50, [full]);
++    t.apply(&[(&buf, Access::Write)]);
++    assert!(t.clean.for_image(50).is_empty());
++    assert_eq!(t.clean.for_image(52), &[full]);
++    assert_eq!(t.clean.for_image(99), &[full]);
++    t.clean.invalidate_all();
++    assert!(t.clean.is_empty());
++}
 +
-+    // Unbound/unknown-range writes (`invalidate_all`) wipe all remaining tracked shadows.
-+    clean.invalidate_all();
-+    assert!(clean.is_empty());
++#[test]
++fn unmoved_alias_first_read_across_segment_invalidates_overlapping_shadow() {
++    let counts = Arc::new(HeapCounts::default());
++    let heap = HeapPlaces::new(&counts);
++    let a = heap_tex(&heap, 0, 256 * K, 60);
++    let other = heap_tex(&heap, 256 * K, 512 * K, 61);
++    let b = heap_tex(&heap, 0, 256 * K, 62);
++    assert!(a.linked() && b.linked() && b.unmoved() && !other.linked());
++
++    let (mut t, mut seg1, full) = (Track::default(), Aliased::default(), rect([0, 64], [0, 64]));
++    t.marks.used(&[(&a, Access::ReadWrite)], 0, &mut t.aliased);
++    for id in [60, 61, 99] {
++        t.clean.record(id, [full]);
++    }
++    let read_b = [(&b, Access::Read)];
++    assert!(t.marks.splits(&read_b, 0));
++    t.marks.invalidate_shadows(&read_b, &mut t.clean);
++    t.marks.used(&read_b, 1, &mut seg1);
++    assert!(t.clean.for_image(60).is_empty());
++    assert_eq!(t.clean.for_image(61), &[full]);
++    assert_eq!(t.clean.for_image(99), &[full]);
++
++    // A second read of B schedules no move and keeps A's re-cached shadow.
++    t.clean.record(60, [full]);
++    assert!(!t.marks.splits(&read_b, 1));
++    t.marks.invalidate_shadows(&read_b, &mut t.clean);
++    t.marks.used(&read_b, 1, &mut seg1);
++    assert_eq!(t.clean.for_image(60), &[full]);
++}
++
++#[cfg(any(m2v_gpu, m2v_cpu_icd))]
++mod on_device {
++    use super::rect;
++    use crate::tests::command::on_device::{each_device, finished};
++    use crate::tests::labels::Label;
++    use crate::texture::TextureObject;
++    use crate::{
++        Block, BufferLayout, CommandBuffer, Device, DispatchType, HeapRange, HostBytes, IndexClass,
++        LoadAction, MemoryClass, PixelFormat, Region, RenderPassDescriptor, StoreAction, Texture,
++        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
++    };
++
++    const AT0: TexturePlace = TexturePlace {
++        slice: 0,
++        level: 0,
++        origin: [0; 3],
++    };
++
++    fn reg(side: u32) -> Region {
++        Region {
++            origin: [0; 3],
++            size: [side, side, 1],
++        }
++    }
++
++    fn private_heap(dev: &Device) -> (Block, HeapRange) {
++        let len = MemoryClass::Private.block_len();
++        let b = dev.take_block(MemoryClass::Private, len).expect("block");
++        let h = HeapRange {
++            block: b.id,
++            offset: 0,
++            len,
++        };
++        (b, h)
++    }
++
++    fn rgba(w: u32, h: u32, mips: u32, read: bool) -> TextureDescriptor {
++        let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, w, h);
++        d.mipmap_level_count = mips;
++        d.usage = TextureUsage::RENDER_TARGET;
++        if read {
++            d.usage |= TextureUsage::SHADER_READ;
++        }
++        d
++    }
++
++    fn run(name: &str, cb: &CommandBuffer) {
++        cb.commit().expect("commit");
++        finished(name, cb);
++        assert_eq!(cb.error(), None, "{name}");
++    }
++
++    fn clear_pass(cb: &CommandBuffer, tex: &Texture) {
++        let mut rp = RenderPassDescriptor::default();
++        let c = &mut rp.color_attachments[0];
++        c.texture = Some(tex.clone());
++        (c.load_action, c.store_action) = (LoadAction::Clear, StoreAction::Store);
++        cb.render_command_encoder(&rp).expect("pass").end_encoding();
++    }
++
++    fn use_heap(cb: &CommandBuffer, block: crate::BlockId) {
++        let mut comp = cb.compute_command_encoder(DispatchType::Serial).expect("c");
++        comp.use_heap(block).expect("use_heap");
++        comp.end_encoding();
++    }
++
++    fn blit_buf(cb: &CommandBuffer, src: &crate::Buffer, dst: &crate::Buffer) {
++        let mut bl = cb.blit_command_encoder().expect("bl");
++        bl.copy_from_buffer_to_buffer(src, 0, dst, 0, 64)
++            .expect("cp");
++        bl.end_encoding();
++    }
++
++    #[test]
++    fn every_device_invalidates_overlapping_shadow_on_unmoved_alias_first_read() {
++        each_device(Label::ShadowFirstReadAlias, |name, _, dev| {
++            let (block, heap) = private_heap(&dev);
++            {
++                let d = rgba(64, 64, 2, true);
++                let fit = dev.heap_texture_size_and_align(&d).expect("fit");
++                let mk = |off| dev.new_heap_texture_for_views(&d, heap, off).expect("ht");
++                let (a, c) = (mk(0), mk(fit.size.next_multiple_of(fit.align)));
++                let s = dev.new_texture_for_views(&d).expect("s");
++                let dst = dev.new_texture_for_views(&d).expect("dst");
++                let b = mk(0);
++                assert!(b.object().placement().expect("b").unmoved());
++
++                let q = dev.new_command_queue(2).expect("q");
++                let cb = q.command_buffer().expect("cb");
++                clear_pass(&cb, &a);
++                let mut bl = cb.blit_command_encoder().expect("bl");
++                bl.copy_from_texture(&a, AT0, [64, 64, 1], &dst, AT0)
++                    .expect("cp");
++                bl.end_encoding();
++                let full = rect([0, 64], [0, 64]);
++                for tex in [&a, &c, &s] {
++                    cb.shadow_record_for_test(tex, &[full]);
++                }
++
++                // `useHeap:` reads unmoved B across a segment boundary, clearing A alone.
++                let before = dev.counters().metrics().heap_moves;
++                use_heap(&cb, block.id);
++                assert_eq!(cb.alias_checks_for_test(), [1, 1], "{name}");
++                assert!(cb.shadow_clean_for_test(&a).is_empty(), "{name}");
++                assert_eq!(cb.shadow_clean_for_test(&c), [full], "{name}");
++                assert_eq!(cb.shadow_clean_for_test(&s), [full], "{name}");
++
++                // A second `useHeap:` schedules no move and keeps A's re-cached shadow.
++                cb.shadow_record_for_test(&a, &[full]);
++                use_heap(&cb, block.id);
++                assert_eq!(cb.shadow_clean_for_test(&a), [full], "{name}");
++                run(name, &cb);
++                assert_eq!(dev.counters().metrics().heap_moves - before, 1, "{name}");
++            }
++            dev.release_block(block).expect("release");
++        });
++    }
++
++    #[test]
++    fn every_device_keeps_disjoint_heap_image_across_buffer_backed_texture_write() {
++        each_device(Label::ShadowDisjointBufferTexture, |name, _, dev| {
++            let _grant = dev.grant_indices(IndexClass::Texture, 4800, 4).expect("g");
++            let (block, heap) = private_heap(&dev);
++            let pb = dev.take_block(MemoryClass::Shared, 4096).expect("pb");
++            {
++                let pf = PixelFormat::RGBA8Unorm;
++                let d = rgba(64, 64, 1, true);
++                let fit = dev.heap_texture_size_and_align(&d).expect("fit");
++                let a = dev.new_heap_texture_for_views(&d, heap, 0).expect("a");
++                let half = fit.size.next_multiple_of(65536).max(65536);
++                let buf = dev.new_heap_buffer(heap, 0, half * 2).expect("buf");
++                let lin = dev.minimum_linear_texture_alignment(pf).expect("lin");
++                let (td, row) = (rgba(16, 16, 1, false), 64u64.next_multiple_of(lin));
++                let disjoint_2d = buf.new_texture(&td, Some(4802), half, row).expect("d2d");
++                let overlap_2d = buf.new_texture(&td, Some(4803), 0, row).expect("o2d");
++                assert!(disjoint_2d.object().placement().is_none());
++                assert!(overlap_2d.object().placement().is_none());
++
++                let tba = dev.minimum_texture_buffer_alignment(pf).expect("tba");
++                let mut tbd = TextureDescriptor::new(TextureType::TextureBuffer, pf, 256, 1);
++                tbd.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
++                let dtb = buf
++                    .new_texture(&tbd, Some(4800), half.next_multiple_of(tba), 1024)
++                    .expect("dtb");
++                let otb = buf.new_texture(&tbd, Some(4801), 0, 1024).expect("otb");
++                let (dp, ds, de) = dtb.object().shadow_buffer_range().expect("d range");
++                let (op, os, oe) = otb.object().shadow_buffer_range().expect("o range");
++                assert!(dtb.object().placement().is_none());
++                assert!(!dp.overlaps_texture_range(ds, de, a.hazard_id()));
++                assert!(op.overlaps_texture_range(os, oe, a.hazard_id()));
++
++                let seed = vec![0x33u8; 64 * 64 * 4];
++                a.replace_region(reg(64), 0, 0, HostBytes::from(&seed[..]), 256, 0)
++                    .expect("s");
++                let patch = dev.new_buffer(pb.id, 0, 1024, Some(0)).expect("p");
++                let q = dev.new_command_queue(2).expect("q");
++                let (before, full) = (dev.counters().metrics().heap_moves, rect([0, 64], [0, 64]));
++
++                // Disjoint buffer texture write keeps A's shadow and avoids false Marks staleness.
++                let cb = q.command_buffer().expect("cb");
++                cb.shadow_record_for_test(&a, &[full]);
++                clear_pass(&cb, &disjoint_2d);
++                assert_eq!(cb.shadow_clean_for_test(&a), [full], "{name}");
++                let mut bl = cb.blit_command_encoder().expect("bl");
++                let lay = BufferLayout {
++                    offset: 0,
++                    bytes_per_row: 64,
++                    bytes_per_image: 0,
++                };
++                let to = TexturePlace {
++                    origin: [40, 40, 0],
++                    ..AT0
++                };
++                bl.copy_from_buffer(&patch, lay, [16, 16, 1], &a, to)
++                    .expect("blit");
++                bl.end_encoding();
++                run(name, &cb);
++                assert_eq!(dev.counters().metrics().heap_moves, before, "{name}");
++
++                let mut got = vec![0u8; 1024];
++                a.get_bytes(&mut got, 64, 0, reg(16), 0, 0).expect("get");
++                assert!(got.iter().all(|&b| b == 0x33), "{name}");
++
++                // Overlapping buffer texture write invalidates A's shadow directly or on write-back.
++                let cb2 = q.command_buffer().expect("cb2");
++                cb2.shadow_record_for_test(&a, &[full]);
++                clear_pass(&cb2, &overlap_2d);
++                if overlap_2d.object().copied_shared() {
++                    blit_buf(&cb2, &buf, &patch);
++                }
++                assert!(cb2.shadow_clean_for_test(&a).is_empty(), "{name}");
++                run(name, &cb2);
++            }
++            dev.release_block(pb).expect("release pb");
++            dev.release_block(block).expect("release heap");
++        });
++    }
++
++    #[test]
++    fn every_device_preserves_standalone_shadow_across_unrelated_buffer_writeback() {
++        each_device(Label::ShadowUnrelatedWriteBack, |name, _, dev| {
++            let _grant = dev.grant_indices(IndexClass::Texture, 4800, 2).expect("g");
++            let a = dev
++                .minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm)
++                .expect("a");
++            let pitch = 64u64.next_multiple_of(a) + a;
++            let blen = (4 * pitch).max(4096);
++            let sh = dev
++                .take_block(MemoryClass::Shared, blen + 4096)
++                .expect("sh");
++            let (hb, heap) = private_heap(&dev);
++            {
++                let (cd, sd) = (rgba(16, 4, 1, false), rgba(64, 64, 2, true));
++                let ubuf = dev.new_buffer(sh.id, 0, blen, Some(0)).expect("ub");
++                let rdst = dev.new_buffer(sh.id, blen, 4096, Some(0)).expect("rd");
++                let uc = ubuf.new_texture(&cd, Some(4800), 0, pitch).expect("uc");
++                let s = dev.new_texture_for_views(&sd).expect("s");
++                let ht = dev.new_heap_texture_for_views(&sd, heap, 0).expect("ht");
++                let hbuf = dev.new_heap_buffer(heap, 0, blen.max(65536)).expect("hb");
++                let hc = hbuf.new_texture(&cd, Some(4801), 0, pitch).expect("hc");
++                assert!(
++                    uc.object().copied_shared() && hc.object().copied_shared(),
++                    "{name}"
++                );
++
++                let ev = dev.new_event().expect("ev");
++                let q = dev.new_command_queue(2).expect("q");
++                let full = rect([0, 64], [0, 64]);
++
++                // Mid-segment back-only copy in `record_overs` via blit reading `ubuf`.
++                let before = dev.counters().metrics().over_copies;
++                let cb1 = q.command_buffer().expect("cb1");
++                clear_pass(&cb1, &uc);
++                for tex in [&s, &ht] {
++                    cb1.shadow_record_for_test(tex, &[full]);
++                }
++                blit_buf(&cb1, &ubuf, &rdst);
++                assert_eq!(cb1.shadow_clean_for_test(&s), [full], "{name}");
++                assert_eq!(cb1.shadow_clean_for_test(&ht), [full], "{name}");
++                run(name, &cb1);
++                assert!(dev.counters().metrics().over_copies > before, "{name}");
++
++                // Segment-end write-backs in `Building::close`: non-heap keeps all, heap hits overlap.
++                let cb2 = q.command_buffer().expect("cb2");
++                clear_pass(&cb2, &uc);
++                for tex in [&s, &ht] {
++                    cb2.shadow_record_for_test(tex, &[full]);
++                }
++                cb2.encode_signal_event(&ev, 1).expect("sig1");
++                clear_pass(&cb2, &hc);
++                assert_eq!(cb2.shadow_clean_for_test(&s), [full], "{name}");
++                assert_eq!(cb2.shadow_clean_for_test(&ht), [full], "{name}");
++                cb2.encode_signal_event(&ev, 2).expect("sig2");
++                let mut b2 = cb2.blit_command_encoder().expect("b2");
++                b2.fill_buffer(&rdst, 0..64, 0).expect("fill");
++                b2.end_encoding();
++                assert_eq!(cb2.shadow_clean_for_test(&s), [full], "{name}");
++                assert!(cb2.shadow_clean_for_test(&ht).is_empty(), "{name}");
++                run(name, &cb2);
++            }
++            dev.release_block(sh).expect("release sh");
++            dev.release_block(hb).expect("release heap");
++        });
++    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c88402502dfffbb7204aec2e751267fc27e5ba7c 100644
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab4d29aa35 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -1568,6 +1568,9 @@ impl Drop for TextureInner {
+@@ -422,6 +422,8 @@ enum Body {
+ /// it once the texture is gone and its elements are null.
+ struct Texels {
+     view: vk::BufferView,
++    /// Bytes covered by `view` from `Named::place.offset` in its backing buffer.
++    range: u64,
+     /// Whether the uniform element and the storage element hold the view.
+     elements: [bool; 2],
+     /// The format's storage texel buffers are written through an image declared without a
+@@ -1568,6 +1570,9 @@ impl Drop for TextureInner {
          if self.two_plane {
              core.counters.fall(Gauge::TwoPlaneTextures);
          }
@@ -894,7 +1340,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c88402502dfffbb7204aec2e751267fc
          // A view's id and image are its parent's, which it keeps.
          if self.view.is_none() {
              if let Some(named) =
-@@ -2622,8 +2625,19 @@ impl Device {
+@@ -2622,8 +2627,19 @@ impl Device {
          // use in the command stream moves it from undefined, after every command before it, and
          // no upload does.
          // A second plane lies past it in the range, and moves with it, to its own home layout.
@@ -914,7 +1360,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c88402502dfffbb7204aec2e751267fc
                  own: Homed {
                      image,
                      home,
-@@ -2800,7 +2814,7 @@ impl Device {
+@@ -2800,7 +2816,7 @@ impl Device {
              unit: plan.unit,
              index,
              word,
@@ -923,22 +1369,46 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c88402502dfffbb7204aec2e751267fc
              heap: heap_id,
              place,
              named,
-@@ -7066,9 +7080,12 @@ impl TextureInner {
-         }
+@@ -7071,6 +7087,38 @@ impl TextureInner {
+         self.place.as_ref()
      }
  
--    /// Its image's placement in its heap, where it was placed in one (`crate::alias`).
-+    /// Its placement in its heap, where it or the buffer it lies over was placed in one
-+    /// (`crate::alias`).
-     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
--        self.place.as_ref()
-+        self.place
-+            .as_ref()
-+            .or_else(|| self.named.as_ref()?.buffer.placement())
-     }
- 
++    /// Backing heap buffer placement and block-relative byte range `start..end` for an in-place
++    /// buffer-backed texture, kept separate from [`Self::placement`] so layout-move tracking stays
++    /// unchanged for disjoint buffer views (`crate::alias`).
++    pub(crate) fn shadow_buffer_range(&self) -> Option<(&Arc<Placement>, u64, u64)> {
++        if self.place.is_some() {
++            return None;
++        }
++        let named = self.named.as_ref()?;
++        let place = named.buffer.placement()?;
++        let multi = self.planes.is_some()
++            || self.two_plane
++            || (self.view.as_ref()).is_some_and(|v| v.parent.planes.is_some());
++        let in_place = named.form == Form::InPlace
++            || (multi
++                && self
++                    .plane_texture()
++                    .is_some_and(|p| p.named.as_ref().is_some_and(|n| n.form == Form::InPlace)));
++        if !in_place {
++            return None;
++        }
++        let whole = named.buffer.span();
++        if multi {
++            return Some((place, whole.start, whole.end));
++        }
++        let len = match &self.body {
++            Body::Image(image) => image.bytes,
++            Body::Texels(texels) => texels.range,
++        };
++        let start = whole.start.saturating_add(named.place.offset);
++        Some((place, start, start.saturating_add(len).min(whole.end)))
++    }
++
      /// Its image: its own, or a view's parent's; `None` for a texture buffer.
-@@ -9363,11 +9380,11 @@ pub(crate) trait TextureObject {
+     fn image_of(&self) -> Option<&Arc<Image>> {
+         match &self.body {
+@@ -9363,11 +9411,11 @@ pub(crate) trait TextureObject {
      }
  
      /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
@@ -954,3 +1424,11 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..c88402502dfffbb7204aec2e751267fc
      }
  
      /// Whether it reads through a swizzle other than each channel's own.
+@@ -10826,6 +10874,7 @@ impl Device {
+             descriptor: d,
+             body: Body::Texels(Texels {
+                 view,
++                range,
+                 elements,
+                 writes: form.writes,
+                 words: form.words.is_some(),

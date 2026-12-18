@@ -614,6 +614,7 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
+        b.environment().put(ShaderPrecompile.ENV, ShaderPrecompile.dir(dir).getPath());
         return b.start();
     }
 
@@ -818,6 +819,7 @@ final class Gpu {
             // A failed cleanup must never leave a reusable key for a later rollback.
             Files.deleteIfExists(marker.toPath());
             resetCaches(dir);
+            ShaderPrecompile.start(ShaderPrecompile.dir(dir));
             if (key == null) return;
         }
         try (FileOutputStream out = new FileOutputStream(marker)) {
