@@ -92,11 +92,18 @@ an app may run a file, and without their debug information: 11 MB more in the pa
 and the Metal bundle among the assets. Opening the app starts the host as a process of
 the app, puts the bundle into the root, and boots iOS with the options
 `scripts/boot-gpu.sh` gives it (`app/src/.../Gpu.java`). No adb, no other user, nothing
-outside the app's sandbox; the frames reach the app's window through the same relay,
-which here only connects.
+outside the app's sandbox. By default the relay forwards the packets and fences in both
+directions. To try a single hop on a normal app boot, put two lines in gpu-host.args:
+`--env` and `IDROID_DISPLAY_DIRECT=1`. Look for `the display: direct app link` in the
+host log. The host connects only to the app process that launched it, not another
+listener with the same UID. While that parent is alive, setup failures retry the direct
+connection rather than switching transports. A surviving guest uses the usual relay
+after an app restart, as do development boots. The display protocol and Vulkan driver
+selection are unchanged.
+Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
-Where the package carries a bundled Mesa driver (`scripts/build-gpu.sh driver`: Turnip for the
-Adreno 6xx and 7xx or PanVK for ARM Mali's kbase, with libadrenotools' hooks and
+Where the package carries bundled Mesa drivers (`scripts/build-gpu.sh driver`: Turnip for the
+Adreno 6xx and 7xx and PanVK for ARM Mali's kbase, with libadrenotools' hooks and
 `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
 **GPU Driver**: Auto, a bundled driver, or the system driver. On a first boot or after the
 package or system changes, Auto tries the device's own driver first; a usable system driver
@@ -109,12 +116,15 @@ on the package's library directory. `files/gpu-driver` keeps which driver the la
 a device with (and an optional third line, `adapt` or `small`, when the winning attempt used
 a reduced mode after a capability refusal), tried first at the next boot while the package
 and the system are the same (an update of either tries the device's own driver at the normal
-floor first again). The
-`driver` part needs Meson, Python's mako, packaging and pyyaml, flex, bison, glslangValidator
-and CMake; `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
+floor first again). The `driver` part builds Turnip from the pinned Mesa and PanVK from the
+pinned JimVulkan/mali-panvk tree. It needs Meson, Python's mako, packaging and pyyaml, flex,
+bison, glslangValidator and CMake; PanVK additionally needs Linux, Ninja, pkg-config, clang,
+LLVM, libclc and the SPIR-V LLVM translator of one major version, and SPIRV-Tools 2024.1 or
+newer. `TURNIP=FILE` takes a `libvulkan_freedreno.so` built elsewhere, with
 `TURNIP_NOTICES=FILE`, its notices (its Mesa, and the copyright notices and terms of what is
-built into it). `PANVK=FILE` takes a PanVK `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`
-([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
+built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES=FILE`;
+`PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
+toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
 Where the host does not start (no GPU the library takes, a package built without
 `build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
@@ -171,7 +181,7 @@ compute workgroup. A version number alone cannot establish compatibility.
 ## The development boot
 
 ```sh
-scripts/gpu-sources.sh          # work/src/reims-vgpu, work/src/metal2vulkan
+scripts/gpu-sources.sh          # work/src: the pinned GPU sources
 scripts/build-gpu.sh            # build/gpu: dist (the library), bundle, host
 scripts/build.sh                # ikernel
 scripts/build-apk.sh            # the app (its package carries the display's relay)
@@ -659,9 +669,12 @@ watch event semaphores or the device cannot export a fence for that submission.
   boot of a new Data volume with the GPU, and a device whose GPU the library refuses,
   have not been run.
 - `cameracaptured` gets no GPU, Core Animation's precompiled pipelines and compressed
-  images are off, SwiftUI's RenderBox draws on the CPU (`scripts/boot-gpu.sh` says why:
-  an Adreno shader compiler crash, and shaders that read the attachment they draw into;
-  RenderBox has not yet been re-tested with the in-place read fixes above).
+  images are off. The Android app enables SwiftUI's RenderBox on the GPU (`RB_DISABLE_GPU=0`)
+  by default on full-floor system Vulkan drivers with full compositor acceleration (verified
+  clean on Galaxy S25 / Adreno 830 with the system driver; Turnip SAFE on Adreno 830 still
+  exhibits rendering corruption and excessive render-pass restarts, so bundled Mesa drivers
+  and small-floor/adapter modes keep `RB_DISABLE_GPU=1`). The development boot script
+  (`scripts/boot-gpu.sh`) keeps `RB_DISABLE_GPU=1` by default.
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
   threadgroup memory and barriers). Its blurs, and its variable blurs' base-mip copy and
   downsample, are switched to render passes for that (on a Mali-G715 one variable-blur kernel
@@ -748,7 +761,8 @@ or the GNU LGPL version 3 or later, at the user's choice. The patches here are c
 them and carry their licenses. `gpu-host` includes reims-vgpu's wire and kext headers and
 links its library.
 
-Turnip is Mesa's, under the MIT license; libadrenotools and its linkernsbypass are Billy Laws',
-under the BSD 2-clause license. Neither is in this repository: `scripts/gpu-sources.sh` fetches
-them, and `scripts/build-apk.sh` adds their licenses to the package's notices
+Turnip is Mesa's, under the MIT license; PanVK is JimVulkan/mali-panvk's fork of Mesa under the
+MIT license, with AOSP gralloc headers under Apache-2.0; libadrenotools and its linkernsbypass
+are Billy Laws', under the BSD 2-clause license. None is in this repository: `scripts/gpu-sources.sh`
+fetches them, and `scripts/build-apk.sh` adds their licenses to the package's notices
 (`build/gpu/driver/LICENSES.txt`).

@@ -2,7 +2,9 @@
 
 package dev.idroid.panel;
 
+import android.content.Context;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioTimestamp;
 import android.media.AudioTrack;
@@ -57,6 +59,45 @@ final class AudioLink {
      */
     int outputLatencyMs() {
         return latencyMs;
+    }
+
+    private AudioDeviceInfo headset;
+    private AudioTrack active;
+
+    // Both input and audio device callbacks can be first on plug or unplug.
+    // Hold the same lock when detaching a track, so callbacks never race release().
+    void devicesChanged(Context context) {
+        if (!running) return;
+        AudioDeviceInfo device = GamepadAudio.headset(context);
+        synchronized (this) {
+            if (!running) return;
+            headset = device;
+            if (active != null) route();
+        }
+    }
+
+    private void route() {
+        AudioDeviceInfo previous = active.getPreferredDevice();
+        if (previous != null) {
+            if (headset != null && previous.getId() == headset.getId()) return;
+            if (!prefer(null)) {
+                // A stale preference that cannot be cleared must not survive
+                // unplug. Reconnect with a fresh track, as for a failed write.
+                try { socket.close(); } catch (IOException ignored) { }
+                return;
+            }
+        }
+        // A disappearing or unsupported sink can reject the request. Leave the
+        // default in effect in that case. Never change Android's global route.
+        if (headset != null) prefer(headset);
+    }
+
+    private boolean prefer(AudioDeviceInfo device) {
+        try {
+            return active.setPreferredDevice(device);
+        } catch (SecurityException | IllegalArgumentException | IllegalStateException | UnsupportedOperationException e) {
+            return false;
+        }
     }
 
     /** Whether the user opted in to system audio effects (normal mixer) for guest audio. */
@@ -146,6 +187,11 @@ final class AudioLink {
                     builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 }
                 track = builder.build();
+                synchronized (this) {
+                    if (!running) break;
+                    active = track;
+                    route();
+                }
                 int bufFrames = Math.max(1, track.getBufferSizeInFrames());
                 int target = Math.min(rate * TARGET_MS / 1000, Math.max(1, bufFrames / 2));
                 // Start as soon as the cushion is queued. A short alert may never fill the
@@ -320,6 +366,7 @@ final class AudioLink {
                 latencyMs = 0;
                 synchronized (this) {
                     socket = null;
+                    active = null;
                 }
                 if (track != null) track.release();
             }

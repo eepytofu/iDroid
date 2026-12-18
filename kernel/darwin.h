@@ -77,8 +77,13 @@ static_assert(sizeof(stat64_) == 144);
 }  // namespace idroid::darwin
 
 struct stat;
+struct rusage;
 namespace idroid::darwin {
 void stat_from_linux(const struct ::stat& in, stat64_* out);
+// struct rusage as Darwin lays it out (144 bytes): the same fields in the same places as
+// Linux's on arm64 (a timeval's microseconds are an int and padding there), but the maximum
+// resident size is in bytes, not KiB.
+void rusage_from_linux(const struct ::rusage& in, void* out);
 inline constexpr char kModeAttr[] = "user.idroid.mode";
 inline constexpr char kBlobLinks[] = "user.idroid.bloblinks";
 // Darwin's dev_t from Linux's: the major in the top 8 bits, the minor in the low 24.

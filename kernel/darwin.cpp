@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -99,6 +100,13 @@ int32_t dev_from_linux(uint64_t dev) {
   uint32_t minor = static_cast<uint32_t>((dev & 0xff) | ((dev >> 12) & 0xfff00));
   // Darwin keeps 8 bits of major and 24 of minor; no device here has a major over 255.
   return static_cast<int32_t>(((major & 0xff) << 24) | (minor & 0xffffff));
+}
+
+void rusage_from_linux(const struct ::rusage& in, void* out) {
+  struct ::rusage r = in;
+  r.ru_maxrss *= 1024;
+  static_assert(sizeof r == 144, "Darwin's struct rusage is 144 bytes");
+  memcpy(out, &r, sizeof r);
 }
 
 void stat_from_linux(const struct ::stat& s, stat64_* o) {
