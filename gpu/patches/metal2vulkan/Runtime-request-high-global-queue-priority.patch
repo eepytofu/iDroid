@@ -1,0 +1,410 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: eepytofu <100450669+eepytofu@users.noreply.github.com>
+Date: Thu, 17 Dec 2026 23:21:51 +0000
+Subject: [PATCH] Runtime: request high global queue priority
+
+When VK_KHR_global_priority or VK_EXT_global_priority_query is listed,
+query VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR and check
+VkQueueFamilyGlobalPriorityPropertiesKHR on the selected graphics+compute
+queue family for VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR.
+
+When HIGH is supported, enable the first listed extension from
+[VK_KHR_global_priority, VK_EXT_global_priority] (without chaining
+VkPhysicalDeviceGlobalPriorityQueryFeaturesKHR into VkDeviceCreateInfo)
+and chain VkDeviceQueueGlobalPriorityCreateInfoKHR(HIGH) onto the runtime
+queue create info. If vkCreateDevice returns VK_ERROR_NOT_PERMITTED_KHR,
+retry once without the global-priority override (defaulting to MEDIUM)
+while preserving features and consumer extension chains in pNext.
+
+Upstream-Status: Pending
+Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/README.md         |  2 +
+ crates/metal2vulkan-runtime/src/device.rs     | 24 ++++-
+ crates/metal2vulkan-runtime/src/floor.rs      | 56 ++++++++++++
+ .../metal2vulkan-runtime/src/tests/device.rs  | 41 +++++++++
+ .../metal2vulkan-runtime/src/tests/floor.rs   | 90 +++++++++++++++++--
+ 5 files changed, 203 insertions(+), 10 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 36547c5a7ca61128ab5e771b78d011ffcd5f2a8b..77ce34a56899cd0fdb899099ea3f48b328a48d5c 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -8345,6 +8345,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+ | `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device |
+ | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
+ | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
++| `VK_KHR_global_priority` | device, the first listed when the queue family supports high global priority | requesting `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` on the runtime queue, falling back to medium if the driver returns `VK_ERROR_NOT_PERMITTED_KHR` |
++| `VK_EXT_global_priority` | device, the first listed when the queue family supports high global priority | the same, where `VK_KHR_global_priority` is not listed and `VK_EXT_global_priority_query` reports high global priority on the queue family |
+ | `VK_EXT_line_rasterization` | device | lines drawn by Bresenham's rule, through `bresenhamLines` below; every venue's driver lists this name (RADV, ANV, lavapipe, NVIDIA's, KosmicKrisp, and the UHD 630's Windows driver, a Vulkan 1.3 device) |
+ | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
+ | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..fdb71c6c7c4846d9730be4c86a5020c85dbe97ee 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -876,9 +876,16 @@ impl Device {
+         // One queue on every device, however many the family offers: the consumer presents on
+         // the queue the runtime renders on.
+         let priorities = [1.0_f32];
+-        let queue_info = vk::DeviceQueueCreateInfo::default()
++        let fallback_queue_info = vk::DeviceQueueCreateInfo::default()
+             .queue_family_index(family)
+             .queue_priorities(&priorities);
++        let mut priority_info = vk::DeviceQueueGlobalPriorityCreateInfoKHR::default()
++            .global_priority(vk::QueueGlobalPriorityKHR::HIGH);
++        let queue_info = if capabilities.global_priority_high {
++            fallback_queue_info.push_next(&mut priority_info)
++        } else {
++            fallback_queue_info
++        };
+         // Every structure of the floor's features goes in the chain: a structure added to
+         // `floor::Features` fails to compile here until it is chained.
+         // SAFETY: as for the floor check.
+@@ -1032,8 +1039,19 @@ impl Device {
+         // SAFETY: `info` and everything it points to live through the call; the floor checked
+         // that the device offers every feature and extension of its own it enables, and
+         // `extension::choose` that it offers each of the consumer's and its features.
+-        let device = unsafe { vk_instance.create_device(raw, &info, None) }
+-            .map_err(Error::vulkan("vkCreateDevice"))?;
++        let device = match unsafe { vk_instance.create_device(raw, &info, None) } {
++            Ok(device) => device,
++            // A driver can advertise HIGH global priority yet deny it to an unprivileged process;
++            // retry once without the override (defaulting to MEDIUM) while keeping `info.p_next`.
++            Err(vk::Result::ERROR_NOT_PERMITTED_KHR) if capabilities.global_priority_high => {
++                info = info.queue_create_infos(std::slice::from_ref(&fallback_queue_info));
++                // SAFETY: as above; `fallback_queue_info` omits the global-priority struct while
++                // `&mut features` and `links` remain live in `info.p_next`.
++                unsafe { vk_instance.create_device(raw, &info, None) }
++                    .map_err(Error::vulkan("vkCreateDevice"))?
++            }
++            Err(error) => return Err(Error::vulkan("vkCreateDevice")(error)),
++        };
+         // The layouts its commands name, and the queues it was made with, gets and submits on,
+         // where a test records them (`tests::layouts`).
+         // SAFETY: the device was made from `vk_instance` with `info` just now, and nothing has
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8772b6b5a 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -46,6 +46,15 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+     ash::ext::calibrated_timestamps::NAME,
+ ];
+ 
++/// The queue global priority extensions, in the order the floor takes them: device creation
++/// enables the first the device lists when the selected queue family reports
++/// `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` via `VK_KHR_global_priority` or
++/// `VK_EXT_global_priority_query`, preferring the KHR extension over the EXT it was promoted from.
++pub(crate) const GLOBAL_PRIORITY_EXTENSIONS: [&CStr; 2] = [
++    ash::khr::global_priority::NAME,
++    ash::ext::global_priority::NAME,
++];
++
+ /// The device extensions device creation enables where the device lists them: the SIMD groups'
+ /// reconvergence modes, each for the optional features of its own, quad control and the fragment
+ /// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` where the device
+@@ -1309,6 +1318,10 @@ pub(crate) struct Queried {
+     /// The time domains each of [`CALIBRATED_TIMESTAMP_EXTENSIONS`] reports by its own query, in
+     /// that order, read where the device lists it.
+     pub(crate) time_domains: [Vec<vk::TimeDomainKHR>; 2],
++    /// Whether the selected graphics+compute queue family reports
++    /// `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` via `VK_KHR_global_priority` or
++    /// `VK_EXT_global_priority_query`.
++    pub(crate) global_priority_high: bool,
+     /// The generated commands' properties, read where the device lists
+     /// `VK_EXT_device_generated_commands`.
+     pub(crate) generated_commands: crate::dgc::DgcProperties,
+@@ -1588,6 +1601,10 @@ pub struct Capabilities {
+     pub constant_views: bool,
+     pub(crate) second_planes: bool,
+     pub(crate) fetch_elements: u32,
++    /// Whether the selected queue family supports `VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR` and
++    /// [`extensions`](Self::extensions) enables the first listed extension of
++    /// [`GLOBAL_PRIORITY_EXTENSIONS`].
++    pub(crate) global_priority_high: bool,
+ }
+ 
+ impl Capabilities {
+@@ -1631,6 +1648,7 @@ impl std::fmt::Debug for Capabilities {
+             .field("queue_family", &self.queue_family)
+             .field("indirect_commands", &self.indirect_commands)
+             .field("constant_views", &self.constant_views)
++            .field("global_priority_high", &self.global_priority_high)
+             .finish_non_exhaustive()
+     }
+ }
+@@ -1717,6 +1735,7 @@ unsafe fn query(
+             families: Vec::new(),
+             memory: vk::PhysicalDeviceMemoryProperties::default(),
+             time_domains: Default::default(),
++            global_priority_high: false,
+             generated_commands: crate::dgc::DgcProperties::default(),
+             tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+             pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+@@ -1791,6 +1810,8 @@ unsafe fn query(
+         let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
+         let mesh_listed = listed(ash::ext::mesh_shader::NAME);
+         let unified_layouts_listed = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name));
++        let global_priority_query_listed = listed(ash::khr::global_priority::NAME)
++            || listed(ash::ext::global_priority_query::NAME);
+ 
+         let Features {
+             core,
+@@ -1823,6 +1844,7 @@ unsafe fn query(
+             unified_layouts,
+             graphics_pipeline_library,
+         } = &mut queried.features;
++        let mut global_priority_query = vk::PhysicalDeviceGlobalPriorityQueryFeaturesKHR::default();
+         let mut features = vk::PhysicalDeviceFeatures2::default()
+             .push_next(&mut *vulkan11)
+             .push_next(&mut *vulkan12)
+@@ -1902,6 +1924,9 @@ unsafe fn query(
+         if library_listed {
+             features = features.push_next(&mut *graphics_pipeline_library);
+         }
++        if global_priority_query_listed {
++            features = features.push_next(&mut global_priority_query);
++        }
+         instance.get_physical_device_features2(physical, &mut features);
+         *core = features.features;
+         vulkan11.p_next = std::ptr::null_mut();
+@@ -1934,6 +1959,25 @@ unsafe fn query(
+         graphics_pipeline_library.p_next = std::ptr::null_mut();
+ 
+         queried.families = instance.get_physical_device_queue_family_properties(physical);
++        if global_priority_query.global_priority_query == vk::TRUE {
++            if let Some(family_index) = queried.families.iter().position(|family| {
++                family
++                    .queue_flags
++                    .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
++            }) {
++                let mut priority_props = vk::QueueFamilyGlobalPriorityPropertiesKHR::default();
++                {
++                    let mut families2 =
++                        vec![vk::QueueFamilyProperties2::default(); queried.families.len()];
++                    families2[family_index] =
++                        families2[family_index].push_next(&mut priority_props);
++                    instance.get_physical_device_queue_family_properties2(physical, &mut families2);
++                }
++                queried.global_priority_high = priority_props
++                    .priorities_as_slice()
++                    .contains(&vk::QueueGlobalPriorityKHR::HIGH);
++            }
++        }
+         queried.memory = instance.get_physical_device_memory_properties(physical);
+         // Each calibration extension's own query, where the device lists it (Vulkan resolves a
+         // listed device extension's instance commands); a device whose domains cannot be listed
+@@ -2149,6 +2193,16 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     let second_planes = sampled_budget_fits(device, 4 * TEXTURES, colors);
+     let constant_views = kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS);
+     let fetch_elements = fetch_elements(device, &features, second_planes, constant_views);
++    let global_priority_extension = (device.global_priority_high
++        && (listed(ash::khr::global_priority::NAME)
++            || listed(ash::ext::global_priority_query::NAME)))
++    .then(|| {
++        GLOBAL_PRIORITY_EXTENSIONS
++            .into_iter()
++            .find(|&extension| listed(extension))
++    })
++    .flatten();
++    let global_priority_high = global_priority_extension.is_some();
+     Ok(Capabilities {
+         float16: features.vulkan12.shader_float16 == vk::TRUE,
+         storage_read_without_format: features.core.shader_storage_image_read_without_format
+@@ -2211,6 +2265,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+                     })
+                     .map(|(extension, _)| extension),
+             )
++            .chain(global_priority_extension)
+             .collect(),
+         queue_family,
+         memory: device.memory,
+@@ -2218,6 +2273,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+         constant_views,
+         second_planes,
+         fetch_elements,
++        global_priority_high,
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan-runtime/src/tests/device.rs b/crates/metal2vulkan-runtime/src/tests/device.rs
+index 4934778ec7ddd2d2bd9a701ed7ff91b7178c449b..736f79216df78704bd84c22775e04f53988c56fb 100644
+--- a/crates/metal2vulkan-runtime/src/tests/device.rs
++++ b/crates/metal2vulkan-runtime/src/tests/device.rs
+@@ -736,6 +736,47 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
+             (floor::CALIBRATED_TIMESTAMP_EXTENSIONS.into_iter())
+                 .find(|&extension| lists(extension) && calibrates(extension)),
+         );
++        let mut global_priority_high = false;
++        if lists(ash::khr::global_priority::NAME) || lists(ash::ext::global_priority_query::NAME) {
++            let mut query_features = vk::PhysicalDeviceGlobalPriorityQueryFeaturesKHR::default();
++            {
++                let mut features =
++                    vk::PhysicalDeviceFeatures2::default().push_next(&mut query_features);
++                // SAFETY: as above; `query_features` lives through the call.
++                unsafe { vk_instance.get_physical_device_features2(physical.raw(), &mut features) };
++            }
++            if query_features.global_priority_query == vk::TRUE {
++                // SAFETY: as above.
++                let count = unsafe {
++                    vk_instance.get_physical_device_queue_family_properties2_len(physical.raw())
++                };
++                let family = device.raw().queue_family_index as usize;
++                if family < count {
++                    let mut priority_props = vk::QueueFamilyGlobalPriorityPropertiesKHR::default();
++                    {
++                        let mut families = vec![vk::QueueFamilyProperties2::default(); count];
++                        families[family] = families[family].push_next(&mut priority_props);
++                        // SAFETY: as above; `priority_props` lives through the call.
++                        unsafe {
++                            vk_instance.get_physical_device_queue_family_properties2(
++                                physical.raw(),
++                                &mut families,
++                            )
++                        };
++                    }
++                    global_priority_high = priority_props
++                        .priorities_as_slice()
++                        .contains(&vk::QueueGlobalPriorityKHR::HIGH);
++                }
++            }
++        }
++        if global_priority_high {
++            expected.extend(
++                floor::GLOBAL_PRIORITY_EXTENSIONS
++                    .into_iter()
++                    .find(|&extension| lists(extension)),
++            );
++        }
+         if maintenance && offered {
+             expected.push(swapchain);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
+index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..a3c60db71920f8fbd7ecc23e755da5797c900b73 100644
+--- a/crates/metal2vulkan-runtime/src/tests/floor.rs
++++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
+@@ -9,13 +9,13 @@ use crate::floor::{
+     IndirectCommandLimits, MemoryTypes, Missing, Queried, ALPHA_TO_ONE, ATTACHMENT_READS,
+     ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS, BORDER_SWIZZLE,
+     BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, CLIP_DISTANCES, DEVICE_EXTENSIONS,
+-    DUAL_SOURCE_BLENDS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES, INDIRECT_COMMANDS,
+-    INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS, LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS,
+-    MULTI_VIEWPORTS, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS,
+-    PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY, PORTABILITY_STATED, PRIVATE_MEMORY,
+-    QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY, STEP_RATES, TESS_POINT_SIZES,
+-    TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS, UNIFIED_LAYOUTS,
+-    UNIFIED_LAYOUT_EXTENSIONS, VERSION, VERTEX_STORES, VIEWPORT_INDEX,
++    DUAL_SOURCE_BLENDS, EXTENDED_DYNAMIC_STATE, FAULT_REPORTS, FILL_MODES,
++    GLOBAL_PRIORITY_EXTENSIONS, INDIRECT_COMMANDS, INSTANCE_EXTENSIONS, LINEAR_ATTACHMENTS,
++    LOGIC_OPS, MEMORY_FLAG_NAMES, MIN_LOD_CLAMPS, MULTI_VIEWPORTS, OPTIONAL, OPTIONAL_EXTENSIONS,
++    OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_ROBUSTNESS, PIXEL_INTERLOCK, PORTABILITY,
++    PORTABILITY_STATED, PRIVATE_MEMORY, QUAD_CONTROL, REQUIRED, RING_MEMORY, SHARED_MEMORY,
++    STEP_RATES, TESS_POINT_SIZES, TILE_IMAGE_EXTENSIONS, TIMESTAMP_BITS, TIME_DOMAINS,
++    UNIFIED_LAYOUTS, UNIFIED_LAYOUT_EXTENSIONS, VERSION, VERTEX_STORES, VIEWPORT_INDEX,
+ };
+ use ash::vk;
+ use std::collections::BTreeSet;
+@@ -156,6 +156,7 @@ pub(super) fn at_the_floor() -> Queried {
+         }],
+         memory: memory(&[DEVICE_LOCAL, SHARED_MEMORY, RING_MEMORY]),
+         time_domains: Default::default(),
++        global_priority_high: false,
+         generated_commands: crate::dgc::DgcProperties::default(),
+         tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+         pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+@@ -2405,6 +2406,12 @@ fn the_readme_states_the_floor() {
+                 "device, the first listed whose query holds both time domains",
+             )
+         }))
++        .chain(GLOBAL_PRIORITY_EXTENSIONS.iter().map(|name| {
++            (
++                name,
++                "device, the first listed when the queue family supports high global priority",
++            )
++        }))
+         .chain(
+             OPTIONAL_EXTENSIONS
+                 .iter()
+@@ -2462,6 +2469,7 @@ fn the_readme_states_the_floor() {
+         .collect();
+     let created: BTreeSet<String> = crate::floor::creation_extensions()
+         .chain(CALIBRATED_TIMESTAMP_EXTENSIONS)
++        .chain(GLOBAL_PRIORITY_EXTENSIONS)
+         .map(|name| name.to_string_lossy().into_owned())
+         .collect();
+     let placed: BTreeSet<String> = (code.iter())
+@@ -3041,6 +3049,74 @@ fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains
+     assert!(chosen(&device).is_empty());
+ }
+ 
++/// Queue global priority is optional: a device without high global priority support stays above
++/// the floor and enables neither global priority extension.
++#[test]
++fn a_device_without_global_priority_is_above_the_floor() {
++    let capabilities = decide(&at_the_floor()).expect("a device without global priority");
++    assert!(!capabilities.global_priority_high);
++    for extension in GLOBAL_PRIORITY_EXTENSIONS {
++        assert!(!capabilities.extensions.contains(&extension));
++    }
++}
++
++/// Device creation prefers `VK_KHR_global_priority` over `VK_EXT_global_priority` when the queue
++/// family reports `HIGH` global priority, falls back to `VK_EXT_global_priority` when only EXT +
++/// `VK_EXT_global_priority_query` are listed, and disables both cleanly when `HIGH` is absent or
++/// the query extension is unsupported.
++#[test]
++fn global_priority_high_prefers_khr_falls_back_to_ext_and_disables_when_unsupported() {
++    let [khr, ext] = GLOBAL_PRIORITY_EXTENSIONS;
++    let query = ash::ext::global_priority_query::NAME;
++    assert_eq!(
++        [khr, ext],
++        [
++            ash::khr::global_priority::NAME,
++            ash::ext::global_priority::NAME
++        ]
++    );
++    let chosen = |device: &Queried| {
++        let caps = decide(device).expect("a device with or without global priority");
++        let exts = caps
++            .extensions
++            .into_iter()
++            .filter(|name| GLOBAL_PRIORITY_EXTENSIONS.contains(name) || *name == query)
++            .collect::<Vec<_>>();
++        (caps.global_priority_high, exts)
++    };
++
++    // (a) KHR + HIGH supported (alone or alongside EXT): enables KHR alone.
++    let mut device = at_the_floor();
++    device.extensions.push(khr.to_owned());
++    device.global_priority_high = true;
++    assert_eq!(chosen(&device), (true, vec![khr]));
++
++    device.extensions.extend([ext.to_owned(), query.to_owned()]);
++    assert_eq!(chosen(&device), (true, vec![khr]));
++
++    // (b) Only EXT + EXT_global_priority_query + HIGH supported: falls back to EXT alone.
++    device.extensions.retain(|name| name.as_c_str() != khr);
++    assert_eq!(chosen(&device), (true, vec![ext]));
++
++    // (c) HIGH absent or query unsupported: disabled cleanly.
++    device.global_priority_high = false;
++    assert_eq!(chosen(&device), (false, vec![]));
++
++    let mut khr_no_high = at_the_floor();
++    khr_no_high.extensions.push(khr.to_owned());
++    assert_eq!(chosen(&khr_no_high), (false, vec![]));
++
++    let mut ext_without_query = at_the_floor();
++    ext_without_query.extensions.push(ext.to_owned());
++    ext_without_query.global_priority_high = true;
++    assert_eq!(chosen(&ext_without_query), (false, vec![]));
++
++    let mut query_without_ext = at_the_floor();
++    query_without_ext.extensions.push(query.to_owned());
++    query_without_ext.global_priority_high = true;
++    assert_eq!(chosen(&query_without_ext), (false, vec![]));
++}
++
+ /// Only a device using render pass objects can order input attachments. Even one reporting
+ /// all three aspects enables just colour, and the translator sees precisely that choice.
+ #[test]
