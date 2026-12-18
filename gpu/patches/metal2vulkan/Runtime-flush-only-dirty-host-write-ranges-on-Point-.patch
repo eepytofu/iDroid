@@ -757,10 +757,10 @@ index d910a9d4b12c0ebc717e55fda7ba45fafdfd2329..b36902566f86a0697cd89cf5bc062a83
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 0adc5fe45b6efebca741185a345a80e90f3188c8..28a22da73a35ac7b40f046bc65e041a490cbf2a7 100644
+index d8788d8ff9c0c94d21ded671f6b7841c8bb397b9..aca5f5097beceffc9f6e7057c9edbb949abaf851 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -2020,17 +2020,9 @@ impl Building {
+@@ -2048,17 +2048,9 @@ impl Building {
      /// through addresses alone (`crate::coherence`).
      pub(crate) fn declare_heap(&mut self, heap: &Arc<Block>) {
          self.keep_block(heap);
@@ -781,7 +781,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..28a22da73a35ac7b40f046bc65e041a4
          }
      }
  
-@@ -2601,7 +2593,8 @@ impl Building {
+@@ -2629,7 +2621,8 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -791,7 +791,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..28a22da73a35ac7b40f046bc65e041a4
          }
      }
  
-@@ -2615,7 +2608,9 @@ impl Building {
+@@ -2643,7 +2636,9 @@ impl Building {
          };
          self.gpu.kept.wrote_blocks.insert(id);
          if let Some(held) = self.coherence() {
@@ -942,7 +942,7 @@ index 3a1ac02278adf2a58e0a27dcd840652f38293456..40e6b840bcbb8e3903a12133e226365c
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..b781f5f87cbeb76ec3c0b8766d9c11c5eef516e9 100644
+index c841a632d12db404453191ff2199e33c8f11caa6..c8aa51dd9b5e1c7671f6d3190069b2e5a64e00ba 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -73,7 +73,7 @@
@@ -954,7 +954,7 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..b781f5f87cbeb76ec3c0b8766d9c11c5
  use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Handler, Pending, Segment};
  use crate::complete;
  use crate::counters::{Counters, Gauge, Metric, Part, Site, home_moves};
-@@ -4031,17 +4031,7 @@ fn submit(
+@@ -4034,17 +4034,7 @@ fn submit(
          if let Some(flushes) = flushes {
              let Flushes { reached, copied } = *flushes;
              if let Some(coherence) = &core.coherence {
@@ -1314,7 +1314,7 @@ index ae4337093146c473c8d788d14f3dc4d67c298404..974515012177b8a510b712c4ef2cad7a
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..4f8c1e56b8f27d27c94b3b5f982591a021713141 100644
+index 26c57163571475daa2da9078a88cb220c55f0849..96e1a046ede27f21389fc8b9de851c7a417407c8 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -176,6 +176,9 @@ labels! {

@@ -127,6 +127,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
+| `--bluetooth-socket PATH` | [Bluetooth discovery, pairing and GATT](architecture.md#bluetooth-discovery-pairing-and-gatt) on iPhone14,7 (24B156). The panel supplies its private socket on Android 12+ with BLE. Use the iOS Bluetooth switch. A command-line kernel needs a separate socket server. |
 | `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone and macOS guests. Off by default. |
 | `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guests, including supported macOS Aerial movies. Off by default. |
 | `--vp9-decoder`, `--av1-decoder` | Experimental [macOS video playback](../spikes/avplayer/README.md#macos-video-playback) through Android hardware. Off by default. Each decoder flag can be used independently. |

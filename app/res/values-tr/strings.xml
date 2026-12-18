@@ -242,6 +242,7 @@
     <string name="settings_audio_effects_off">Düşük gecikmeli yol (varsayılan), zil sesi ve titreşimi eşzamanlı tutar</string>
     <string name="settings_camera">iPhone kamerası</string>
     <string name="settings_camera_detail">Kameraya ihtiyacınız olmadığında belleği ve GPU kullanımını azaltmak için kapatın. Bir sonraki iOS başlatmasında etkili olur.</string>
+    <string name="bluetooth_permission_off">iOS’ta Bluetooth cihazlarını bulmak için Android’de iDroid uygulama izinlerinden Yakındaki cihazlar iznini verin ve iOS’ta Bluetooth’u tekrar açın.</string>
     <string name="camera_permission_off">Android\'de iDroid uygulamasının ayarlarından kamera erişimine izin verin.</string>
     <string name="camera_wide">Ultra geniş açıyı tercih et</string>
     <string name="camera_wide_detail">iPhone\'un arka kamerası bir sonraki açılışında en geniş görüş açısını kullanır. iOS\'taki yakınlaştırma etiketleri değişmez.</string>

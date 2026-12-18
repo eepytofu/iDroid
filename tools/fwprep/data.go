@@ -25,11 +25,15 @@ import (
 // lockscreen leaves the phone's lock screen as the firmware has it.
 func prepareData(root, ikernel string, lockscreen bool) error {
 	v := filepath.Join(root, "private/var")
+	devID, err := ensureDeviceIdentity(root)
+	if err != nil {
+		return fmt.Errorf("device identity: %w", err)
+	}
 	// The xART gigalocker SEP makes at restore, named after the platform UUID (gethostuuid).
 	if err := os.MkdirAll(filepath.Join(root, "private/xarts"), 0o755); err != nil {
 		return err
 	}
-	if err := touch(filepath.Join(root, "private/xarts/6B0E3C9A-1D27-4F2A-9C11-D27A00000001.gl")); err != nil {
+	if err := touch(filepath.Join(root, "private/xarts", devID.UUID+".gl")); err != nil {
 		return err
 	}
 	for _, d := range []string{"tmp", "vm", "boot", "containers/Shared/SystemGroup", "containers/Data/System",
