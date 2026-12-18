@@ -105,6 +105,104 @@ bool lookup_local_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap,
                      const char* stale = nullptr);
 
+// The volumes attached at run time (disk images: kernel/diskimage.cpp), kept in the mount
+// table (bsd_fs.cpp) with the fixed ones; the table is in shm (init_ino_cache makes it).
+// add_volume gives the new volume's fsid, -1 when the table is full, or -2 when a volume is
+// attached or reserved at on already (a reservation whose attach was killed is freed first).
+// Guest paths. from: f_mntfromname; name: the volume's (getattrlist ATTR_VOL_NAME); image: the
+// image's path; size and free: the volume's (statfs), in bytes. pending: only reserved (its
+// folder is not there yet): read-only already (on_attached_volume), but no query sees it (the
+// mount table, is_volume, volume_of_image, list_volumes) until publish_volume with its fsid;
+// cancel_volume with it gives the slot back. Both only from the process that reserved it. A
+// reservation whose process is gone (an attach killed in the middle: no such process, or a
+// zombie) is settled by the next add_volume or read-only check that meets it: freed, unless its
+// folder is in place already, carrying token (diskimage::kMarkAttr; the attach was killed
+// between moving it there and publishing it), then published: a volume mounted, read-only,
+// that an eject takes away, never a writable folder the next boot deletes. One whose process
+// cannot be told about (/proc unreadable) is kept.
+int add_volume(const char* on, const char* from, const char* name, uint32_t flags, const char* image,
+               uint64_t image_dev, uint64_t image_ino, uint64_t size, uint64_t free, bool pending = false,
+               const char* token = nullptr);
+bool publish_volume(int32_t fsid);
+bool cancel_volume(int32_t fsid);
+// The attached volumes (hdiutil info): at most cap of them, and how many.
+struct AttachedVolume {
+  char on[256], image[1024];
+  int32_t fsid;
+  uint64_t size;
+};
+int list_volumes(AttachedVolume* out, int cap);
+bool remove_volume(const char* on);
+// An attach or eject is about to make (or move a volume into) a hidden folder of /Volumes
+// (diskimage::in_hidden_folder), and it is gone again: while one may be there, a descriptor's
+// file is looked at by the read-only checks too (read_only_folders). Their paths are read-only
+// whatever this says. One killed in the middle never says it is gone: its folder stays, until
+// the next boot, and so does the look at descriptors.
+void hidden_folder_made();
+void hidden_folder_gone();
+
+// The places of /Volumes, against an attach putting a volume where a guest is making something.
+// A guest call that makes a new entry under /Volumes (open with O_CREAT, mkdir, mkfifo,
+// symlink, link, rename's or clonefile's destination) holds this from its read-only check to
+// its host call; an attach holds it while it reserves its mount point (add_volume). So the
+// entry is made either before the reservation, and the mount point is no longer empty for the
+// volume to move into (the attach takes another name or fails), or after it, and the check
+// refuses it (EROFS): never into a volume placed in between, which an eject or the next boot
+// deletes. A shared lock, taken over from a holder that died. Held only for paths under
+// /Volumes; with nothing attached ever, nothing is taken.
+class VolumePlaces {
+ public:
+  explicit VolumePlaces(const char* host_path);  // held when host_path is under the guest's /Volumes
+  VolumePlaces(const char* a, const char* b);    // held when either is (a rename: RENAME_SWAP makes both)
+  VolumePlaces();                                // held (an attach)
+  ~VolumePlaces();
+  VolumePlaces(const VolumePlaces&) = delete;
+  VolumePlaces& operator=(const VolumePlaces&) = delete;
+
+ private:
+  bool held_ = false;
+};
+
+// Whether a host path is in the guest's /Volumes (not /Volumes itself).
+bool under_volumes(const char* host_path);
+
+// A destructive open (write, create, truncate, append) of host_path under /Volumes, which may
+// wait (a FIFO's peer, a flock) and must not hold VolumePlaces meanwhile. Under it: the read-only
+// check, and the path's folder pinned (O_PATH). The open then goes through out
+// ("/proc/self/fd/N/name", the pinned folder's entry), with nothing held: never into a volume
+// placed at that folder in between, since the folder it replaced is gone (nothing is made or
+// found in it: ENOENT). Gives the pinned folder's descriptor (close it after the open; one of
+// the kernel's own, past fileport::kPrivate), -1 for a path not under /Volumes (open host_path
+// itself), or -2 with *err a Linux errno (EROFS: read-only; the folder's open error).
+int pin_volume_path(const char* host_path, char* out, size_t cap, int* err);
+// The mount point of the volume attached from the image file (dev, ino), if there is one.
+bool volume_of_image(uint64_t image_dev, uint64_t image_ino, char* on, size_t cap);
+// A non-forced eject owns the volume exclusively from before its busy scan
+// through removal. Readers register only until their fd or mapping is visible.
+// No shared lock is held across a potentially blocking open, flock or /proc walk.
+class VolumeAccess {
+ public:
+  enum class Kind { Open, Eject };
+  explicit VolumeAccess(const char* host_path, Kind kind = Kind::Open);
+  ~VolumeAccess();
+  explicit operator bool() const { return allowed_; }
+  VolumeAccess(const VolumeAccess&) = delete;
+  VolumeAccess& operator=(const VolumeAccess&) = delete;
+
+ private:
+  int volume_ = -1, slot_ = -1;
+  uint64_t generation_ = 0;
+  bool allowed_ = true;
+};
+
+bool is_volume(const char* on);
+// Whether any volume is attached; whether there may be any read-only folder of /Volumes (a
+// volume attached or reserved, or an attach's or eject's hidden folder); and whether a host
+// path is in one (diskimage.h: they are read-only, and darwin::is_read_only_host_path says so).
+bool volumes_attached();
+bool read_only_folders();
+bool on_attached_volume(const char* host_path);
+
 // The device number of the volume a file is on (bsd_fs.cpp): what stat's st_dev, the
 // first word of an fsid (statfs, getattrlist) and dyld's file identities all are, one per
 // guest mount. By host path (resolved, as path::resolve leaves it) or descriptor; -1 when

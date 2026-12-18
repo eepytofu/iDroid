@@ -12,7 +12,7 @@ namespace idroid::darwin {
 enum : int {
   EPERM_ = 1, ENOENT_ = 2, ESRCH_ = 3, EINTR_ = 4, EIO_ = 5, EBADF_ = 9, ECHILD_ = 10,
   EDEADLK_ = 11, ENOMEM_ = 12, EACCES_ = 13, EFAULT_ = 14, EBUSY_ = 16, EEXIST_ = 17, EXDEV_ = 18,
-  ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
+  ENODEV_ = 19, ENXIO_ = 6, ENOTDIR_ = 20, EISDIR_ = 21, EINVAL_ = 22, EMFILE_ = 24, ENOTTY_ = 25, ENOSPC_ = 28,
   ESPIPE_ = 29, EROFS_ = 30, EPIPE_ = 32, ERANGE_ = 34, EAGAIN_ = 35, EINPROGRESS_ = 36,
   EALREADY_ = 37, ENOTSOCK_ = 38, ENOPROTOOPT_ = 42, EPROTONOSUPPORT_ = 43,
   ENOTSUP_ = 45, EAFNOSUPPORT_ = 47, EADDRNOTAVAIL_ = 49, ETIMEDOUT_ = 60,
@@ -77,8 +77,13 @@ static_assert(sizeof(stat64_) == 144);
 }  // namespace idroid::darwin
 
 struct stat;
+struct rusage;
 namespace idroid::darwin {
 void stat_from_linux(const struct ::stat& in, stat64_* out);
+// struct rusage as Darwin lays it out (144 bytes): the same fields in the same places as
+// Linux's on arm64 (a timeval's microseconds are an int and padding there), but the maximum
+// resident size is in bytes, not KiB.
+void rusage_from_linux(const struct ::rusage& in, void* out);
 inline constexpr char kModeAttr[] = "user.idroid.mode";
 inline constexpr char kBlobLinks[] = "user.idroid.bloblinks";
 // Darwin's dev_t from Linux's: the major in the top 8 bits, the minor in the low 24.
@@ -140,5 +145,13 @@ extern bool g_macos_ssv;
 bool is_macos_sealed_guest_path(const char* guest_path);
 bool is_macos_sealed_host_path(const char* host_path);
 bool is_macos_sealed_fd(int fd);
+// True when a write to the file must fail with EROFS: one on the sealed System volume, or on
+// an attached disk image's volume (read-only: kernel/diskimage.h).
+bool is_read_only_host_path(const char* host_path);
+bool is_read_only_fd(int fd);
+// The attached volumes' checks (trap::read_only_folders, trap::on_attached_volume), set by
+// trap::init_ino_cache where the mount table is (bsd_fs.cpp); null in a program without it.
+extern bool (*g_read_only_folders)();
+extern bool (*g_on_attached_volume)(const char* host_path);
 
 }

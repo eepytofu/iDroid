@@ -12,6 +12,8 @@
 #include "cred.h"
 #include "trap.h"
 
+struct rusage;
+
 namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
@@ -84,6 +86,10 @@ void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
+// execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
+// process becomes that program, with a plain environment (PATH) and the added strings
+// guest_env gives it.
+[[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
@@ -308,6 +314,9 @@ void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
+// RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
+// layout). ikernel's own helper processes are not among them.
+void children_usage(struct rusage* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {

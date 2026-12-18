@@ -185,6 +185,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
                         const char* base, bool no_link_anywhere,
                         struct stat* st_out, bool* have_st) {
   if (have_st) *have_st = false;
+  if (!guest) return darwin::EFAULT_;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
   size_t plen = strlen(guest);
@@ -291,6 +292,21 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   // Device nodes are the host's (null, zero, random, urandom, tty, ...).
   if (strncmp(out, "/dev/", 5) == 0 && olen < kMax) {
     if (have_st) *have_st = false;
+    // Darwin names a PTY slave /dev/ttysNNN; the host's is /dev/pts/N.
+    // (The master, /dev/ptmx, and a slave named /dev/pts/N already pass
+    // through unchanged.) The guest name stays /dev/ttysNNN.
+    if (strncmp(out, "/dev/ttys", 9) == 0 && out[9]) {
+      unsigned ptn = 0;
+      bool digits = true;
+      for (const char* p = out + 9; *p; ++p) {
+        if (*p < '0' || *p > '9' || ptn > 1000000u) { digits = false; break; }
+        ptn = ptn * 10 + static_cast<unsigned>(*p - '0');
+      }
+      if (digits) {
+        snprintf(host_out, kMax, "/dev/pts/%u", ptn);
+        return 0;
+      }
+    }
     memcpy(host_out, out, olen + 1);
     return 0;
   }

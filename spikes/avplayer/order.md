@@ -31,8 +31,15 @@ out=$(mktemp -d)
 sdk="$ANDROID_HOME/platforms/android-36/android.jar"
 src=app/src/dev/idroid/panel
 mkdir "$out/classes"
+# This standalone probe reads the decoded images itself and needs no display library.
+cat > "$out/DisplayLink.java" <<'EOF'
+// SPDX-License-Identifier: GPL-3.0-or-later
+package dev.idroid.panel;
+final class DisplayLink { static final boolean LOADED = false; }
+EOF
 javac --release 8 -encoding UTF-8 -cp "$sdk" -d "$out/classes" \
-  "$src"/{CameraYuv,AvcProtocol,VideoDecoderLink}.java spikes/avplayer/AvcOrder.java
+  "$src"/{CameraYuv,AvcProtocol,VideoFrames,VideoDecoderLink,AerialDecoder}.java \
+  "$out/DisplayLink.java" spikes/avplayer/AvcOrder.java
 "$ANDROID_HOME/build-tools/36.0.0/d8" --lib "$sdk" --min-api 31 \
   --output "$out/test.jar" "$out"/classes/dev/idroid/panel/*.class
 ffmpeg -v error -f lavfi -i testsrc2=size=854x480:rate=30:duration=2 \

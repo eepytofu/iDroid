@@ -465,7 +465,7 @@ public final class SettingsActivity extends Activity {
         Device current = Device.current(this);
         switch (p) {
             case CONTROLS: return current != Device.WATCH;
-            case APPS: return current.ios();
+            case APPS: return current.ios() || current == Device.MAC;
             case HARDWARE: return current.ios() || Build.VERSION.SDK_INT >= 37;
             case MAC_DESKTOP: return current == Device.MAC;
             default: return true;
@@ -1052,7 +1052,14 @@ public final class SettingsActivity extends Activity {
         }
 
         // APPS
-        if (available(Page.APPS)) {
+        if (current == Device.MAC) {
+            indexSetting(R.string.mac_dmg,
+                    "mac dmg disk image extract apps hfs apfs 安装 应用 解包 提取 磁盘映像", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+            indexSetting(R.string.files_mac_downloads,
+                    "mac downloads files finder 文件 下载 访达 传输", Page.APPS,
+                    R.drawable.ic_ui_home_apps, green);
+        } else if (available(Page.APPS)) {
             indexSetting(R.string.ipa_pick,
                     "ipa tipa install package 安装 应用 包", Page.APPS,
                     R.drawable.ic_ui_home_apps, green);
@@ -1381,13 +1388,16 @@ public final class SettingsActivity extends Activity {
         LinearLayout appearance = group(getString(R.string.settings_appearance));
         themePicker(appearance);
         Device current = Device.current(this);
+        TextView phoneZoomDetail = null;
+        PhoneDisplay phoneDisplay = null;
         LinearLayout g;
         if (Device.current(this) == Device.PHONE) {
             android.content.SharedPreferences prefs = getSharedPreferences(PhoneDisplay.PREFS, MODE_PRIVATE);
             PhoneDisplay display = Device.phoneDisplay(this, prefs.getInt(PhoneDisplay.WIDTH, 390),
                     prefs.getInt(PhoneDisplay.SCALE, 3));
+            phoneDisplay = display;
             LinearLayout screen = group(getString(R.string.phone_display));
-            row(screen, getString(R.string.phone_zoom), pointsLabel(display.points),
+            phoneZoomDetail = row(screen, getString(R.string.phone_zoom), pointsLabel(display.requestedWidth, display),
                     v -> chooseDisplay(prefs, display, true));
             row(screen, getString(R.string.phone_quality), qualityLabel(display),
                     v -> chooseDisplay(prefs, display, false));
@@ -1458,10 +1468,17 @@ public final class SettingsActivity extends Activity {
         ui.footer(rate, Device.current(this).words(getString(R.string.display_next_boot)));
         if (Gpu.cpuChosen(this)) {
             // Chosen in the guide, where the GPU could not draw for iOS: turned off from here.
+            final TextView zoomDetail = phoneZoomDetail;
+            final PhoneDisplay zoomDisplay = phoneDisplay;
             LinearLayout cpu = group(null);
             ui.switchRow(cpu, getString(R.string.settings_cpu_rendering),
                     Device.current(this).words(getString(R.string.settings_cpu_rendering_detail)).toString(), true,
-                    (button, checked) -> Gpu.chooseCpu(this, checked));
+                    (button, checked) -> {
+                        Gpu.chooseCpu(this, checked);
+                        if (zoomDetail != null && zoomDisplay != null) {
+                            zoomDetail.setText(pointsLabel(zoomDisplay.requestedWidth, zoomDisplay));
+                        }
+                    });
             // What it takes on an iPhone: 2x (Kernel.boot) and Reduce Transparency
             // (Locales.reduceTransparency); the quality row above stays the GPU's.
             ui.footer(cpu, Device.current(this) == Device.PHONE ? getString(R.string.settings_cpu_rendering_lighter)
@@ -1571,6 +1588,13 @@ public final class SettingsActivity extends Activity {
         title.setText(R.string.settings_cat_apps);
         Device current = Device.current(this);
         LinearLayout g = group(null);
+        if (current == Device.MAC) {
+            row(g, getString(R.string.mac_dmg), getString(R.string.mac_dmg_detail),
+                    v -> MacApps.choose(this));
+            row(g, getString(R.string.files_mac_downloads), getString(R.string.mac_downloads_detail),
+                    v -> MacApps.downloads(this));
+            return;
+        }
         row(g, getString(R.string.ipa_pick), getString(R.string.ipa_pick_detail, current.system),
                 v -> InstallActivity.pick(this));
         row(g, getString(R.string.ipa_history), getString(R.string.ipa_history_detail),
@@ -2104,8 +2128,8 @@ public final class SettingsActivity extends Activity {
             android.widget.Toast.makeText(this, R.string.settings_device_busy, android.widget.Toast.LENGTH_LONG).show();
             return;
         }
-        if (Installer.busy()) {  // an IPA unpacked into a root: the deletion would wait for it
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+        if (Installer.busy()) {  // Deletion would wait for the installer worker.
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         java.util.List<Device> installed = new java.util.ArrayList<>();
@@ -2131,8 +2155,8 @@ public final class SettingsActivity extends Activity {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.settings_delete_system_delete, (dialog, which) -> {
                     if (DownloadService.running() || deleting) return;
-                    if (Installer.busy()) {  // an IPA came while the dialog was open
-                        android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+                    if (Installer.busy()) {  // Work started while the dialog was open.
+                        android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
                         return;
                     }
                     deleting = true;
@@ -2192,10 +2216,25 @@ public final class SettingsActivity extends Activity {
         }, "delete system files").start();
     }
 
-    /** A width in points, and whether at 3× it is this screen's resolution. */
-    private String pointsLabel(int points) {
-        return getString(Device.phoneDisplay(this, points, 3).nativeFit()
-                ? R.string.phone_points_native : R.string.phone_points, points);
+    /** A width in points, or Auto (fit to this screen's real resolution without supersampling). */
+    private String pointsLabel(int requested, PhoneDisplay current) {
+        if (requested == PhoneDisplay.AUTO) {
+            if (Gpu.cpuChosen(this)) {
+                PhoneDisplay cpuFit = Device.phoneDisplay(this, PhoneDisplay.AUTO, 2);
+                return getString(R.string.phone_points_auto_cpu, cpuFit.points, cpuFit.mode());
+            }
+            PhoneDisplay fit = Device.phoneDisplay(this, PhoneDisplay.AUTO, current.quality);
+            int res;
+            switch (fit.autoFit()) {
+                case NATIVE: res = R.string.phone_points_auto_native; break;
+                case FITS: res = R.string.phone_points_auto; break;
+                case MIN_WIDTH: res = R.string.phone_points_auto_min; break;
+                default: res = R.string.phone_points_auto_fallback; break;
+            }
+            return getString(res, fit.points, fit.mode(), fit.scale);
+        }
+        return getString(Device.phoneDisplay(this, requested, 3).nativeFit()
+                ? R.string.phone_points_native : R.string.phone_points, requested);
     }
 
     /** A backing scale and its pixels; at 2× iOS has no status-bar layout, so the clock is not shown. */
@@ -2206,14 +2245,21 @@ public final class SettingsActivity extends Activity {
     }
 
     private void chooseDisplay(android.content.SharedPreferences prefs, PhoneDisplay current, boolean zoom) {
-        int[] choices = zoom ? PhoneDisplay.WIDTHS : new int[]{2, 3, PhoneDisplay.AUTO};
+        int[] choices;
+        if (zoom) {
+            choices = new int[PhoneDisplay.WIDTHS.length + 1];
+            choices[0] = PhoneDisplay.AUTO;
+            System.arraycopy(PhoneDisplay.WIDTHS, 0, choices, 1, PhoneDisplay.WIDTHS.length);
+        } else {
+            choices = new int[]{2, 3, PhoneDisplay.AUTO};
+        }
         String[] labels = new String[choices.length];
         int checked = 0;
         for (int i = 0; i < choices.length; i++) {
             int n = choices[i];
-            if (n == (zoom ? current.points : current.quality)) checked = i;
-            labels[i] = zoom ? pointsLabel(n)
-                    : qualityLabel(Device.phoneDisplay(this, current.points, n));
+            if (n == (zoom ? current.requestedWidth : current.quality)) checked = i;
+            labels[i] = zoom ? pointsLabel(n, current)
+                    : qualityLabel(Device.phoneDisplay(this, current.requestedWidth, n));
         }
         ui.choose(getString(zoom ? R.string.phone_zoom : R.string.phone_quality), labels, checked, which -> {
             prefs.edit().putInt(zoom ? PhoneDisplay.WIDTH : PhoneDisplay.SCALE, choices[which]).apply();
@@ -2823,7 +2869,7 @@ public final class SettingsActivity extends Activity {
             return;
         }
         if (Installer.busy()) {
-            android.widget.Toast.makeText(this, R.string.settings_delete_system_installing, android.widget.Toast.LENGTH_LONG).show();
+            android.widget.Toast.makeText(this, Installer.busyMessage(), android.widget.Toast.LENGTH_LONG).show();
             return;
         }
         if (Setup.needed(this)) {

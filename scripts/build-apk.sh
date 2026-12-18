@@ -67,7 +67,7 @@ cp build/android/ikernel "$O/lib/arm64-v8a/libikernel.so"
 # runs as the app's (tools/display-relay.c), a program named as a library so that it is unpacked.
 NDK="${ANDROID_NDK:-$SDK/ndk/29.0.14206865}"
 CC="$NDK/toolchains/llvm/prebuilt/$(ls "$NDK/toolchains/llvm/prebuilt" | head -1)/bin/aarch64-linux-android29-clang"
-"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c \
+"$CC" -O2 -Wall -Wextra -shared -fPIC -o "$O/lib/arm64-v8a/libidroidpanel.so" app/jni/display.c app/jni/video.c \
   -landroid -lnativewindow -llog -ldl
 "$CC" -O2 -Wall -Wextra -fPIE -pie -o "$O/lib/arm64-v8a/libidroidrelay.so" tools/display-relay.c
 (cd "$O" && zip -q base.apk lib/arm64-v8a/libikernel.so lib/arm64-v8a/libidroidpanel.so lib/arm64-v8a/libidroidrelay.so)
@@ -141,6 +141,16 @@ if command -v go >/dev/null; then
 else
   echo "build-apk.sh: no Go: the app cannot prepare a downloaded firmware"
 fi
+# The GPU host library statically links third-party components (jemalloc).
+if [ -f "$O/lib/arm64-v8a/libreims_vgpu.so" ]; then
+  if [ ! -s build/gpu/host/LICENSES.txt ]; then
+    echo "build-apk.sh: missing build/gpu/host/LICENSES.txt (rebuild with scripts/build-gpu.sh lib host)" >&2
+    exit 1
+  fi
+  mkdir -p "$O/assets"
+  cat build/gpu/host/LICENSES.txt >> "$O/assets/NOTICES.txt"
+  (cd "$O" && zip -q base.apk assets/NOTICES.txt)
+fi
 # Both the standalone shim and a full driver build carry license notices.
 if [ -f "$O/lib/arm64-v8a/libidroid_vulkan.so" ]; then
   mkdir -p "$O/assets"
@@ -167,6 +177,11 @@ if [ -f build/guest-audio/iDroidAudio.driver/iDroidAudio ]; then
   (cd "$O" && zip -q -r base.apk assets/audio)
 else
   echo "build-apk.sh: no build/guest-audio: iOS will have no sound device"
+fi
+if [ -f build/guest-gamepad/GamepadOutput.plugin/GamepadOutput ]; then
+  mkdir -p "$O/assets/gamepad"
+  cp -R build/guest-gamepad/GamepadOutput.plugin "$O/assets/gamepad/"
+  (cd "$O" && zip -q -r base.apk assets/gamepad)
 fi
 if [ -f build/guest-audio-mac/iDroidAudio.driver/Contents/MacOS/iDroidAudio ]; then
   mkdir -p "$O/assets/audio-mac"

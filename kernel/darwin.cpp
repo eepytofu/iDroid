@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -101,6 +102,13 @@ int32_t dev_from_linux(uint64_t dev) {
   return static_cast<int32_t>(((major & 0xff) << 24) | (minor & 0xffffff));
 }
 
+void rusage_from_linux(const struct ::rusage& in, void* out) {
+  struct ::rusage r = in;
+  r.ru_maxrss *= 1024;
+  static_assert(sizeof r == 144, "Darwin's struct rusage is 144 bytes");
+  memcpy(out, &r, sizeof r);
+}
+
 void stat_from_linux(const struct ::stat& s, stat64_* o) {
   *o = {};
   o->dev = static_cast<int32_t>(s.st_dev);
@@ -122,7 +130,7 @@ void stat_from_linux(const struct ::stat& s, stat64_* o) {
 
 
 int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -260,7 +268,7 @@ int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t
 }
 
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
@@ -399,6 +407,36 @@ bool is_macos_sealed_fd(int fd) {
   if (n <= 0) return false;
   buf[n] = 0;
   return is_macos_sealed_host_path(buf);
+}
+
+bool (*g_read_only_folders)() = nullptr;
+bool (*g_on_attached_volume)(const char* host_path) = nullptr;
+
+bool is_read_only_host_path(const char* host_path) {
+  return host_path && (is_macos_sealed_host_path(host_path) ||
+                       (g_on_attached_volume && g_on_attached_volume(host_path)));
+}
+
+namespace {
+// Whether fd's file is on an attached volume. Out of line: its path buffer would otherwise
+// be in the frame of every caller of is_read_only_fd (set_guest_mode, under clonefile's deep
+// recursion on the signal stack, among them).
+[[gnu::noinline]] bool fd_on_attached_volume(int fd) {
+  char proc[32], buf[4096];
+  snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(proc, buf, sizeof buf - 1);
+  if (n <= 0) return false;
+  buf[n] = 0;
+  return g_on_attached_volume(buf);
+}
+}  // namespace
+
+bool is_read_only_fd(int fd) {
+  if (fd < 0) return false;
+  if (is_macos_sealed_fd(fd)) return true;
+  // Only while a volume is attached or an attach's or eject's hidden folder may be there.
+  if (!g_read_only_folders || !g_on_attached_volume || !g_read_only_folders()) return false;
+  return fd_on_attached_volume(fd);
 }
 
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
@@ -562,7 +600,7 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 }
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
-  if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
   uint32_t def = default_owner(host_path, fd);
   int r;

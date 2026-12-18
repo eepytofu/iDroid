@@ -239,6 +239,43 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   copy plain text once (up to 65,534 UTF-8 bytes). Paste in the destination app as usual.
   Each action uses a separate connection to the Aqua agent. Nothing watches the
   clipboard in the background.
+- **External HID queues.** Keyboards, mice and controllers buffer input during discovery
+  and while the event reader is behind. A delayed reader can receive a final release
+  without another physical input. Under sustained overload, intermediate events can be
+  combined to preserve final key and controller states and net mouse travel.
+  Each service has one event queue owner. Matching iterators retain the generation
+  of each device so a delayed termination still identifies the departing device.
+  Detaching discards undelivered input and releases controls already sent to the reader.
+- **External keyboards.** Only connected keyboards publish HID services. The panel sends
+  all eight slots on connection, including empty slots for devices unplugged during boot.
+  On removal, held keys are released on the old queue before the service terminates.
+  Keyboard Power events let iOS switch between physical and software input.
+- **External mice.** A mouse source on a composite Android device is independent of its
+  keyboard or controller. A typing keyboard's mouse interface activates on its first
+  non-empty pointer report; movement, clicks and wheel events are buffered while the
+  service opens. The phone reserves eight HID service slots. At boot and on each
+  panel connection the host supplies its inventory; `backboardd` receives IOKit matching and
+  termination notifications as devices come and go. Mouse reports carry timestamped relative
+  motion, an eight-button mask and both scroll axes. The registry advertises the five
+  standard Android button positions, extra positions as observed, and wheel axes
+  reported by the device. The panel never turns mouse input
+  into touches; iOS handles the pointer and clicks.
+- **Controllers.** Up to four independent HID services appear and disappear as controllers
+  connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
+  arrive as extended gamepad events; system buttons are consumer keys on that service.
+  Controller motion arrives as a vendor collection with accelerometer or gyro children,
+  separate from the phone sensors. On pads with a touch surface or paddles the extended
+  report also carries a full GameController element vector, so moving a finger preserves
+  held buttons. The panel owning the slot receives player lights, RGB, motion control
+  and motor commands. Switch player assignments stay virtual because even closing
+  a light session can stall Android input globally. The panel sends bounded motor
+  effects and renews held levels. On focus regain the panel restores the latest
+  sustained levels for that connection and discards transient pulses.
+  Android battery readings, when available, appear as `BatteryLevel`
+  percentages in the registry. Paired Joy-Cons share a slot and use the lower known
+  battery reading; each half keeps its own inputs and vibration channels.
+  Stick and trigger travel use the joystick collection's axis ranges and dead zones.
+  On combined devices, ambiguous keyboard arrows and Record stay with the typing keyboard.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
@@ -249,6 +286,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
+  for an installed Mac. Open or save files there to work with the same files as Finder's
+  **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes
+  on the other side. Nothing is copied automatically to Android's public Downloads folder.
 - **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
   fused (or GPS and network) provider's fixes go over the battery link, each with the time
   Android made it. `ikernel` keeps the latest in the shared arena and serves it as

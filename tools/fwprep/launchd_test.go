@@ -167,9 +167,9 @@ func TestDNSJob(t *testing.T) {
 // and rapportd. v23 kept lskdd. v24 still pruned weatherd's background events.
 // v25 disabled accessoryd. v26 still pruned the RunAtLoad of remindd and mobiletimerd (#740).
 // v27 kept com.apple.fileindexerd, which crash-loops on ENODEV during boot.
-// v29 still removed corespeechd and disabled its Mach services.
+// v29 still removed corespeechd and disabled its Mach services. v30 still disabled gamepolicyd.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -297,6 +297,10 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 			"RunAtLoad": true, "KeepAlive": true, "LaunchEvents": map[string]any{}}
 		overrides[label] = true
 	}
+	const policyKey = "/System/Library/LaunchDaemons/com.apple.gamepolicyd.plist"
+	policy := map[string]any{"Label": "com.apple.gamepolicyd", "MachServices": map[string]any{"com.example.policy": true}}
+	original[policyKey] = policy
+	overrides["com.apple.gamepolicyd"] = true
 	alertDaemons := []string{"com.apple.remindd", "com.apple.mobiletimerd"}
 	for _, label := range alertDaemons {
 		original[jobKey(label)] = map[string]any{
@@ -377,6 +381,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	jobs := doc["LaunchDaemons"].(map[string]any)
 	job, ok := jobs[chronodKey].(map[string]any)
+	if !reflect.DeepEqual(jobs[policyKey], policy) {
+		t.Errorf("gamepolicyd job = %#v, want its Mach services restored", jobs[policyKey])
+	}
 	if !ok || job["RunAtLoad"] != true || job["MachServices"] == nil {
 		t.Errorf("chronod job = %#v, want its RunAtLoad kept and its Mach service", job)
 	}
@@ -429,6 +436,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 		if _, ok := disabled[label]; ok {
 			t.Errorf("%s still in disabled.plist", label)
 		}
+	}
+	if _, ok := disabled["com.apple.gamepolicyd"]; ok {
+		t.Error("gamepolicyd still in disabled.plist")
 	}
 	if disabled[fairplay] != true {
 		t.Error("fairplayd.A2 not in disabled.plist")
@@ -1574,6 +1584,44 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		t.Fatalf("admin groupmembers = %#v, want darwin GUID", guids)
 	}
 
+	// Apps is only useful if the launcher has a service to handle its request.
+	dock, err := os.ReadFile(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prefs map[string]any
+	if _, err := plist.Unmarshal(dock, &prefs); err != nil {
+		t.Fatal(err)
+	}
+	tiles, _ := prefs["persistent-apps"].([]any)
+	if len(tiles) < 2 {
+		t.Fatalf("missing Dock apps: %v", tiles)
+	}
+	first := tiles[0].(map[string]any)["tile-data"].(map[string]any)
+	if first["file-data"].(map[string]any)["_CFURLString"] != "file:///System/Applications/Apps.app" {
+		t.Errorf("first Dock app: %v", first)
+	}
+	flags := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	checkFlags := func(want map[string]any) {
+		t.Helper()
+		b, err := os.ReadFile(flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if _, err := plist.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("IntelligenceFlow: got %v (%v), want %v", got, err, want)
+		}
+	}
+	checkFlags(map[string]any{"Campo": map[string]any{"Enabled": false}})
+	if err := writePlist(flags, map[string]any{"Other": true, "Campo": map[string]any{"Enabled": true, "Extra": "keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enableMacApps(root); err != nil {
+		t.Fatal(err)
+	}
+	checkFlags(map[string]any{"Other": true, "Campo": map[string]any{"Enabled": false, "Extra": "keep"}})
+
 	// Verify 8-bit framebuffer prefs.
 	rawWS, err := os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.windowserver.plist"))
 	if err != nil {
@@ -1685,9 +1733,9 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 
 // TestRefreshMacLaunchdPrunesOnce verifies that `fwprep job` re-prunes an older macOS root
 // from its .orig backup under Android's umask 0077, strips newly disabled daemons/agents
-// (including daemon-side PowerUIAgent, replayd, and axassetsd), restores on-demand services,
-// removes legacy desktop backdrop helper files and jobs, stamps .launchd.pruned, and skips
-// subsequent runs once current.
+// (including daemon-side PowerUIAgent, replayd, and axassetsd), keeps the host Wi-Fi bridge's
+// airportd triggers, restores on-demand services, removes legacy desktop backdrop helper files
+// and jobs, stamps .launchd.pruned, and skips subsequent runs once current.
 func TestRefreshMacLaunchdPrunesOnce(t *testing.T) {
 	for _, previous := range []string{"mac-7", "mac-8", "mac-9"} {
 		t.Run(previous, func(t *testing.T) { checkMacLaunchdUpgrade(t, previous) })
@@ -1885,8 +1933,8 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	airport, _ := lds[airportPath].(map[string]any)
 	services, _ := airport["MachServices"].(map[string]any)
 	if services["com.apple.corewlan-xpc"] != true || services["com.apple.airportd"] != true ||
-		airport["KeepAlive"] != nil || airport["RunAtLoad"] != nil || airport["LaunchEvents"] != nil {
-		t.Errorf("expected on-demand CoreWLAN service, got %v", airport)
+		airport["KeepAlive"] == nil || airport["LaunchEvents"] == nil {
+		t.Errorf("expected CoreWLAN service with the host Wi-Fi bridge triggers, got %v", airport)
 	}
 	var fileJob map[string]any
 	if b, err := os.ReadFile(filepath.Join(root, airportPath)); err != nil {
@@ -1907,6 +1955,9 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	}
 	if lds["/System/Library/LaunchDaemons/com.apple.WindowServer.plist"] == nil {
 		t.Error("WindowServer was unexpectedly removed")
+	}
+	if lds["/System/Library/LaunchDaemons/com.apple.airportd.plist"] == nil {
+		t.Error("airportd was unexpectedly removed")
 	}
 	pd, _ := lds["/System/Library/LaunchDaemons/com.apple.powerd.plist"].(map[string]any)
 	if pd == nil {
@@ -2105,6 +2156,125 @@ func TestRefreshMacLaunchdRestoresChronodFromOrig(t *testing.T) {
 	}
 	if services, _ := job["MachServices"].(map[string]any); services == nil {
 		t.Fatal("chronod lost its MachServices")
+	}
+}
+
+// TestRefreshMacLaunchdRestoresMenuBarAgent verifies that an existing root switches from
+// the old menu bar fallback (MenuBarQFA off and MenuBarAgent pruned) to the macOS 27
+// MenuBarAgent job and feature flag.  Without this, ControlCenter's lookup for
+// com.apple.MenuBarAgent.systemservices fails, third-party AppKit status-item scenes never
+// appear, and the right-side status items are only partially clickable.
+func TestRefreshMacLaunchdRestoresMenuBarAgent(t *testing.T) {
+	if !macCoreAgents["com.apple.MenuBarAgent"] {
+		t.Fatal("com.apple.MenuBarAgent must be a core macOS agent")
+	}
+	if macDisabledAgents["com.apple.MenuBarAgent"] {
+		t.Fatal("com.apple.MenuBarAgent must not be disabled")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchAgents",
+		"System/Library/LaunchAgents.orig",
+		"System/Library/LaunchDaemons",
+		"Library/Preferences/FeatureFlags/Domain",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const program = "System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, program), []byte("MenuBarAgent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	job := map[string]any{
+		"Label":     "com.apple.MenuBarAgent",
+		"Program":   "/" + program,
+		"RunAtLoad": true,
+		"KeepAlive": true,
+		"Disabled": map[string]any{
+			"#IfFeatureFlagDisabled": "MenuBar/MenuBarQFA",
+			"#Then":                  true,
+		},
+		"MachServices": map[string]any{"com.apple.MenuBarAgent.systemservices": true},
+	}
+	rawJob, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.MenuBarAgent.plist"
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.MenuBarAgent.plist"),
+		rawJob, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	origCache := map[string]any{
+		"LaunchDaemons": map[string]any{key: job},
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"), origCache); err != nil {
+		t.Fatal(err)
+	}
+	// The old rules pruned MenuBarAgent and kept the feature flag off.
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeXMLPlist(filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/MenuBar.plist"),
+		map[string]any{"MenuBarQFA": map[string]any{"Enabled": false}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil ||
+		string(b) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+	active, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchAgents/com.apple.MenuBarAgent.plist"))
+	if err != nil {
+		t.Fatalf("MenuBarAgent LaunchAgent not restored: %v", err)
+	}
+	if !bytes.Equal(active, rawJob) {
+		t.Fatal("MenuBarAgent LaunchAgent lost its original definition")
+	}
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	restored, _ := lds[key].(map[string]any)
+	if restored == nil {
+		t.Fatal("MenuBarAgent job was not restored to launchd.plist")
+	}
+	if services, _ := restored["MachServices"].(map[string]any); services == nil {
+		t.Fatal("MenuBarAgent lost its MachServices")
+	}
+
+	rawFlags, err := os.ReadFile(filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/MenuBar.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flags map[string]any
+	if _, err := plist.Unmarshal(rawFlags, &flags); err != nil {
+		t.Fatal(err)
+	}
+	qfa, _ := flags["MenuBarQFA"].(map[string]any)
+	enabled, _ := qfa["Enabled"].(bool)
+	if !enabled {
+		t.Fatal("MenuBarQFA was not enabled for the restored MenuBarAgent")
 	}
 }
 
@@ -3346,5 +3516,139 @@ func TestAlertDaemonsStartWithTheSystem(t *testing.T) {
 		if l == "com.apple.liveactivitiesd" || l == "com.apple.remindd" || l == "com.apple.mobiletimerd" {
 			t.Errorf("%s is disabled", l)
 		}
+	}
+}
+
+// TestRefreshMacLaunchdEnablesMacWifiStack verifies the upgrade path for roots pruned before
+// the Android Wi-Fi bridge was enabled for macOS: airportd and WiFiAgent live only in .orig
+// and must regain their original triggers.
+func TestRefreshMacLaunchdEnablesMacWifiStack(t *testing.T) {
+	if macDisabledDaemons["com.apple.airportd"] {
+		t.Fatal("airportd must not be disabled: macOS Wi-Fi status needs it")
+	}
+	if !macCoreDaemons["com.apple.airportd"] {
+		t.Fatal("airportd should keep its IO80211Controller LaunchEvents")
+	}
+	if !macCoreAgents["com.apple.wifi.WiFiAgent"] {
+		t.Fatal("WiFiAgent should keep its wifi-watch KeepAlive")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchDaemons.orig",
+		"System/Library/LaunchAgents",
+		"System/Library/LaunchAgents.orig",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, program := range []string{
+		"usr/libexec/airportd",
+		"System/Library/CoreServices/WiFiAgent.app/Contents/MacOS/WiFiAgent",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, program), []byte("binary"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	airportd := map[string]any{
+		"Label":     "com.apple.airportd",
+		"Program":   "/usr/libexec/airportd",
+		"KeepAlive": map[string]any{"Crashed": true},
+		"LaunchEvents": map[string]any{
+			"com.apple.iokit.matching": map[string]any{
+				"com.apple.wifi.controller": map[string]any{
+					"IOMatchLaunchStream": true,
+					"IOProviderClass":     "IO80211Controller",
+				},
+			},
+		},
+		"MachServices": map[string]any{"com.apple.airportd": true},
+	}
+	rawAirportd, err := plist.Marshal(airportd, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.apple.airportd.plist"),
+		rawAirportd, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	wifiAgent := map[string]any{
+		"Label":        "com.apple.wifi.WiFiAgent",
+		"Program":      "/System/Library/CoreServices/WiFiAgent.app/Contents/MacOS/WiFiAgent",
+		"KeepAlive":    map[string]any{"PathState": map[string]any{"/private/var/run/wifi": true}},
+		"MachServices": map[string]any{"com.apple.wifi.WiFiAgent": true},
+	}
+	rawAgent, err := plist.Marshal(wifiAgent, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.wifi.WiFiAgent.plist"),
+		rawAgent, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	origCache := map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.airportd.plist":      airportd,
+		"/System/Library/LaunchAgents/com.apple.wifi.WiFiAgent.plist": wifiAgent,
+	}}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"), origCache); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil ||
+		string(b) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+	for path, want := range map[string][]byte{
+		"System/Library/LaunchDaemons/com.apple.airportd.plist":      rawAirportd,
+		"System/Library/LaunchAgents/com.apple.wifi.WiFiAgent.plist": rawAgent,
+	} {
+		got, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatalf("%s not restored: %v", path, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("%s lost its original triggers", path)
+		}
+	}
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	for _, key := range []string{
+		"/System/Library/LaunchDaemons/com.apple.airportd.plist",
+		"/System/Library/LaunchAgents/com.apple.wifi.WiFiAgent.plist",
+	} {
+		job, _ := lds[key].(map[string]any)
+		if job == nil {
+			t.Fatalf("%s missing from launchd.plist", key)
+		}
+		if job["KeepAlive"] == nil {
+			t.Fatalf("%s lost KeepAlive", key)
+		}
+	}
+	if job, _ := lds["/System/Library/LaunchDaemons/com.apple.airportd.plist"].(map[string]any); job["LaunchEvents"] == nil {
+		t.Fatal("airportd lost its IO80211Controller LaunchEvents")
 	}
 }
