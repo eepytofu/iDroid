@@ -265,13 +265,15 @@ int main() {
 
     // _posix_spawnattr size, guest-range, and copy_in checks.
     uint8_t attr_buf[16] = {};
-    check("attr_size 0 ignores attr pointer", proc::read_spawn_attr(0x1000, 0, attr_buf) == 0);
+    uint32_t proc_type = 0x100;
+    check("attr_size 0 ignores attr pointer",
+          proc::read_spawn_attr(0x1000, 0, attr_buf, proc_type) == 0 && proc_type == 0);
     check("attr_size below 16 returns EINVAL",
-          proc::read_spawn_attr(vm::kGuestLo, 8, attr_buf) == darwin::EINVAL_);
+          proc::read_spawn_attr(vm::kGuestLo, 8, attr_buf, proc_type) == darwin::EINVAL_);
     check("null attr with nonzero size returns EFAULT",
-          proc::read_spawn_attr(0, 16, attr_buf) == darwin::EFAULT_);
+          proc::read_spawn_attr(0, 16, attr_buf, proc_type) == darwin::EFAULT_);
     check("out-of-guest attr returns EFAULT",
-          proc::read_spawn_attr(0x1000, 16, attr_buf) == darwin::EFAULT_);
+          proc::read_spawn_attr(0x1000, 16, attr_buf, proc_type) == darwin::EFAULT_);
 
     // Out-of-guest-range and malformed file_actions fail cleanly without dereferencing.
     check("out-of-guest fa returns EFAULT",
@@ -309,7 +311,11 @@ int main() {
 
       // PROT_NONE pages inside the guest address range fail with EFAULT rather than crashing.
       check("PROT_NONE attr returns EFAULT",
-            proc::read_spawn_attr(guard_addr, 16, attr_buf) == darwin::EFAULT_);
+            proc::read_spawn_attr(guard_addr, 16, attr_buf, proc_type) == darwin::EFAULT_);
+      check("short spawn attr does not read across the guard page",
+            proc::read_spawn_attr(guard_addr - 16, 16, attr_buf, proc_type) == 0 && proc_type == 0);
+      check("spawn type crossing the guard page returns EFAULT",
+            proc::read_spawn_attr(guard_addr - 38, 40, attr_buf, proc_type) == darwin::EFAULT_);
       check("PROT_NONE fa header returns EFAULT",
             proc::resolve_spawn_path("./Demo", guard_addr, 8 + 1040, hpath, spath) == darwin::EFAULT_);
       {
@@ -325,8 +331,15 @@ int main() {
       short want_flags = 0x40;
       memcpy(fa_bytes, &want_flags, 2);
       check("valid guest attr copies prefix",
-            proc::read_spawn_attr(fa_addr, 16, attr_buf) == 0 &&
+            proc::read_spawn_attr(fa_addr, 16, attr_buf, proc_type) == 0 &&
                 memcmp(attr_buf, &want_flags, 2) == 0);
+      uint32_t app_type = 0x1201;
+      memcpy(fa_bytes + 36, &app_type, sizeof app_type);
+      check("spawn attr masks psa_apptype and retains flags",
+            proc::read_spawn_attr(fa_addr, 40, attr_buf, proc_type) == 0 && proc_type == 0x200 &&
+                memcmp(attr_buf, &want_flags, 2) == 0);
+      check("an incomplete psa_apptype leaves the inherited type alone",
+            proc::read_spawn_attr(fa_addr, 39, attr_buf, proc_type) == 0 && proc_type == 0);
       auto set_hdr = [&](int count) {
         memset(fa_bytes, 0, vm::kPage);
         memcpy(fa_bytes, &count, 4);

@@ -9,6 +9,8 @@
 // is copied: not into this process, not into a bitmap.
 //
 // Java (DisplayLink) says what the layer lies on and where; a thread here serves the link.
+#include <android/choreographer.h>
+#include <android/looper.h>
 #include <android/data_space.h>
 #include <android/hardware_buffer.h>
 #include <android/log.h>
@@ -20,6 +22,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <jni.h>
+#include <linux/sync_file.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -27,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
@@ -50,6 +54,20 @@ struct Buffer {
 struct Layer {
   ASurfaceControl* control;
   int holds;  // guarded by g_lock
+  // What a transaction last told SurfaceFlinger of the layer and of the cursor's, apart from
+  // their buffers (told_any: whether one has; both guarded by g_lock).
+  int told_any;
+  struct Look {
+    int has_buffer, visible, placed;
+    float alpha;
+    ARect source, dest;
+    int32_t transform;
+    struct CursorLook {
+      int shown;
+      float alpha;
+      ARect source, dest;
+    } cursor;
+  } told;
 };
 
 static void layer_drop(struct Layer* layer) {  // g_lock held
@@ -229,7 +247,8 @@ static SetBufferWithRelease buffer_release_api(void) {  // g_lock held
 
 static void send_showing(void) {  // g_lock held
   if (g_client < 0) return;
-  const uint32_t flags = (!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u;
+  const uint32_t flags = ((!g_layer && !g_has_surface) ? kDisplayShowingHidden : 0u) | kDisplayTellsGlassTimes |
+                         kDisplayPacesFrames;
   struct DisplayPacket p = {kDisplayShowing, g_layer != NULL, buffer_release_api() != NULL, kDisplayVersion, flags};
   ssize_t sent;
   do sent = send(g_client, &p, sizeof p, MSG_NOSIGNAL | MSG_DONTWAIT);
@@ -459,12 +478,213 @@ static void tell_java(jmethodID method) {
   if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
 }
 
+// A timeline belongs to the Choreographer callback only. Copy its scalar
+// values on the view looper. At most one callback is outstanding, and no
+// new callbacks are posted while the guest is idle.
+struct Slot {
+  int64_t expected, deadline;
+  AVsyncId id;
+};
+struct Timing {
+  int64_t expected, deadline, submitted, period;
+  int acquire;  // owned only if submitted != 0 and acquire >= 0
+};
+enum { kSlots = 16 };
+static struct {
+  AChoreographer* clock;
+  void (*post)(AChoreographer*, AChoreographer_vsyncCallback, void*);
+  size_t (*length)(const AChoreographerFrameCallbackData*);
+  int64_t (*expected)(const AChoreographerFrameCallbackData*, size_t);
+  int64_t (*deadline)(const AChoreographerFrameCallbackData*, size_t);
+  AVsyncId (*id)(const AChoreographerFrameCallbackData*, size_t);
+  void (*set)(ASurfaceTransaction*, AVsyncId);
+  int pending;
+  size_t count;
+  struct Slot slots[kSlots];
+} g_timeline;  // g_lock
+
+static void timeline_init(void) {
+  // The APK still runs on API 29. Timelines require API 33.
+  g_timeline.post = dlsym(RTLD_DEFAULT, "AChoreographer_postVsyncCallback");
+  g_timeline.length = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelinesLength");
+  g_timeline.expected = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos");
+  g_timeline.deadline = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos");
+  g_timeline.id = dlsym(RTLD_DEFAULT, "AChoreographerFrameCallbackData_getFrameTimelineVsyncId");
+  g_timeline.set = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setFrameTimeline");
+  if (g_timeline.post && g_timeline.length && g_timeline.expected && g_timeline.deadline &&
+      g_timeline.id && g_timeline.set && ALooper_forThread())
+    g_timeline.clock = AChoreographer_getInstance();
+}
+
+static void timeline_update(const AChoreographerFrameCallbackData* data, void* context) {
+  pthread_mutex_lock(&g_lock);
+  g_timeline.pending = 0;
+  g_timeline.count = 0;
+  if ((uint32_t)(uintptr_t)context == g_generation && g_layer) {
+    size_t n = g_timeline.length(data);
+    if (n > kSlots) n = kSlots;
+    for (size_t i = 0; i < n; ++i) {
+      g_timeline.slots[i] = (struct Slot){g_timeline.expected(data, i), g_timeline.deadline(data, i),
+                                          g_timeline.id(data, i)};
+    }
+    g_timeline.count = n;
+  }
+  pthread_mutex_unlock(&g_lock);
+}
+
+// The guest's target describes a refresh a quarter-period past not_before.
+// Match that refresh only. A late submit must not be pushed out one more
+// refresh just because the next deadline looks easier to meet.
+static struct Timing timeline_target(ASurfaceTransaction* t, int64_t not_before) {
+  if (!g_timeline.clock || !not_before) return (struct Timing){0};
+  if (!g_timeline.pending) {
+    g_timeline.pending = 1;
+    g_timeline.post(g_timeline.clock, timeline_update, (void*)(uintptr_t)g_generation);
+  }
+  if (g_timeline.count < 2) return (struct Timing){0};
+  const int64_t now = mono_ns();
+  for (size_t i = 0; i < g_timeline.count; ++i) {
+    const struct Slot s = g_timeline.slots[i];
+    int64_t period = i ? s.expected - g_timeline.slots[i - 1].expected
+                       : g_timeline.slots[1].expected - s.expected;
+    if (period < kDisplayRefreshPeriodMinNs || period > kDisplayRefreshPeriodMaxNs ||
+        s.expected < not_before || s.expected - not_before > 3 * period / 4 ||
+        s.deadline <= 0 || s.deadline >= s.expected || s.expected < now || s.id < 0) continue;
+    if (now < s.deadline) g_timeline.set(t, s.id);
+    return (struct Timing){s.expected, s.deadline, 0, period, -1};
+  }
+  return (struct Timing){0};
+}
+
+// When a frame is on the glass, for a host that asks (kDisplayGlassTime): the guest's display
+// tells iOS of each swap by it, and iOS keeps its beat by those times (kernel/iokit.cpp, the
+// display's frame info). A transaction's end comes with the time SurfaceFlinger took (latched)
+// its frame and a fence that signals as the panel shows it; the fence's time is the refresh's
+// own. The end comes before that refresh, and other frames' callbacks stand behind this one,
+// so a thread of its own waits for each fence.
+struct Glass {
+  struct Timing timing;
+  uint32_t generation, seq;
+  int64_t latch_ns;
+  int fence;  // the present fence, owned; -1 where the screen gives none
+};
+enum { kGlassWaiting = 16 };
+static pthread_mutex_t g_glass_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_glass_changed = PTHREAD_COND_INITIALIZER;
+static struct Glass g_glass[kGlassWaiting];  // a ring: g_glass_count from g_glass_first
+static int g_glass_first, g_glass_count, g_glass_started;
+
+// When the fence signalled, CLOCK_MONOTONIC nanoseconds: 0 where it has not or does not say.
+static int64_t fence_time(int fd) {
+  struct sync_fence_info fences[8];
+  struct sync_file_info info;
+  memset(&info, 0, sizeof info);
+  if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0 || info.status != 1) return 0;  // how many, first
+  if (!info.num_fences || info.num_fences > sizeof fences / sizeof fences[0]) return 0;
+  memset(fences, 0, sizeof fences);
+  info.sync_fence_info = (uint64_t)(uintptr_t)fences;
+  if (ioctl(fd, SYNC_IOC_FILE_INFO, &info) != 0) return 0;
+  int64_t t = 0;
+  for (uint32_t i = 0; i < info.num_fences; ++i)
+    if ((int64_t)fences[i].timestamp_ns > t) t = (int64_t)fences[i].timestamp_ns;
+  return t;
+}
+
+static void* glass_main(void* arg) {
+  (void)arg;
+  pthread_setname_np(pthread_self(), "display-glass");
+  for (;;) {
+    pthread_mutex_lock(&g_glass_lock);
+    while (!g_glass_count) pthread_cond_wait(&g_glass_changed, &g_glass_lock);
+    struct Glass frame = g_glass[g_glass_first];
+    g_glass_first = (g_glass_first + 1) % kGlassWaiting;
+    --g_glass_count;
+    pthread_mutex_unlock(&g_glass_lock);
+    int64_t glass_ns = 0;
+    if (frame.fence >= 0) {
+      struct pollfd p = {frame.fence, POLLIN, 0};
+      int ready;
+      do ready = poll(&p, 1, 100);
+      while (ready < 0 && errno == EINTR);
+      if (ready > 0 && (p.revents & POLLIN)) glass_ns = fence_time(frame.fence);
+      close(frame.fence);
+    }
+    int64_t ready = frame.timing.submitted;
+    if (frame.timing.submitted && frame.timing.acquire >= 0) {
+      const int64_t signal = fence_time(frame.timing.acquire);
+      close(frame.timing.acquire);
+      if (!signal) ready = 0;
+      else if (signal > ready) ready = signal;
+    }
+    // With no time of the panel's, the frame was shown all the same: the host says so with none.
+    int64_t lead_ns = glass_ns > frame.latch_ns ? glass_ns - frame.latch_ns : 0;
+    if (lead_ns > 100000000LL) lead_ns = 0;
+    struct DisplayPacket packet = {kDisplayOnGlass, frame.seq, (uint32_t)glass_ns, (uint32_t)(glass_ns >> 32),
+                                   (uint32_t)lead_ns};
+    pthread_mutex_lock(&g_client_lock);
+    if (frame.generation == g_generation && g_client >= 0) {
+      ssize_t sent;
+      if (ready && glass_ns > ready && glass_ns - ready <= UINT32_MAX) {
+        int64_t due = frame.timing.deadline;
+        if (frame.latch_ns < due) due = frame.latch_ns;
+        int64_t slack = frame.timing.period ? due - ready : 0;
+        if (glass_ns > frame.timing.expected + frame.timing.period / 2 && slack > 0) slack = 0;
+        if (slack >= INT32_MIN && slack <= INT32_MAX) {
+          struct DisplayPacket budget = {kDisplaySlack, frame.seq, (uint32_t)slack,
+                                         (uint32_t)frame.timing.period, (uint32_t)(glass_ns - ready)};
+          // Optional and paired by sequence. Losing it cannot lose the swap's timestamp.
+          send(g_client, &budget, sizeof budget, MSG_NOSIGNAL | MSG_DONTWAIT);
+        }
+      }
+      do sent = send(g_client, &packet, sizeof packet, MSG_NOSIGNAL | MSG_DONTWAIT);
+      while (sent < 0 && errno == EINTR);
+      // A full socket loses this frame's time, no more: the next frame's tells the host again.
+      if (sent != (ssize_t)sizeof packet && !(sent < 0 && errno == EAGAIN)) shutdown(g_client, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&g_client_lock);
+  }
+  return NULL;
+}
+
+// Takes the fence. A frame more than the thread can hold loses its time (the oldest waiting).
+static void glass_wait(uint32_t generation, uint32_t seq, int64_t latch_ns, int fence, struct Timing timing) {
+  pthread_mutex_lock(&g_glass_lock);
+  if (!g_glass_started) {
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    g_glass_started = pthread_create(&t, &attr, glass_main, NULL) == 0;
+    pthread_attr_destroy(&attr);
+  }
+  if (!g_glass_started) {
+    if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
+    pthread_mutex_unlock(&g_glass_lock);
+    if (fence >= 0) close(fence);
+    return;
+  }
+  if (g_glass_count == kGlassWaiting) {
+    struct Timing old = g_glass[g_glass_first].timing;
+    if (old.submitted && old.acquire >= 0) close(old.acquire);
+    if (g_glass[g_glass_first].fence >= 0) close(g_glass[g_glass_first].fence);
+    g_glass_first = (g_glass_first + 1) % kGlassWaiting;
+    --g_glass_count;
+  }
+  g_glass[(g_glass_first + g_glass_count++) % kGlassWaiting] = (struct Glass){timing, generation, seq, latch_ns, fence};
+  pthread_cond_signal(&g_glass_changed);
+  pthread_mutex_unlock(&g_glass_lock);
+}
+
 // A transaction's end: the frame it replaced is off the screen once its release fence
-// signals. The context is the frame replaced.
+// signals. The context is the frame replaced, and the frame itself where the host asks when it
+// is on the glass.
 struct Shown {
   uint32_t generation;
   uint32_t replaced_seq;
   int replaced;
+  uint32_t seq;
+  struct Timing timing;
+  int timed;            // the host asks when frame `seq` is on the glass
   struct Layer* layer;  // held
 };
 
@@ -473,6 +693,17 @@ static void on_complete(void* context, ASurfaceTransactionStats* stats) {
   if (shown->replaced) {
     int fence = ASurfaceTransactionStats_getPreviousReleaseFenceFd(stats, shown->layer->control);
     release_frame(shown->generation, shown->replaced_seq, fence, 0);
+  }
+  if (shown->timed) {
+    // A frame SurfaceFlinger never took (a later one replaced it first) has no latch time,
+    // and was never on the glass.
+    const int64_t latch_ns = ASurfaceTransactionStats_getLatchTime(stats);
+    const int fence = ASurfaceTransactionStats_getPresentFenceFd(stats);
+    if (latch_ns > 0) glass_wait(shown->generation, shown->seq, latch_ns, fence, shown->timing);
+    else {
+      if (fence >= 0) close(fence);
+      if (shown->timing.submitted && shown->timing.acquire >= 0) close(shown->timing.acquire);
+    }
   }
   int notify_shown = 0;
   pthread_mutex_lock(&g_lock);
@@ -569,18 +800,16 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
   return v < lo ? lo : (v > hi ? hi : v);
 }
 
-// Positions and shows or hides the hardware cursor layer (g_lock held).
-static void set_cursor_state(ASurfaceTransaction* t) {
-  if (!g_cursor_control) return;
+// Where the hardware cursor's layer lies and whether it shows (g_lock held): `c` cleared, then
+// filled.
+static void cursor_look(struct CursorLook* c) {
+  memset(c, 0, sizeof *c);
   const int can_show = g_layer && g_shown && g_on_screen && g_alpha > 0 &&
                        g_cursor_visible && g_width > 0 && g_height > 0 &&
                        g_cursor_panel_w > 0 && g_cursor_panel_h > 0 &&
                        g_cursor_w > 0 && g_cursor_h > 0 &&
                        g_cursor_img_w > 0 && g_cursor_img_h > 0;
-  if (!can_show) {
-    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-    return;
-  }
+  if (!can_show) return;
   const double sx = (double)g_width / g_cursor_panel_w;
   const double sy = (double)g_height / g_cursor_panel_h;
   const double dl = g_left + (double)g_cursor_x * sx;
@@ -597,10 +826,7 @@ static void set_cursor_state(ASurfaceTransaction* t) {
   const double cb = db > pb ? pb : db;
   const double dw = dr - dl;
   const double dh = db - dt;
-  if (cr <= cl || cb <= ct || dw <= 0.0 || dh <= 0.0) {
-    ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-    return;
-  }
+  if (cr <= cl || cb <= ct || dw <= 0.0 || dh <= 0.0) return;
   const int32_t iw = (int32_t)g_cursor_img_w;
   const int32_t ih = (int32_t)g_cursor_img_h;
   const int32_t sl = clamp_i32((int32_t)(((cl - dl) / dw) * iw + 0.5), 0, iw);
@@ -611,16 +837,27 @@ static void set_cursor_state(ASurfaceTransaction* t) {
   const int32_t dst_t = (int32_t)(ct + 0.5);
   const int32_t dst_r = (int32_t)(cr + 0.5);
   const int32_t dst_b = (int32_t)(cb + 0.5);
-  if (sr <= sl || sb <= st || dst_r <= dst_l || dst_b <= dst_t) {
+  if (sr <= sl || sb <= st || dst_r <= dst_l || dst_b <= dst_t) return;
+  c->shown = 1;
+  c->alpha = g_alpha;
+  c->source = (ARect){sl, st, sr, sb};
+  c->dest = (ARect){dst_l, dst_t, dst_r, dst_b};
+}
+
+// Positions and shows or hides the hardware cursor layer (g_lock held).
+static void set_cursor_state(ASurfaceTransaction* t) {
+  if (!g_cursor_control) return;
+  struct CursorLook c;
+  cursor_look(&c);
+  if (g_layer) g_layer->told.cursor = c;
+  if (!c.shown) {
     ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_HIDE);
     return;
   }
-  ARect source = {sl, st, sr, sb};
-  ARect dest = {dst_l, dst_t, dst_r, dst_b};
-  ASurfaceTransaction_setGeometry(t, g_cursor_control, &source, &dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
+  ASurfaceTransaction_setGeometry(t, g_cursor_control, &c.source, &c.dest, ANATIVEWINDOW_TRANSFORM_IDENTITY);
   ASurfaceTransaction_setZOrder(t, g_cursor_control, 2);
   ASurfaceTransaction_setVisibility(t, g_cursor_control, ASURFACE_TRANSACTION_VISIBILITY_SHOW);
-  ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, g_alpha);
+  ASurfaceTransaction_setBufferAlpha(t, g_cursor_control, c.alpha);
 }
 
 // Called on a new layer or a new image (g_lock held). Until there is a cursor
@@ -638,67 +875,120 @@ static void attach_cursor_image(void) {
   ASurfaceTransaction_delete(t);
 }
 
-// Shows or hides the layer, and how much (g_lock held, g_layer there).
-static void set_shown(ASurfaceTransaction* t) {
-  int visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
-  ASurfaceTransaction_setVisibility(t, g_layer->control,
-                                    visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
-  if (visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, g_alpha);
-  set_cursor_state(t);
+// The layer's place and look and the cursor's as they should be now (g_lock held, g_layer
+// there): `look` cleared, then filled, so two of them compare as bytes.
+static void look_now(struct Look* look) {
+  memset(look, 0, sizeof *look);
+  look->has_buffer = g_on_screen;
+  look->visible = g_shown && g_on_screen && !g_hidden && g_alpha > 0;
+  if (look->visible) look->alpha = g_alpha;
+  if (g_on_screen && g_width > 0 && g_height > 0) {
+    look->placed = 1;
+    look->source = (ARect){0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
+    look->dest = (ARect){g_left, g_top, g_left + g_width, g_top + g_height};
+    look->transform = g_transform;
+  }
+  if (g_cursor_control) cursor_look(&look->cursor);
 }
 
-// Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it.
+// Tells SurfaceFlinger the layer's place and look and the cursor's, all of them (g_lock held,
+// g_layer there), and keeps what it told.
+static void set_look(ASurfaceTransaction* t) {
+  struct Look look;
+  look_now(&look);
+  if (look.has_buffer) {
+    ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
+    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
+  }
+  if (look.placed) ASurfaceTransaction_setGeometry(t, g_layer->control, &look.source, &look.dest, look.transform);
+  ASurfaceTransaction_setVisibility(t, g_layer->control,
+                                    look.visible ? ASURFACE_TRANSACTION_VISIBILITY_SHOW
+                                                 : ASURFACE_TRANSACTION_VISIBILITY_HIDE);
+  if (look.visible) ASurfaceTransaction_setBufferAlpha(t, g_layer->control, look.alpha);
+  ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+  set_cursor_state(t);
+  g_layer->told = look;
+  g_layer->told_any = 1;
+}
+
+// Places the layer and shows or hides it (g_lock held). With a buffer, a frame of it, which
+// the screen is not to show before its refresh at `not_before_ns` (0: as soon as it can).
 static void apply(AHardwareBuffer* buffer, uint32_t width, uint32_t height, int fence, uint32_t seq,
-                  uint32_t flags) {
+                  uint32_t flags, int64_t not_before_ns) {
   if (!g_layer) return;
   ASurfaceTransaction* t = ASurfaceTransaction_create();
   if (buffer) {
+    // A frame that comes with its time is kept to it by SurfaceFlinger itself, which takes the
+    // transaction at the first refresh past its desired present time: one ready early waits
+    // there for its refresh, and does not replace the frame before it unseen. The others are
+    // paced here, by the commit of the frame before.
+    if (not_before_ns) ASurfaceTransaction_setDesiredPresentTime(t, not_before_ns);
     pthread_mutex_lock(&g_pace);
-    const int64_t now = g_pace_end ? mono_ns() : 0;
-    uintptr_t ticket = now < g_pace_end ? ++g_ticket : 0;
+    const int64_t now = g_pace_end && !not_before_ns ? mono_ns() : 0;
+    uintptr_t ticket = now && now < g_pace_end ? ++g_ticket : 0;
     if (ticket) g_commit_deadline = now + g_wait_ns;
     g_pending = ticket;
     pthread_mutex_unlock(&g_pace);
     if (ticket) g_on_commit(t, (void*)ticket, on_commit);
     SetBufferWithRelease set = buffer_release_api();
+    const int timed = (flags & kDisplayGlassTime) != 0;
+    struct Timing timing = {0};
+    if (timed && (flags & kDisplayTimeline)) timing = timeline_target(t, not_before_ns);
+    if (timed && (timing.period || (flags & kDisplayMeasure))) {
+      // Keep our own descriptor: setBuffer takes the original. Read its
+      // signal time on the present worker without blocking the listener.
+      timing.acquire = fence >= 0 ? fcntl(fence, F_DUPFD_CLOEXEC, 0) : -1;
+      if (fence < 0 || timing.acquire >= 0) timing.submitted = mono_ns();
+    }
     if (set) {
       struct FrameRelease* frame = malloc(sizeof *frame);
       *frame = (struct FrameRelease){.generation = g_generation, .seq = seq,
                                      .forward_fence = (flags & kDisplayReleaseFences) != 0};
       set(t, g_layer->control, buffer, fence, frame, on_buffer_release);
-      if (!g_on_screen || g_hidden) {  // the first frame, or the first since the host hid the layer
+      // The first frame, or the first since the host hid the layer; and any the host asks the
+      // time of.
+      if (!g_on_screen || g_hidden || timed) {
         struct Shown* shown = calloc(1, sizeof *shown);
         if (shown) {
           shown->generation = g_generation;
+          shown->seq = seq;
+          shown->timing = timing;
+          shown->timed = timed;
           shown->layer = g_layer;
           ++g_layer->holds;
           ASurfaceTransaction_setOnComplete(t, shown, on_complete);
-        }
+        } else if (timing.submitted && timing.acquire >= 0) close(timing.acquire);
       }
     } else {
       ASurfaceTransaction_setBuffer(t, g_layer->control, buffer, fence);
       struct Shown* shown = calloc(1, sizeof *shown);
       shown->generation = g_generation;
+      shown->timing = timing;
       shown->replaced = g_on_screen;
       shown->replaced_seq = g_on_screen_seq;
+      shown->seq = seq;
+      shown->timed = timed;
       shown->layer = g_layer;
       ++g_layer->holds;
       ASurfaceTransaction_setOnComplete(t, shown, on_complete);
     }
-    ASurfaceTransaction_setBufferTransparency(t, g_layer->control, ASURFACE_TRANSACTION_TRANSPARENCY_OPAQUE);
-    ASurfaceTransaction_setBufferDataSpace(t, g_layer->control, ADATASPACE_SRGB);
-    ARect source = {0, 0, (int32_t)width, (int32_t)height};
-    ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-    if (g_width > 0 && g_height > 0)
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
     g_on_screen = 1;
     g_hidden = 0;
     g_on_screen_seq = seq;
     if (width != g_frame_width || height != g_frame_height) g_size_changed = 1;
     g_frame_width = width, g_frame_height = height;
   }
-  set_shown(t);
-  ASurfaceTransaction_setZOrder(t, g_layer->control, 1);
+  // The layer's place and look go with the transaction only where they are not what
+  // SurfaceFlinger was last told, so a frame's transaction is as a rule its buffer and nothing
+  // else, of the one layer. That is the kind SurfaceFlinger may take while the frame's GPU work
+  // is still going ("latch unsignaled": a simple buffer update of a single layer, the first
+  // transaction of its commit), leaving the display to wait for the fence; a frame then has
+  // until the display's own deadline rather than the compositor's wake-up some milliseconds
+  // before it. A transaction that also names the cursor's layer, the order or the visibility
+  // is never taken so, and its frame waits a refresh whenever the GPU is not done by then.
+  struct Look look;
+  look_now(&look);
+  if (!g_layer->told_any || memcmp(&look, &g_layer->told, sizeof look) != 0) set_look(t);
   set_rate(t);
   ASurfaceTransaction_apply(t);
   ASurfaceTransaction_delete(t);
@@ -716,6 +1006,7 @@ static void serve(int fd) {
   pthread_mutex_lock(&g_client_lock);
   g_client = fd;
   ++g_generation;
+  g_timeline.count = 0;
   g_display_sent_ns = 0;
   memset(g_frame_times, 0, sizeof g_frame_times);
   g_frame_idx = 0;
@@ -727,6 +1018,9 @@ static void serve(int fd) {
   send_display_refresh();
   pthread_mutex_unlock(&g_lock);
   LOGI("display link: the host is here");
+  // The time sent ahead of a frame ('IDTM'), and the sequence of the frame it is of.
+  uint32_t timed_seq = 0;
+  int64_t timed_ns = 0;
   for (;;) {
     struct DisplayPacket p;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
@@ -779,6 +1073,10 @@ static void serve(int fd) {
         g_buffers[slot] = (struct Buffer){id, buffer, p.c, p.d};
       }
       pthread_mutex_unlock(&g_lock);
+    } else if (p.magic == kDisplayFrameTime) {
+      if (fence >= 0) close(fence);
+      timed_seq = p.a;
+      timed_ns = (int64_t)((uint64_t)p.c << 32 | p.b);
     } else if (p.magic == kDisplayFrame) {
       if (descriptors != ((p.d & kDisplayAcquireFence) != 0)) {
         if (fence >= 0) close(fence);
@@ -792,12 +1090,18 @@ static void serve(int fd) {
         pthread_mutex_lock(&g_lock);
         g_hidden = 1;
         g_layer_shown = 0;
-        apply(NULL, 0, 0, -1, 0, 0);
+        apply(NULL, 0, 0, -1, 0, 0, 0);
         pthread_mutex_unlock(&g_lock);
         continue;
       }
-      int skip = superseded(fd);
+      // Its time, where one came ahead of it that the screen can still keep it to: one long
+      // past or far off is no refresh's.
       int64_t t0 = mono_ns();
+      int64_t not_before_ns = id && timed_ns && timed_seq == p.c ? timed_ns : 0;
+      if (not_before_ns < t0 - 1000000000LL || not_before_ns > t0 + 250000000LL) not_before_ns = 0;
+      timed_ns = 0;
+      int skip = not_before_ns ? 0 : superseded(fd);
+      t0 = mono_ns();
       pthread_mutex_lock(&g_lock);
       struct Buffer* b = NULL;
       for (int i = 0; i < kBuffers; ++i)
@@ -806,7 +1110,7 @@ static void serve(int fd) {
       const int had_frame = b && g_layer;
       if (had_frame) ++g_frames;
       if (had_frame && !skip) {
-        apply(b->buffer, b->width, b->height, fence, p.c, p.d);
+        apply(b->buffer, b->width, b->height, fence, p.c, p.d, not_before_ns);
         resized = g_size_changed;
         g_size_changed = 0;
         pthread_mutex_unlock(&g_lock);
@@ -875,7 +1179,7 @@ static void serve(int fd) {
   // news either way.
   g_size_changed = 1;
   forget_buffers();
-  apply(NULL, 0, 0, -1, 0, 0);  // the layer hides: what is under it shows
+  apply(NULL, 0, 0, -1, 0, 0, 0);  // the layer hides: what is under it shows
   pthread_mutex_unlock(&g_lock);
   close(fd);
   LOGI("display link: the host is gone");
@@ -1012,7 +1316,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     if (g_cursor_control) ASurfaceTransaction_reparent(t, g_cursor_control, new_parent);
     if (g_parent && g_parent_owned) ASurfaceTransaction_reparent(t, g_parent, NULL);
     g_rate_set = 0;  // a new display surface may target a different refresh rate
-    set_shown(t);
+    set_look(t);
     set_rate(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
@@ -1037,7 +1341,8 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
       if (!set && g_on_screen && g_client >= 0) {
         // Removing the layer is the transaction that releases its last buffer.
         struct Shown* shown = malloc(sizeof *shown);
-        *shown = (struct Shown){g_generation, g_on_screen_seq, 1, g_layer};
+        *shown = (struct Shown){.generation = g_generation, .replaced_seq = g_on_screen_seq, .replaced = 1,
+                                .layer = g_layer};
         ++g_layer->holds;
         ASurfaceTransaction_setOnComplete(t, shown, on_complete);
       }
@@ -1089,10 +1394,12 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setSurface(JNIEnv* env,
     }
     g_rate_set = 0;  // a new layer has no rate yet
   }
+  g_timeline.count = 0;
   g_has_surface = (surface != NULL);
   pace(0, 0, 0);
   send_showing();
   if (!g_started) {
+    timeline_init();
     g_on_commit = dlsym(RTLD_DEFAULT, "ASurfaceTransaction_setOnCommit");
     g_started = 1;
     pthread_t t;
@@ -1143,12 +1450,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setPanel(JNIEnv* env, j
   if (!on) pace(0, 0, 0);
   if (g_layer) {
     ASurfaceTransaction* t = ASurfaceTransaction_create();
-    if (g_on_screen && g_width > 0 && g_height > 0) {
-      ARect source = {0, 0, (int32_t)g_frame_width, (int32_t)g_frame_height};
-      ARect dest = {g_left, g_top, g_left + g_width, g_top + g_height};
-      ASurfaceTransaction_setGeometry(t, g_layer->control, &source, &dest, g_transform);
-    }
-    set_shown(t);
+    set_look(t);
     ASurfaceTransaction_apply(t);
     ASurfaceTransaction_delete(t);
   }
@@ -1166,7 +1468,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_setAlpha(JNIEnv* env, j
     g_alpha = alpha;
     if (g_layer) {
       ASurfaceTransaction* t = ASurfaceTransaction_create();
-      set_shown(t);
+      set_look(t);
       ASurfaceTransaction_apply(t);
       ASurfaceTransaction_delete(t);
     }

@@ -415,7 +415,10 @@ stall by itself: the process's completion thread sleeps in that call (`4/0x107`)
 command buffer completes, so it takes about a second of every second at any frame rate.
 `--no-frame-hint` runs the host with no performance hint session
 (`gpu/host/frame_hint.hpp`), which keeps the CPUs of the host's threads fast while frames run
-long: compare the two on a phone whose governor holds its CPUs slow.
+long: compare the two on a phone whose governor holds its CPUs slow. iOS's own frame threads are
+under the hint too, in a second session (`the frame hint: a session of iOS's N threads`): ikernel
+names the thread that gives the compositor's swaps and the main thread of each process spawned as
+an app (`kFrameThread`).
 
 `gpu-host --env M2V_TRACE_PASSES=16` samples one in 16 Metal command buffers. The
 `m2v-passes` line on retirement gives CPU recording, commit, scheduling and retirement
@@ -451,6 +454,78 @@ on its own, `h` in a heap, `b` over a buffer, `l` linear over one, `i` an IOSurf
 `--env NAME=VALUE` sets an environment variable before the library is loaded, for the
 library's own diagnostics in a working copy. In the app both go in `files/gpu-host.args`,
 one per line, which replaces the host's `-v` for that boot.
+
+## Frame timing
+
+For an opt-in trial on Android 13+, pass `--adaptive-phase` to ikernel. The app
+looks up the Android FrameTimeline matching the swap's target and marks the
+transaction with its vsync ID if its deadline is still ahead. It keeps the
+existing desired presentation time. Feedback goes back only for an identified
+swap. The spare time is the earlier of the Android deadline and actual latch
+less the later of transaction preparation and acquire-fence readiness. A late
+presentation cannot report positive spare time.
+
+`kernel/frame_phase.h` estimates the lead needed by recent slow frames and
+reserves headroom for their variation. It moves the guest beat gradually.
+The measured latch lead still drives the refresh selection in `FramePace`.
+Missing deadlines, mismatched refresh rates and old peers provide no samples.
+After a window without usable samples the original measured phase applies.
+Fixed lead and disabled pacing take precedence. Compare the same gesture with
+and without this option, measuring input lag and long frames separately.
+
+A frame's way from Core Animation's beat to the glass crosses two compositors, and takes
+about one refresh at 60 Hz: backboardd's render thread, the host's translation, the GPU
+(10 ms and more for a screen of blurs on a phone's GPU), the draw into the display's image,
+and SurfaceFlinger. Three things keep the frames one to a refresh on that way:
+
+- **The beat is the screen's.** The app reports when each frame reached the glass
+  (`kernel/display_link.h`, 'IDPT': the present fence's time, and the lead SurfaceFlinger
+  took the frame by). ikernel answers IOMobileFramebuffer's frame info with those times
+  less the lead (`kernel/iokit.cpp`, `frame_info_tell`), and Core Animation keeps its beat
+  by them, so a beat falls where SurfaceFlinger takes a frame and not somewhere in the
+  refresh. `--glass-lead US` moves that phase for experiments.
+- **Each picture is kept to its refresh** (`kernel/frame_pace.h`). Left to itself, a way
+  of about one refresh puts one picture just before SurfaceFlinger takes them and the next
+  just after: two in one refresh, the first never seen, and none in the next. Each swap says
+  which refresh it is for (its requested presentation time); the host sends that time ahead
+  of the frame ('IDTM') and the app gives it to SurfaceFlinger as the transaction's desired
+  present time, so a picture that is early waits for its refresh. The cap remains two
+  sixtieths of a second in all (one refresh more at 60 Hz, three at 120 Hz, none at 50 Hz
+  or slower). `ikernel --no-frame-pace` shows every picture as soon as it can be.
+- **A frame's transaction is its buffer and nothing else** (`app/jni/display.c`): the
+  layer's place, order and visibility and the cursor's go to SurfaceFlinger only when they
+  change. That is the kind of transaction SurfaceFlinger takes while the frame's GPU work
+  is still going, leaving the display to wait for its fence, so a frame has until the
+  display's deadline rather than the compositor's wake-up some milliseconds before it.
+
+With pacing enabled, even without `--adaptive-phase`, the host timestamps each
+identified image just before sendmsg. The app reports the time from readiness
+to presentation ('IDSL'). Readiness is the later of transaction preparation
+and the acquire fence signal. The presentation wait cancels when the host
+subtracts this interval from send-to-presentation time. After four valid
+samples, FramePace estimates delivery cost using the lower 90th percentile
+of the last 32 samples. An old host's reply can help estimate recovery but
+never contributes to this distribution. `--log frames` prints the individual
+measurement in `frame phase:` and the rolling budget in `frame pace:`.
+
+Three missed or predicted late frames in the last six feedback records at
+the current depth add one refresh. To remove one refresh during motion,
+16 consecutive frames must have enough time to reach the earlier latch with
+at least 1/12 refresh to spare. When Android deadline data is available,
+the same margin must hold there too. A pause of four refreshes lets four
+such frames suffice. A gap of 120 refreshes or a change of guest period
+resets the estimate and depth. Only frames issued at the current depth
+contribute to these decisions.
+
+Each side says what it does, so an ikernel, a host and an app of different builds still show
+frames. The app says in 'IDSH' whether it tells glass times and keeps frames to their times. A
+host from before the swap's id and time refuses a swap that carries them, and is asked again
+without them (`kernel/gpu_link.h`, `ask_swap`); the swaps it shows are reported to iOS with no
+time, as the panel link's are, so the beat runs as it did before. And the host gives a frame
+its swap's time, and tells the screen's time of it, only where it knows whose the image is
+(`gpu/host/swap_images.hpp`): one that more than one present may have made (a present's wait
+gave up, or the image was queued after the next present was posted) goes to the screen with no
+time, and the earliest swap it may be of is reported with none, in its frame's turn.
 
 ## Finding out what happens
 

@@ -99,13 +99,33 @@ void event_signal(uint64_t name, uint64_t value);
 // asked for): the picture is in the display's own buffer, and the surface may be drawn into
 // again though it is what the screen shows. `since_ns` (CLOCK_MONOTONIC), where nonzero, is when
 // the compositor gave the swap, and `period_ns` the panel's refresh period, which the host times
-// its part of the frame against (kernel/gpu_link.h's kPresent).
-bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0);
+// its part of the frame against (kernel/gpu_link.h's kPresent). `swap`, where nonzero, is the
+// swap's id, which shown() names it by once it is on the screen. `not_before_ns`
+// (CLOCK_MONOTONIC), where nonzero, is the time the screen is not to show the picture before
+// (kernel/frame_pace.h).
+bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns = 0, uint64_t period_ns = 0,
+                     uint32_t swap = 0, uint64_t not_before_ns = 0);
+// A swap the screen has shown (kernel/gpu_link.h's kShown): the id its present gave, when its
+// picture was on the glass (CLOCK_MONOTONIC nanoseconds) and how long before that the screen's
+// compositor took it (0: not known).
+using Shown = gpulink::Shown;
+// Waits up to `timeout_ms` for swaps the screen has shown and writes up to `max` of them, oldest
+// first, on a connection of the calling thread's own (`*link`, -1 before the first call; the
+// caller closes it): how many, 0 after the wait; -1 where no host answers (there is none, or it
+// is gone), -2 where the host tells of no swap (it has no display of its own, or is from before
+// kShown).
+int shown(int* link, Shown* out, int max, uint32_t timeout_ms, unsigned feedback);
+// The calling thread carries iOS's frames (the compositor's render thread, `compositor`, or
+// an app's main thread): the host gives it the frame's performance hint (kernel/gpu_link.h's
+// kFrameThread). Nothing where there is no host.
+void frame_thread(bool compositor = false);
 
-// The single-layer case with no outstanding release from the previous swap.
+// The single-layer case with no outstanding release from the previous swap. `swap` and
+// `not_before_ns` as present_surface's.
 gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t period_ns,
                                  uint64_t wait_name, uint64_t wait_value, uint32_t timeout_ms,
-                                 uint64_t signal_name, uint64_t signal_value);
+                                 uint64_t signal_name, uint64_t signal_value, uint32_t swap = 0,
+                                 uint64_t not_before_ns = 0);
 
 // ---- surfaces in place (with a host) -------------------------------------------------------------
 //

@@ -203,7 +203,7 @@
     <string name="settings_language_guest_note">El sistema invitado usará este idioma en el próximo arranque.</string>
     <string name="settings_appearance">Apariencia</string>
     <string name="settings_theme">Tema</string>
-    <string name="theme_system">Igual que el sistema</string>
+    <string name="theme_system">Sistema</string>
     <string name="theme_light">Claro</string>
     <string name="theme_dark">Oscuro</string>
     <string name="settings_device">Dispositivo</string>
@@ -211,8 +211,8 @@
     <string name="settings_cat_controls">Navegación y entrada</string>
     <string name="settings_cat_apps">Apps y archivos</string>
     <string name="settings_cat_hardware">Hardware y permisos</string>
-    <string name="settings_cat_support">Comentarios y diagnóstico</string>
-    <string name="settings_cat_about">Información y actualizaciones</string>
+    <string name="settings_cat_support">Soporte y diagnóstico</string>
+    <string name="settings_cat_about">Info y actualizaciones</string>
     <string name="settings_advanced">Avanzado</string>
     <string name="settings_download_connections">Conexiones para descargar el firmware</string>
     <string name="settings_download_connections_help">Los servidores de Apple limitan la velocidad de cada conexión, por eso el firmware se descarga en varias partes a la vez. Usa una sola conexión si la red bloquea o ralentiza las descargas en paralelo. Con menos conexiones se usa menos CPU, memoria y batería, pero la descarga puede ser más lenta. El cambio se aplica la próxima vez que empiece una descarga; si hay una en curso, ponla en pausa y continúa.</string>
@@ -286,6 +286,9 @@
     <string name="settings_mac_top_handle">Pestaña superior de accesos rápidos</string>
     <string name="settings_mac_top_handle_detail">Muestra en el centro de la barra de menús la pestaña que despliega la barra de accesos rápidos. Si ocultas esta pestaña y el botón flotante del teclado, tendrás que volver a activar uno en Ajustes para abrir el teclado en pantalla.</string>
     <string name="mac_bar_handle_desc">Abrir la barra de controles del Mac</string>
+    <string name="settings_mac_resolution">Resolución de pantalla</string>
+    <string name="settings_mac_resolution_auto_detail">Automática (%1$s)</string>
+    <string name="settings_mac_resolution_desktop_override">La define Escritorio en una computadora</string>
     <string name="settings_refresh">Frecuencia de actualización</string>
     <string name="settings_refresh_auto">Automática</string>
     <string name="settings_refresh_auto_detail">Automática: dibuja a la misma frecuencia que esta pantalla</string>
@@ -296,6 +299,7 @@
     <string name="settings_gpu_driver">Controlador de GPU</string>
     <string name="settings_gpu_driver_auto">Automático</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_gpu_driver_system">Sistema</string>
     <string name="settings_turnip_mode">Modo de GPU de Turnip</string>
     <string name="settings_turnip_detail">%1$s</string>
@@ -356,7 +360,7 @@
     <string name="diag_none">No hay ningún arranque local registrado en esta sesión de la app.</string>
     <string name="diag_ended">Finalizado</string>
     <string name="diag_host">RAM disponible  %1$d / %2$d MiB\nEstado térmico de Android  %3$s</string>
-    <string name="diag_boot">Tiempo de arranque  %1$s\nProceso iniciado  %2$s\nPanel conectado  %3$s\nPrimer fotograma detectado  %4$s\nSeñal de pantalla de inicio lista  %5$s\nRenderizado solicitado  %9$s\n\nTiempo desde el último fotograma  %6$s\nÚltima muestra  %7$s fps (hace %8$s)\nPantalla de Android  %10$s Hz\n\nSe mide mientras el panel está visible. El contenido estático puede no tener actualizaciones.</string>
+    <string name="diag_boot">Tiempo desde el arranque  %1$s\nProceso iniciado  %2$s\nPanel conectado  %3$s\nPrimer fotograma detectado  %4$s\nSeñal de pantalla de inicio lista  %5$s\nRenderizado solicitado  %9$s\n\nTiempo desde el último fotograma  %6$s\nÚltima muestra  %7$s fps (hace %8$s)\nPantalla de Android  %10$s Hz\n\nSe mide mientras el panel está visible. El contenido estático puede no tener actualizaciones.</string>
     <string-array name="diag_heat"><item>Ninguno</item><item>Leve</item><item>Moderado</item><item>Grave</item><item>Crítico</item><item>Emergencia</item><item>Apagado</item></string-array>
 
     <string name="exit_title">Último fallo del sistema invitado</string>

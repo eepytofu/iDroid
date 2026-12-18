@@ -26,7 +26,7 @@ def kernel_program(iokit):
     return (KERNEL_SETUP + function(GPU, 'gpulink::SwapResult swap_surface(') + KERNEL_END
             + function(iokit, 'bool front_lock(hostlink::Picture* out)')
             + function(iokit, 'void front_unlock()')
-            + function(iokit, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)')
+            + function(iokit, 'bool present(uint32_t swap_id, uint32_t surface_id,')
             + KERNEL_TESTS)
 
 
@@ -41,7 +41,10 @@ KERNEL_SETUP = r"""
 #include <vector>
 #include "kernel/gpu_link.h"
 namespace gpulink=idroid::gpulink;
-constexpr int32_t kIOReturnUnsupported=-1;
+constexpr int32_t kIOReturnUnsupported=-1,kIOReturnBadArgument=-3;
+#define logf(...) ((void)0)
+bool frame_info_untold(){return false;}
+void frame_info_tell(uint32_t,uint64_t,uint64_t){}
 constexpr unsigned kSwapWaitMs=100;
 static int32_t answer_status=0;
 static uint64_t answer_value=0;
@@ -62,13 +65,14 @@ void unhold(unsigned id){assert(holds[id]>0);--holds[id];}
 void cpu_reads(unsigned){}
 }
 namespace gpu {
-int32_t display_call(uint32_t op,std::initializer_list<uint64_t>,uint64_t* out){
+int32_t display_call(uint32_t op,std::initializer_list<uint64_t> args,uint64_t* out){
+ assert(args.size()==10 && args.begin()[8]==17 && args.begin()[9]==123456);
  assert(op==gpulink::kSwap);*out=answer_value;return answer_status;
 }
 bool event_wait(uint64_t,uint64_t,uint32_t){
  ++waits;if(recovery_probe)recovery_probe();return wait_ok;
 }
-bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0){
+bool present_surface(uint32_t surface,bool* copied=nullptr,uint64_t=0,uint64_t=0,uint32_t=0,uint64_t=0){
  if(copied)*copied=false;
  if(surface){++view_posts;return false;}
  ++hides;if(recovery_probe)recovery_probe();return hide_ok;
@@ -112,7 +116,7 @@ int main(){
     assert(scans==0 && scanouts==0 && view_posts==0);
   };
   Swap swap;
-  const bool copied=present(1,7,&swap,true);
+  const bool copied=present(17,7,&swap,true,123456);
   assert(!copied);
   assert(g_front.id==0 && g_front.picture.surface==0 && scans==0 && scanouts==0 &&
          "an unconfirmed source must not become panel scanout");
@@ -124,11 +128,11 @@ int main(){
  }
  for(uint64_t value=1;value<=static_cast<uint64_t>(Result::Released);++value){
   answer_status=0;answer_value=value;waits=hides=0;
-  assert(gpu::swap_surface(7,0,0,1,2,100,3,4)==static_cast<Result>(value));
+  assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456)==static_cast<Result>(value));
   assert(waits==0 && hides==0);
  }
  answer_status=kIOReturnUnsupported;answer_value=0;waits=hides=0;
- assert(gpu::swap_surface(7,0,0,1,2,100,3,4)==Result::Separate);
+ assert(gpu::swap_surface(7,0,0,1,2,100,3,4,17,123456)==Result::Separate);
  assert(waits==0 && hides==0);
  assert(cases==36);
 }
@@ -154,7 +158,7 @@ struct Out{
  bool showing(){return visible;}
  bool wait_until_showing(std::chrono::milliseconds){visible=true;return true;}
  uint64_t display_period_ns(){return 8333333;}
- void note_presented(){++shows;}
+ void note_presented(uint32_t swap,uint64_t target){assert(swap==17 && target==123456);++shows;}
 };
 int64_t display_clamp_period_ns(int64_t a,uint64_t){return a;}
 struct Host{
@@ -172,13 +176,13 @@ int main(){
  Host h;
  const uint64_t old=h.hide_epoch_.load();
  uint64_t copied=0;
- assert(h.present(0,&copied,1,8333333,old)==kIOReturnSuccess);
+ assert(h.present(0,&copied,1,8333333,old,17,123456)==kIOReturnSuccess);
  const unsigned after_hide=posts;
  assert(after_hide==1 && !h.out.visible);
- const auto stale=h.present(7,&copied,1,8333333,old);
+ const auto stale=h.present(7,&copied,1,8333333,old,17,123456);
  assert(stale==kIOReturnUnsupported && posts==after_hide && shows==0 &&
         "pre-hide requests must never re-show the old source");
- assert(h.present(8,&copied,1,8333333,h.hide_epoch_.load())==kIOReturnSuccess);
+ assert(h.present(8,&copied,1,8333333,h.hide_epoch_.load(),17,123456)==kIOReturnSuccess);
  assert(posts==after_hide+1 && shows==1);
 }
 """
@@ -220,7 +224,7 @@ class UnconfirmedSwap(unittest.TestCase):
                          negative='an unconfirmed source must not become panel scanout')
 
     def test_recovery_before_front_retirement_is_detected(self):
-        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)')
+        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id,')
         calls = '      gpu::event_wait(w.name, w.value, kSwapWaitMs);\n      gpu::present_surface(0);\n'
         self.assertEqual(original.count(calls), 1)
         late = original.replace(calls, '', 1)
@@ -231,7 +235,7 @@ class UnconfirmedSwap(unittest.TestCase):
                          negative='front must be retired before every recovery RPC')
 
     def test_source_unheld_before_recovery_is_detected(self):
-        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false)')
+        original = function(IOKIT, 'bool present(uint32_t swap_id, uint32_t surface_id,')
         releases = '      if (old) iosurface::unhold(old);\n      if (changed) iosurface::unhold(surface_id);\n'
         self.assertEqual(original.count(releases), 1)
         early = original.replace(releases, '', 1)
