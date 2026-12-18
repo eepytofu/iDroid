@@ -103,10 +103,10 @@ index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..7d9378f4a5a3e66409909124d545b05c
          self.input_layouts(device.core().render_pass_inputs);
          Ok(())
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..2aab25aa8011dd89168c6e0c0473b30b707a48b9 100644
+index 23f491a6310d9a239946d45d1e18028503d12356..4fafa61fc6df4b4bd7f8e1a276010bc43ddd492b 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1389,6 +1389,13 @@ fn begin(
+@@ -1393,6 +1393,13 @@ fn begin(
              }
          }
      }
@@ -121,10 +121,10 @@ index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..2aab25aa8011dd89168c6e0c0473b30b
          for r in pass.resolves() {
              building.keep_texture(&r.texture);
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..bfe236d57fb3250055dc8c8b8f6b3ca7b6a66329 100644
+index 26c57163571475daa2da9078a88cb220c55f0849..ada5862781a9c5424ed8c55991ff0d8328322d11 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -740,6 +740,8 @@ labels! {
+@@ -742,6 +742,8 @@ labels! {
      MemorylessMsaaResolve = "memoryless_msaa_resolve",
      MemorylessRefusals = "memoryless_refusals",
      MemorylessStores = "memoryless_stores",

@@ -161,6 +161,7 @@ struct Out{
  void note_presented(uint32_t swap,uint64_t target){assert(swap==17 && target==123456);++shows;}
 };
 int64_t display_clamp_period_ns(int64_t a,uint64_t){return a;}
+struct RgfxPresentSurfaceWait;
 struct Host{
  Out out;
  Out* display_out_=&out;
@@ -191,9 +192,10 @@ int main(){
 def host_program(source):
     method = function(source, '  int32_t present(uint32_t surface,')
     # Real lifecycle/pacing/publishing prefix, before copy-wait/reporting machinery.
-    end = method.index('    const uint64_t seqno = stage.posted(post_present(surface));')
+    end = method.index('    const uint64_t seqno = stage.posted(post_present(surface, signal));')
     prefix = method[:end]
-    prefix += '    stage.posted(post_present(surface));\n    (void)since_ns;\n    return kIOReturnSuccess;\n  }\n'
+    prefix += ('    stage.posted(post_present(surface));\n    (void)since_ns;\n    (void)render_ms;\n'
+               '    (void)signal;\n    return kIOReturnSuccess;\n  }\n')
     return HOST_SETUP + prefix + HOST_TESTS
 
 
