@@ -633,6 +633,96 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+void test_driver_and_display_reader_classification() {
+  for (const char* comm :
+       {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+  }
+  for (const char* comm : {"rvg-event-waits", "rvg-event-waits\n", "rvg-compile-0"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+  }
+  for (const char* comm :
+       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
+  }
+
+  // On capped devices (e.g. OnePlus CPH2651), ImageReader-* and mali-event-hand spawn before
+  // m2v-submit, m2v-complete, gpu-service, and display-link. Keeping them in kVgpu prevents early
+  // TIDs from evicting any of the four kFrame threads while still ranking them ahead of kHost when
+  // slots allow, and rvg-event-waits stays excluded in kLibrary.
+  static const std::vector<FrameHint::Thread>* comm_table = nullptr;
+  const std::vector<FrameHint::Thread> entries = {
+      {101, "gpu-host"},
+      {102, "Binder:gpu_1"},
+      {110, "ImageReader-117"},
+      {115, "mali-event-hand"},
+      {120, "rvg-event-waits"},
+      {125, "rvg-compile-0"},
+      {500, "m2v-submit"},
+      {501, "m2v-complete"},
+      {502, "gpu-service"},
+      {503, "display-link"},
+      {600, "reims-vgpu.wind"},
+      {950, "reporter"},
+  };
+  comm_table = &entries;
+  auto comm_seams = [] {
+    auto seams = test_seams();
+    seams.thread_kind = [](int32_t tid) {
+      for (const FrameHint::Thread& entry : *comm_table)
+        if (entry.tid == tid) return FrameHint::classify_comm(entry.comm.c_str());
+      return FrameHint::ThreadKind::kHost;
+    };
+    return seams;
+  };
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 5;
+    fake.refuse_above = 5;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.asked == std::vector<size_t>({10, 5}),
+          "5-cap session excludes rvg-event-waits and rvg-compile-0 first and falls back to five");
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502}),
+          "under cap 5, early-TID ImageReader-117 and mali-event-hand stay behind m2v-submit, m2v-complete, and gpu-service");
+  }
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 6;
+    fake.refuse_above = 6;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.asked == std::vector<size_t>({10, 6}),
+          "6-cap session excludes kLibrary threads first and falls back to six");
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503}),
+          "under cap 6, all four kFrame threads (m2v-submit, m2v-complete, gpu-service, display-link) stay ahead of ImageReader-117 and mali-event-hand");
+  }
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 8;
+    fake.refuse_above = 8;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503, 110, 115}),
+          "with slots past kFrame, ImageReader-117 and mali-event-hand outrank earlier kHost threads while rvg-event-waits remains excluded");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -656,6 +746,7 @@ int main() {
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
+  test_driver_and_display_reader_classification();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

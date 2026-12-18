@@ -432,6 +432,22 @@ int main() {
     at("/private", jb1); rmdir(jb1);
   }
 
+  {
+    char stripped[path::kMax] = {};
+    char sibling[path::kMax] = {};
+    snprintf(sibling, sizeof sibling, "%s-sibling/file", root);
+    bool ok_strip = path::strip_root(root, stripped) && strcmp(stripped, "/") == 0;
+    snprintf(p, sizeof p, "%s/dir/file", root);
+    ok_strip = ok_strip && path::strip_root(p, stripped) && strcmp(stripped, "/dir/file") == 0;
+    ok_strip = ok_strip && !path::strip_root(sibling, stripped);
+    if (!ok_strip) {
+      fprintf(stderr, "FAIL path::strip_root root-boundary check\n");
+      ++failures;
+    } else {
+      printf("ok path::strip_root root-boundary check\n");
+    }
+  }
+
   // Clean up.
   at("/dir/file", p); unlink(p);
   at("/dir/sub", p); rmdir(p);

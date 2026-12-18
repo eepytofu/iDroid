@@ -110,10 +110,7 @@ bool fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host, sizeof host - 1);
   if (n <= 0) return false;
   host[n] = 0;
-  size_t rl = path::root_len();
-  if (strncmp(host, path::root(), rl) != 0) return false;
-  strcpy(out, host[rl] ? host + rl : "/");
-  return true;
+  return path::strip_root(host, out);
 }
 
 // devfs disk nodes. A disk IOKit publishes has a block node (/dev/disk0s1) and a raw one
@@ -2670,8 +2667,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok();
     }
     case B_mprotect: {
-      uint64_t addr = vm::round_down(a[0]), len = vm::round_up(a[0] + a[1] - addr);
-      if (!vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+      uint64_t addr = a[0], len = 0;
+      if (!vm::mprotect_range(addr, a[1], &len)) return Sys::fail(d::EINVAL_);
       int prot = linux_prot(a[2]);
       if (prot & PROT_WRITE) vm::note_ro_cache_write(addr, len);
       memobj::on_protect(addr, len, prot);

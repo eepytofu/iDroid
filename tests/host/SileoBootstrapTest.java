@@ -325,6 +325,41 @@ public final class SileoBootstrapTest {
             check(new File(ti, "AlreadyMoved.dylib").isFile()
                     && new File(ti, "Remaining.dylib").isFile(), "tweak files retained");
 
+            // 4. Tar extraction refuses entries whose parent resolves through a symlink outside destRoot,
+            //    rejects dangling parent symlinks, replaces symlinked directory targets, and never chmods outside.
+            File outside = Files.createTempDirectory(tmp, "outside").toFile();
+            File tarDest = Files.createTempDirectory(tmp, "tardest").toFile();
+            String outsideCanon = outside.getCanonicalPath();
+            boolean[] chmodOutside = { false };
+            ByteArrayOutputStream evilTar = new ByteArrayOutputStream();
+            writeTarEntry(evilTar, "Pax", 0644, (byte) 'x', null, pax("linkpath=" + outside.getAbsolutePath()));
+            writeTarEntry(evilTar, "escape", 0777, (byte) '2', "x", null);
+            writeTarEntry(evilTar, "escape/pwned", 0644, (byte) '0', null,
+                    "bad".getBytes(StandardCharsets.UTF_8));
+            writeTarEntry(evilTar, "dangling", 0777, (byte) '2', "/nonexistent-sileo-target", null);
+            writeTarEntry(evilTar, "dangling/pwned", 0644, (byte) '0', null,
+                    "bad".getBytes(StandardCharsets.UTF_8));
+            writeTarEntry(evilTar, "escape", 0755, (byte) '5', null, null);
+            writeTarEntry(evilTar, "ok/good", 0644, (byte) '0', null,
+                    "ok".getBytes(StandardCharsets.UTF_8));
+            evilTar.write(new byte[1024]);
+            SileoBootstrap.extractTar(new ByteArrayInputStream(evilTar.toByteArray()), tarDest,
+                    (f, m, d) -> {
+                        String c = f.getCanonicalPath();
+                        if (c.equals(outsideCanon) || c.startsWith(outsideCanon + File.separator)) {
+                            chmodOutside[0] = true;
+                        }
+                    });
+            check(!new File(outside, "pwned").exists(),
+                    "tar extraction blocks symlink-parent escape outside destRoot");
+            check(!chmodOutside[0],
+                    "tar extraction never sets permissions outside destRoot");
+            check(Files.isDirectory(new File(tarDest, "escape").toPath(), LinkOption.NOFOLLOW_LINKS)
+                    && !Files.isSymbolicLink(new File(tarDest, "escape").toPath()),
+                    "directory entry replaces symlink rather than following it");
+            check(new File(tarDest, "ok/good").isFile(),
+                    "tar extraction still writes safe entries after blocked escape");
+
         } finally {
             deleteTree(tmp);
         }

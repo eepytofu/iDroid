@@ -19,6 +19,7 @@
 
 #include "darwin.h"
 #include "path.h"
+#include "network_route.h"
 #include "proc.h"
 #include "trap.h"
 #include "wifi.h"
@@ -97,27 +98,11 @@ uint32_t ipv4_source(uint32_t destination) {
 }
 
 NetIfInfo net_if_info() {
-  NetIfInfo info;
+  const auto route = network_route();
+  if (!route.addr || route.published) return {route.addr, route.mask, route.gateway, (route.flags & 1) != 0};
+  NetIfInfo info{route.addr};
   const uint32_t dest = htonl(0xc0000201);
-  info.addr = ipv4_source(dest);
-  if (!info.addr) return info;
 
-  // The Android app receives LinkProperties for its default network. Match the
-  // source, even during handover, before taking its prefix or next hop.
-  char file[path::kMax + 32];
-  snprintf(file, sizeof file, "%s/../network-v4", path::root());
-  if (FILE* f = fopen(file, "rb")) {
-    uint32_t entry[4];  // address, mask, gateway and default route presence in network order
-    while (fread(entry, sizeof entry, 1, f) == 1) {
-      if (entry[0] != info.addr) continue;
-      info.mask = entry[1];
-      info.gateway = entry[2];
-      info.has_default = entry[3] != 0;
-      fclose(f);
-      return info;
-    }
-    fclose(f);
-  }
   // A stacked CLAT link can supply IPv4 while LinkProperties lists only
   // the parent IPv6 link. Match the actual source on Linux in that case
   // and during handover. Never borrow a different interface's prefix.
@@ -586,7 +571,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     case 0xc020698eu: return answer(uint64_t{0});  // SIOCGIFEFLAGS
     case 0xc020698au: return answer(lo || net_if_info().addr ? 100 : -2);  // SIOCGIFLINKQUALITYMETRIC
     case 0xc02069d9u: return answer(uint64_t{1});  // SIOCGIFGENERATIONID
-    case 0xc02069a0u: return answer(uint32_t{0});  // SIOCGIFEXPENSIVE
+    case 0xc02069a0u: return answer(uint32_t{!lo && network_route().expensive()});  // SIOCGIFEXPENSIVE
     case 0xc020699fu: {  // SIOCGIFTYPE: IFT, family, subfamily (WIFI=3 when Wi-Fi bridge enabled)
       uint32_t sub = (!lo && wifi::enabled()) ? 3u : 0u;
       uint32_t kind[] = {lo ? 24u : 6u, lo ? 1u : 2u, sub};
@@ -594,7 +579,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
     }
     // The functional classification is the one Network.framework already gets
     // from NECP COPY_INTERFACE. It is independent of the Ethernet medium.
-    case 0xc02069adu: return answer(lo ? 1u : 3u);  // SIOCGIFFUNCTIONALTYPE
+    case 0xc02069adu: return answer(lo ? 1u : network_route().functional_type());  // SIOCGIFFUNCTIONALTYPE
     case 0xc02c6938u:  // SIOCGIFMEDIA
     case 0xc02c6948u: {  // SIOCGIFXMEDIA
       if (lo) { *out = Sys::fail(d::ENXIO_); return true; }
@@ -604,12 +589,13 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      const int32_t media = wifi::enabled() ? 0x80 : 0x20;  // IFM_IEEE80211 / IFM_ETHER | IFM_AUTO
+      const auto route = network_route();
+      const int32_t media = route.media(wifi::enabled());
       if (count > 0 && list && !copy_out(list, &media, sizeof media)) {
         *out = Sys::fail(d::EFAULT_);
         return true;
       }
-      bool up = net_if_info().addr != 0 || (wifi::enabled() && wifi::associated());
+      bool up = route.addr != 0 || (wifi::enabled() && wifi::associated());
       int32_t result[] = {media, 0, up ? 3 : 1, up ? media : 0, 1};
       return answer(result);
     }

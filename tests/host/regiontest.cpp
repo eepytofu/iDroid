@@ -20,6 +20,7 @@
 #include "../../kernel/entry_maps.h"
 #include "../../kernel/maps_reader.h"
 #include "../../kernel/region_notes.h"
+#include "../../kernel/vm.h"
 
 using namespace idroid::memobj;
 
@@ -126,9 +127,9 @@ void test_entry_maps() {
   const std::string prefix = "/.ikernel-shm/mem-";
   const std::string text = prefix + "27 (deleted)\n" + std::string(2048, 'x') + prefix + "4095\n" +
                            prefix + "0\n" + prefix + "4096\n" + prefix + std::string(80, '9') + "\n" + prefix + "1023";
-  auto scan = [&](bool (&mapped)[4096], size_t piece, int error) {
+  auto scan = [&](bool (&cand)[4096], size_t& remaining, size_t piece, int error) {
     size_t pos = 0;
-    return mark_mapped_entries(mapped, [&](char* buf, size_t cap) -> int {
+    return exclude_mapped_entries(cand, remaining, [&](char* buf, size_t cap) -> int {
       if (pos && error) {
         errno = error;
         error = 0;
@@ -142,14 +143,37 @@ void test_entry_maps() {
   };
   bool right = true;
   for (size_t piece = 1; piece <= 128; ++piece) {
-    bool mapped[4096] = {};
-    right = right && scan(mapped, piece, EINTR) && mapped[27] && mapped[1023] && mapped[4095] &&
-            std::count(mapped, mapped + 4096, true) == 3;
+    bool cand[4096];
+    std::fill_n(cand, 4096, true);
+    size_t remaining = 4096;
+    right = right && scan(cand, remaining, piece, EINTR) && !cand[27] && !cand[1023] && !cand[4095] &&
+            remaining == 4093 && std::count(cand, cand + 4096, false) == 3;
   }
   check(right, "entry names and ids across short reads, EINTR, long paths and EOF");
 
-  bool partial[4096] = {};
-  check(!scan(partial, 64, EIO) && partial[27], "a read error after a mapping leaves the scan incomplete");
+  bool cand[4096] = {};
+  cand[27] = cand[42] = true;
+  size_t remaining = 2;
+  check(!scan(cand, remaining, 64, EIO) && !cand[27] && cand[42] && remaining == 1,
+        "a read error with an unseen candidate leaves the scan incomplete");
+
+  cand[27] = true;
+  remaining = 2;
+  check(scan(cand, remaining, 7, 0) && !cand[27] && cand[42] && remaining == 1,
+        "unrelated and repeated mappings do not exhaust the candidates");
+  const std::string peer = prefix + "27\n" + prefix + "42\n";
+  int reads = 0;
+  bool done = exclude_mapped_entries(cand, remaining, [&](char* buf, size_t) -> int {
+    if (++reads > 1) return 0;
+    memcpy(buf, peer.data(), peer.size());
+    return static_cast<int>(peer.size());
+  });
+  check(done && reads == 1 && !remaining && !cand[42], "stop as soon as a peer maps the last candidate");
+
+  bool empty[4096] = {};
+  size_t none = 0;
+  check(scan(empty, none, 64, 0) && !none, "an initially empty snapshot still scans through EOF");
+  check(!scan(empty, none, 64, EIO), "an initially empty snapshot preserves read errors");
 }
 
 void test_notes() {
@@ -414,6 +438,34 @@ void test_parse_and_procmap_query() {
   }
 }
 
+void test_mprotect_range() {
+  uint64_t len = 0;
+  const uint64_t aligned = idroid::vm::kAllocHint;
+  // Unaligned start address (e.g. 4 KiB offset inside a 16 KiB guest page) must fail with EINVAL
+  // rather than silently rounding down and protecting sibling allocations.
+  check(!idroid::vm::mprotect_range(aligned + 0x1000, 0x1000, &len),
+        "mprotect_range rejects 4 KiB-unaligned address");
+  check(!idroid::vm::mprotect_range(aligned + 0x87000, 0x1000, &len),
+        "mprotect_range rejects guard-page address misaligned modulo 16 KiB");
+  check(!idroid::vm::mprotect_range(aligned + 0x1000, 0, &len),
+        "mprotect_range rejects unaligned address even when length is 0");
+  // Overflowing length wraps round_up and must be rejected.
+  check(!idroid::vm::mprotect_range(aligned, UINT64_MAX - 10, &len),
+        "mprotect_range rejects overflowing length");
+  // Out-of-guest bounds must be rejected.
+  check(!idroid::vm::mprotect_range(idroid::vm::kGuestLo - idroid::vm::kPage, idroid::vm::kPage, &len),
+        "mprotect_range rejects below guest range");
+  check(!idroid::vm::mprotect_range(idroid::vm::guest_hi() - idroid::vm::kPage, idroid::vm::kPage * 2, &len),
+        "mprotect_range rejects range extending past guest_hi");
+  // Aligned address with sub-page non-zero length rounds length up to 16 KiB.
+  len = 0;
+  check(idroid::vm::mprotect_range(aligned, 0x1000, &len) && len == idroid::vm::kPage,
+        "mprotect_range accepts 16 KiB-aligned start and rounds 4 KiB length up to kPage");
+  len = 123;
+  check(idroid::vm::mprotect_range(aligned, 0, &len) && len == 0,
+        "mprotect_range accepts aligned 0-length request");
+}
+
 }  // namespace
 
 int main() {
@@ -423,6 +475,7 @@ int main() {
   test_entry_maps();
   test_notes();
   test_threads();
+  test_mprotect_range();
   printf("regiontest: %s\n", g_fails ? "FAILED" : "all ok");
   return g_fails ? 1 : 0;
 }

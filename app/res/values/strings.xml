@@ -288,6 +288,9 @@
     <string name="settings_mac_top_handle">Top shortcut pull-down handle</string>
     <string name="settings_mac_top_handle_detail">Show the pull-down shortcut bar handle at the top center of the menu bar. Hiding both this handle and the floating keyboard button requires re-enabling one in Settings to open the on-screen keyboard.</string>
     <string name="mac_bar_handle_desc">Open Mac controls bar</string>
+    <string name="settings_mac_resolution">Display resolution</string>
+    <string name="settings_mac_resolution_auto_detail">Auto (%1$s)</string>
+    <string name="settings_mac_resolution_desktop_override">Overridden by Desktop on a computer</string>
     <string name="settings_refresh">Refresh rate</string>
     <string name="settings_refresh_auto">Auto</string>
     <string name="settings_refresh_auto_detail">Auto: draws as fast as this screen refreshes</string>
@@ -298,6 +301,7 @@
     <string name="settings_gpu_driver">GPU Driver</string>
     <string name="settings_gpu_driver_auto">Auto</string>
     <string name="settings_gpu_driver_turnip">Turnip</string>
+    <string name="settings_gpu_driver_panvk">PanVK</string>
     <string name="settings_gpu_driver_system">System</string>
     <string name="settings_turnip_mode">Turnip GPU Mode</string>
     <string name="settings_turnip_detail">%1$s</string>

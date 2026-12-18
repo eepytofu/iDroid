@@ -93,6 +93,19 @@ inline bool has_nofollow_prefix(const char* guest) {
 void set_root(const char* host_root);
 const char* root();
 size_t root_len();
+
+// Strips root() from host_path when host_path is root() itself or a descendant under root()/.
+inline bool strip_root(const char* host_path, char* guest_out) {
+  const size_t rl = root_len();
+  if (!rl || !host_path || strncmp(host_path, root(), rl) != 0) return false;
+  if (rl == 1 && root()[0] == '/') {
+    strcpy(guest_out, host_path);
+    return true;
+  }
+  if (host_path[rl] != '\0' && host_path[rl] != '/') return false;
+  strcpy(guest_out, host_path[rl] ? host_path + rl : "/");
+  return true;
+}
 // The host directory of this boot's shared memory files (POSIX shared memory and
 // semaphores, IOSurfaces, memory entries): .ikernel-shm beside the root, where the guest
 // cannot list or clean it. A boot empties it. set_shm_parent puts it in another directory

@@ -27,6 +27,8 @@
 #include "../../kernel/trap.h"
 
 namespace idroid {
+// signals.cpp's: no thread here is being ended by thread_terminate.
+bool thread_ending() { return false; }
 
 ThreadHost* current_thread() { return nullptr; }
 
@@ -326,5 +328,23 @@ int main() {
   }
   close(endpoints[0]);
   close(endpoints[1]);
+  // The first invalid timer fills the one output slot. The next error
+  // must be returned by kevent_id rather than disappear behind that receipt.
+  {
+    KeventQos changes[2]{}, results[1]{};
+    for (int i = 0; i < 2; ++i) {
+      changes[i].ident = 84 + i;
+      changes[i].filter = -7;  // EVFILT_TIMER
+      changes[i].flags = 1;
+      changes[i].fflags = 3;  // NOTE_SECONDS | NOTE_USECONDS is invalid.
+    }
+    uint64_t exhausted[8] = {0x5031, reinterpret_cast<uint64_t>(changes), 2,
+                             reinterpret_cast<uint64_t>(results), 1};
+    auto rejected = kevent::kevent(ctx, 375, exhausted);
+    check(rejected.err == darwin::EINVAL_ && results[0].ident == 84 &&
+              results[0].data == darwin::EINVAL_,
+          "kevent_id reports an error after the output list fills");
+  }
+
   return failures ? 1 : 0;
 }
