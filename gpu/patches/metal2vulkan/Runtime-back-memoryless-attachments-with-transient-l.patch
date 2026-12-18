@@ -11,21 +11,24 @@ usage rules (`00963`, `00966`) and format queries permit it.
 
 Exclude `LAZILY_ALLOCATED` and `PROTECTED` memory types from
 non-transient dedicated image allocations without lazy fallback
-(`01047`, `01872`), and lazily materialize a non-transient `Memoryless`
+(`01047`, `01872`), lazily materialize a non-transient `Memoryless`
 fallback texture when a transient colour target sits at or past
-`IN_PLACE_COLORS` or in a `!feedback_loop` pass without `own_inputs`.
+`IN_PLACE_COLORS` or in a `!feedback_loop` pass without `own_inputs`, and
+decline transient planning for single-sample 2D colour attachments
+eligible for `DriverBug::OptimalColorAfbc` (`avoid_optimal_color_afbc`)
+so affected drivers keep the ordinary allocation path with `STORAGE`.
 
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/device.rs     |  13 +
- crates/metal2vulkan-runtime/src/pass.rs       |  22 ++
+ crates/metal2vulkan-runtime/src/pass.rs       |  22 +
  .../src/render_encoder.rs                     |  13 +-
  .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
- .../src/tests/memoryless.rs                   | 169 +++++++++
- .../src/tests/memoryless_transient.rs         | 128 +++++++
- crates/metal2vulkan-runtime/src/texture.rs    | 349 ++++++++++++++++--
- 7 files changed, 665 insertions(+), 31 deletions(-)
+ .../src/tests/memoryless.rs                   | 175 ++++++++
+ .../src/tests/memoryless_transient.rs         | 218 ++++++++++
+ crates/metal2vulkan-runtime/src/texture.rs    | 391 ++++++++++++++++--
+ 7 files changed, 798 insertions(+), 36 deletions(-)
  create mode 100644 crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
@@ -144,10 +147,10 @@ index 326b5755564ab8896096628d3e337a7f73f5c441..7e749540519b7e3be709a577816dc6da
      MeshCosts = "mesh_costs",
      MeshDepthRange = "mesh_depth_range",
 diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless.rs b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
-index 35fc95033d838d7a259a08102d4cb16c69d2d57f..25616c5e31fce24f35e8cf528b035a4b11acc623 100644
+index 35fc95033d838d7a259a08102d4cb16c69d2d57f..1d1593790cd5b6c4673e5cf4eececd7d94580738 100644
 --- a/crates/metal2vulkan-runtime/src/tests/memoryless.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/memoryless.rs
-@@ -1105,4 +1105,173 @@ mod on_device {
+@@ -1105,4 +1105,179 @@ mod on_device {
              }
          });
      }
@@ -276,7 +279,13 @@ index 35fc95033d838d7a259a08102d4cb16c69d2d57f..25616c5e31fce24f35e8cf528b035a4b
 +            let tr_bit = ImageUsageFlags::TRANSIENT_ATTACHMENT;
 +            let is_tr = |t: &Texture| t.object().image_usage().contains(tr_bit);
 +            let scratch = device.new_texture(&td, Some(4097)).unwrap();
-+            let can_transient = !core.feedback_loop || core.tile_image_color_read;
++            let avoid_afbc = core.avoid_optimal_color_afbc
++                && core
++                    .format_features(ash::vk::Format::R32G32B32A32_UINT)
++                    .1
++                    .contains(ash::vk::FormatFeatureFlags2::STORAGE_IMAGE);
++            let can_transient =
++                (!core.feedback_loop || core.tile_image_color_read) && !avoid_afbc;
 +            assert_eq!(is_tr(&scratch), can_transient, "{name}");
 +
 +            run_fetch(&output, 1, scratch.clone());
@@ -303,9 +312,9 @@ index 35fc95033d838d7a259a08102d4cb16c69d2d57f..25616c5e31fce24f35e8cf528b035a4b
 +                let linear_out = buffer.new_texture(&ltd, Some(4099), 0, pitch).unwrap();
 +                assert!(!linear_out.takes_input());
 +                let mixed = device.new_texture(&td, Some(4100)).unwrap();
-+                assert!(is_tr(&mixed));
++                assert_eq!(is_tr(&mixed), !avoid_afbc);
 +                run_fetch(&linear_out, 1, mixed.clone());
-+                assert!(mixed.has_transient_fallback());
++                assert_eq!(mixed.has_transient_fallback(), !avoid_afbc);
 +                assert_eq!(read(&linear_out, 16), expected, "{name}: mixed pass");
 +                drop((mixed, linear_out, buffer));
 +                device.release_block(block).unwrap();
@@ -323,18 +332,18 @@ index 35fc95033d838d7a259a08102d4cb16c69d2d57f..25616c5e31fce24f35e8cf528b035a4b
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..d76ced20f72f9fc5f92828f4c807f9e94c7a8eed
+index 0000000000000000000000000000000000000000..b5853809f56433e2f5e9c2dec3004d2f51b5520f
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/memoryless_transient.rs
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,218 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Unit tests for transient `StorageMode::Memoryless` attachment eligibility and memory masks.
 +
 +use super::listed_tests::profile;
 +use super::{
-+    checked, choose_lazily_allocated_memory_type, choose_non_transient_memory_type, form,
-+    lazily_allocated_memory_types, non_transient_excluded_memory_types, transient_usage_candidates,
-+    valid_transient_image_usage,
++    avoids_optimal_color_afbc, checked, choose_lazily_allocated_memory_type,
++    choose_non_transient_memory_type, form, lazily_allocated_memory_types,
++    non_transient_excluded_memory_types, transient_usage_candidates, valid_transient_image_usage,
 +};
 +use crate::{
 +    PixelFormat as PF, StorageMode as S, TextureDescriptor, TextureSwizzle, TextureType as TT,
@@ -373,7 +382,7 @@ index 0000000000000000000000000000000000000000..d76ced20f72f9fc5f92828f4c807f9e9
 +        let (_, u) = checked(d).expect("valid descriptor");
 +        let mut p = form(&dev, d, u).expect("planned format");
 +        p.attachment_reads = p.reads_attachments();
-+        transient_usage_candidates(d, u, plain, lz, fb, &p)
++        transient_usage_candidates(d, u, plain, lz, fb, false, &p)
 +    };
 +    let c = |d: &TextureDescriptor, fb| cands(d, true, lazy, fb);
 +    let none = |d: &TextureDescriptor| assert!(c(d, (false, false)) == [None, None]);
@@ -455,8 +464,98 @@ index 0000000000000000000000000000000000000000..d76ced20f72f9fc5f92828f4c807f9e9
 +        assert!(err.is_out_of_device_memory());
 +    }
 +}
++
++
++#[test]
++fn transient_planning_declines_optimal_color_afbc_single_sample_2d_color() {
++    use crate::driver_bugs::applying;
++    use crate::floor::DriverBug;
++    use vk::{ImageAspectFlags as A, ImageLayout as L, ImageType as IT, ImageUsageFlags as U};
++
++    let has_afbc_bug = |driver_id, driver_version| {
++        let props = vk::PhysicalDeviceProperties {
++            driver_version,
++            ..Default::default()
++        };
++        let v12 = vk::PhysicalDeviceVulkan12Properties {
++            driver_id,
++            ..Default::default()
++        };
++        applying(&props, &v12).contains(&DriverBug::OptimalColorAfbc)
++    };
++    let affected = has_afbc_bug(vk::DriverId::ARM_PROPRIETARY, 0x0c40_1000);
++    let unaffected = has_afbc_bug(vk::DriverId::ARM_PROPRIETARY, 0x0c40_1001);
++    assert!(affected);
++    assert!(!unaffected);
++    assert!(!has_afbc_bug(vk::DriverId::MESA_PANVK, 0x0c40_1000));
++
++    assert!(avoids_optimal_color_afbc(true, IT::TYPE_2D, vk::SampleCountFlags::TYPE_1, A::COLOR));
++    assert!(!avoids_optimal_color_afbc(false, IT::TYPE_2D, vk::SampleCountFlags::TYPE_1, A::COLOR));
++    assert!(!avoids_optimal_color_afbc(true, IT::TYPE_2D, vk::SampleCountFlags::TYPE_4, A::COLOR));
++    assert!(!avoids_optimal_color_afbc(true, IT::TYPE_2D, vk::SampleCountFlags::TYPE_1, A::DEPTH));
++    assert!(!avoids_optimal_color_afbc(true, IT::TYPE_3D, vk::SampleCountFlags::TYPE_1, A::COLOR));
++
++    let (_, dev) = profile("lavapipe");
++    let lazy = 1u32 << 2;
++    let cands = |d: &TextureDescriptor, fb, reads, avoid_afbc| {
++        let (_, u) = checked(d).expect("valid descriptor");
++        let mut p = form(&dev, d, u).expect("planned format");
++        p.attachment_reads = reads && p.reads_attachments();
++        transient_usage_candidates(d, u, true, lazy, fb, avoid_afbc, &p)
++    };
++    let mk = |ty, pf, samples| {
++        let mut d = TextureDescriptor::new(ty, pf, 64, 64);
++        d.sample_count = samples;
++        d.storage_mode = S::Memoryless;
++        d.usage = TU::RENDER_TARGET;
++        d
++    };
++    let (ca, ds) = (U::COLOR_ATTACHMENT, U::DEPTH_STENCIL_ATTACHMENT);
++    let (inp, tr) = (U::INPUT_ATTACHMENT, U::TRANSIENT_ATTACHMENT);
++
++    let color = mk(TT::Type2D, PF::RGBA16Float, 1);
++    assert!(cands(&color, (false, false), true, affected) == [None, None]);
++    assert!(cands(&color, (true, true), true, affected) == [None, None]);
++    assert!(
++        cands(&color, (false, false), true, unaffected)
++            == [Some((ca | tr | inp, L::GENERAL)), None]
++    );
++    assert!(
++        cands(&color, (true, true), true, unaffected)
++            == [Some((ca | tr, L::ATTACHMENT_OPTIMAL)), None]
++    );
++
++    for ty in [TT::Type2DArray, TT::Cube, TT::CubeArray] {
++        let mut d = mk(ty, PF::RGBA16Float, 1);
++        if matches!(ty, TT::Type2DArray | TT::CubeArray) {
++            d.array_length = 2;
++        }
++        assert!(cands(&d, (false, false), false, affected) == [None, None]);
++        assert!(cands(&d, (true, true), false, affected) == [None, None]);
++        assert_eq!(
++            cands(&d, (false, false), false, unaffected)[0].map(|(u, _)| valid_transient_image_usage(u)),
++            Some(true)
++        );
++    }
++
++    // Multisample, depth/stencil, and 3D attachments are outside the AFBC workaround and stay transient.
++    let msaa = mk(TT::Type2DMultisample, PF::BGRA8UnormSRGB, 4);
++    assert!(cands(&msaa, (false, false), true, affected)[0]
++        .is_some_and(|(u, _)| valid_transient_image_usage(u)));
++
++    let depth = mk(TT::Type2D, PF::Depth32FloatStencil8, 1);
++    assert!(
++        cands(&depth, (false, false), true, affected)
++            == [Some((ds | tr, L::ATTACHMENT_OPTIMAL)), None]
++    );
++
++    let mut vol = mk(TT::Type3D, PF::RGBA16Float, 1);
++    vol.depth = 4;
++    assert!(cands(&vol, (false, false), false, affected)[0]
++        .is_some_and(|(u, _)| valid_transient_image_usage(u)));
++}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e6258fdf2a2 100644
+index c0cb9bc927ede464a6868241c81f30c443a6995e..67320acf8b958663fac42be1f5ed4d227658e5d1 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -296,6 +296,21 @@ pub(crate) struct TextureInner {
@@ -591,7 +690,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
          };
          // Over a buffer of no device copy, the commands track what they write while it lives
          // (`crate::over`).
-@@ -4985,6 +5029,185 @@ impl Unmade {
+@@ -4985,6 +5029,215 @@ impl Unmade {
      }
  }
  
@@ -660,12 +759,25 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
 +    core.lazily_allocated
 +}
 +
++pub(crate) fn avoids_optimal_color_afbc(
++    avoid_optimal_color_afbc: bool,
++    image_type: vk::ImageType,
++    samples: vk::SampleCountFlags,
++    aspects: vk::ImageAspectFlags,
++) -> bool {
++    avoid_optimal_color_afbc
++        && image_type == vk::ImageType::TYPE_2D
++        && samples == vk::SampleCountFlags::TYPE_1
++        && aspects == vk::ImageAspectFlags::COLOR
++}
++
 +pub(crate) fn transient_usage_candidates(
 +    d: &TextureDescriptor,
 +    usage: TextureUsage,
 +    is_plain: bool,
 +    lazily_allocated: u32,
 +    (feedback_loop, tile_image_color_read): (bool, bool),
++    avoid_optimal_color_afbc: bool,
 +    plan: &Plan,
 +) -> [Option<(vk::ImageUsageFlags, vk::ImageLayout)>; 2] {
 +    let plain_memless =
@@ -691,6 +803,18 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
 +        ];
 +    }
 +    if plan.aspects != vk::ImageAspectFlags::COLOR {
++        return [None, None];
++    }
++    // Decline transient planning when `DriverBug::OptimalColorAfbc` applies to this single-sample
++    // 2D colour image so it stays on the ordinary allocation path where `STORAGE` disables AFBC.
++    if formats::image_type(d.texture_type).is_some_and(|(image_type, _)| {
++        avoids_optimal_color_afbc(
++            avoid_optimal_color_afbc,
++            image_type.into(),
++            plan.samples,
++            plan.aspects,
++        )
++    }) {
 +        return [None, None];
 +    }
 +    let in_place = matches!(
@@ -746,7 +870,12 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
 +) -> Option<Plan> {
 +    let lazy = effective_lazily_allocated(core);
 +    let fb = (core.feedback_loop, core.tile_image_color_read);
-+    for (usage, home) in transient_usage_candidates(d, usage, true, lazy, fb, plan)
++    let avoid_afbc = core.avoid_optimal_color_afbc
++        && core
++            .format_features(plan.image_format())
++            .1
++            .contains(vk::FormatFeatureFlags2::STORAGE_IMAGE);
++    for (usage, home) in transient_usage_candidates(d, usage, true, lazy, fb, avoid_afbc, plan)
 +        .into_iter()
 +        .flatten()
 +    {
@@ -777,7 +906,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
  /// Makes the image, binds it to a place in a texture block or to memory of its own, and makes its
  /// views.
  ///
-@@ -5825,6 +6048,8 @@ enum Reach {
+@@ -5825,6 +6078,8 @@ enum Reach {
      Index(Option<u32>),
      /// Through its views alone ([`Device::new_texture_for_views`]): no index of its own.
      Views,
@@ -786,7 +915,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
  }
  
  /// What a texture's image is made from.
-@@ -5870,6 +6095,8 @@ enum Explicit {
+@@ -5870,6 +6125,8 @@ enum Explicit {
  enum Bind {
      /// A place in a texture block, or memory of its own.
      Pooled,
@@ -795,17 +924,29 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
      /// A linear image, made preinitialized (made undefined for the import `handle`, where the
      /// memory is an import's), at `at` in a block at `base` in the allocation `memory`, of type
      /// `memory_type` and of `block_len` bytes, where the device lays its rows `bytes_per_row`
-@@ -6041,6 +6268,9 @@ impl Made {
+@@ -6040,11 +6297,16 @@ impl Made {
+         let device = &core.device;
          let mut list = plan.format_list();
          let mut info = image_info(d, shape, plan, &mut list);
-         if core.avoid_optimal_color_afbc
+-        if core.avoid_optimal_color_afbc
+-            && info.tiling == vk::ImageTiling::OPTIMAL
+-            && info.image_type == vk::ImageType::TYPE_2D
+-            && info.samples == vk::SampleCountFlags::TYPE_1
+-            && plan.aspects == vk::ImageAspectFlags::COLOR
++        if info.tiling == vk::ImageTiling::OPTIMAL
 +            && !info
 +                .usage
 +                .contains(vk::ImageUsageFlags::TRANSIENT_ATTACHMENT)
-             && info.tiling == vk::ImageTiling::OPTIMAL
-             && info.image_type == vk::ImageType::TYPE_2D
-             && info.samples == vk::SampleCountFlags::TYPE_1
-@@ -6080,7 +6310,7 @@ impl Made {
++            && avoids_optimal_color_afbc(
++                core.avoid_optimal_color_afbc,
++                info.image_type,
++                info.samples,
++                plan.aspects,
++            )
+             && core
+                 .format_features(info.format)
+                 .1
+@@ -6080,7 +6342,7 @@ impl Made {
                  ..
              } => explicit_info(info, plan, handle, &planes, &mut external, &mut explicit),
              Bind::InPlace { handle, .. } => linear_info(info, plan, handle, &mut external),
@@ -814,7 +955,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
          };
          let started = crate::host_time();
          let (image, laid) = match planes {
-@@ -6178,31 +6408,47 @@ impl Made {
+@@ -6178,31 +6440,47 @@ impl Made {
                  block.base() + place.offset,
              )
          } else {
@@ -874,7 +1015,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
                  true => requirements.size,
                  false => 0,
              };
-@@ -7621,6 +7867,7 @@ impl Texture {
+@@ -7621,6 +7899,7 @@ impl Texture {
              two_plane,
              normalized_color,
              planes: None,
@@ -882,7 +1023,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
          };
          Ok(Texture {
              inner: Arc::new(view),
-@@ -8214,7 +8461,7 @@ pub(crate) trait TextureObject {
+@@ -8214,7 +8493,7 @@ pub(crate) trait TextureObject {
      /// index plus [`TEXTURES`](crate::floor::TEXTURES), with its own word. Nil for a
      /// texture no shader reaches.
      fn second_resource_id(&self) -> ResourceId {
@@ -891,7 +1032,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
              Some((index, _)) => ResourceId {
                  index: index + crate::floor::TEXTURES,
                  word: self.object().word,
-@@ -8230,7 +8477,7 @@ pub(crate) trait TextureObject {
+@@ -8230,7 +8509,7 @@ pub(crate) trait TextureObject {
      ///
      /// Err: [`Error::Vulkan`] where the shadow or the view cannot be made; [`Error::Quiesced`].
      fn shadow(&self) -> Result<Option<vk::Image>, Error> {
@@ -900,7 +1041,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
              return Ok(None);
          };
          let Some(shadow) = self.object().imaged().shadow()? else {
-@@ -10492,7 +10739,7 @@ impl Device {
+@@ -10492,7 +10771,7 @@ impl Device {
                  return refused(Refusal::TextureIndex { index });
              }
              Reach::Index(index) => index,
@@ -909,7 +1050,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
          };
          let form = texel_form(core, d.pixel_format, d.usage)?;
          let alignment = core.texels.alignment(u64::from(form.element));
-@@ -10625,6 +10872,7 @@ impl Device {
+@@ -10625,6 +10904,7 @@ impl Device {
              two_plane: false,
              normalized_color,
              planes: None,
@@ -917,7 +1058,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
          };
          if form.words.is_some() {
              core.counters.rise(Gauge::WordTextureBuffers);
-@@ -10939,6 +11187,7 @@ impl Device {
+@@ -10939,6 +11219,7 @@ impl Device {
              two_plane: false,
              normalized_color,
              planes: None,
@@ -925,7 +1066,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
          };
          let texture = Texture {
              inner: Arc::new(inner),
-@@ -10972,6 +11221,42 @@ impl Texture {
+@@ -10972,6 +11253,42 @@ impl Texture {
          let (block, _) = self.inner.over()?.held();
          block.memory.handed_family().is_some().then_some(block)
      }
@@ -968,7 +1109,7 @@ index c0cb9bc927ede464a6868241c81f30c443a6995e..147b70ec50d8a30f1ae45f0935e63e62
  }
  
  #[cfg(test)]
-@@ -11104,3 +11389,7 @@ mod explicit_in_block_tests {
+@@ -11104,3 +11421,7 @@ mod explicit_in_block_tests {
          ));
      }
  }
