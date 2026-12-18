@@ -16,7 +16,7 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  5 files changed, 313 insertions(+), 25 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb0dc44eba 100644
+index d8788d8ff9c0c94d21ded671f6b7841c8bb397b9..9ba3f5d7db4ccc1b894acb65159697a0294a19cf 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
 @@ -30,7 +30,7 @@ use crate::visibility::{Queries, Query};
@@ -63,7 +63,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb
      pub(crate) command: Option<vk::CommandBuffer>,
      /// At most one per event, the highest value.
      pub(crate) signals: Vec<(Arc<EventInner>, u64)>,
-@@ -662,6 +669,7 @@ impl CommandBuffer {
+@@ -665,6 +672,7 @@ impl CommandBuffer {
              inner: Arc::new(CbInner {
                  queue,
                  tag: AtomicU64::new(0),
@@ -71,7 +71,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb
                  binds: Binds::default(),
                  state: Mutex::new(CbState {
                      status: CommandBufferStatus::NotEnqueued,
-@@ -722,6 +730,7 @@ impl CommandBuffer {
+@@ -726,6 +734,7 @@ impl CommandBuffer {
                          host_written: false,
                          vertex: Vec::new(),
                          tally: Tally::default(),
@@ -79,7 +79,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb
                          presents: Vec::new(),
                          marks: None,
                          shadow_clean: Vec::new(),
-@@ -870,6 +879,47 @@ impl CommandBuffer {
+@@ -874,6 +883,47 @@ impl CommandBuffer {
          })
      }
  
@@ -127,7 +127,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb
      /// `addScheduledHandler:`: runs on the submit thread once the command buffer is scheduled,
      /// before its submission goes to the driver, or for one that ends without running once it
      /// ends, before it retires. For one that presents a drawable
-@@ -3311,6 +3361,7 @@ impl Drop for CbInner {
+@@ -3358,6 +3408,7 @@ impl Drop for CbInner {
              device,
              gpu,
              stamps,
@@ -135,7 +135,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb
              presents,
              ..
          }) = state.building.take().map(|building| *building)
-@@ -3319,6 +3370,10 @@ impl Drop for CbInner {
+@@ -3366,6 +3417,10 @@ impl Drop for CbInner {
              for (drawable, _) in &presents {
                  drawable.unpresent();
              }
@@ -147,7 +147,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..17909b2dd7083f86d7d92a344c7222fb
              let Gpu {
                  trace,
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e9a5cc13c 100644
+index c841a632d12db404453191ff2199e33c8f11caa6..9e599f08581dcce62a104d6d9d020e21267848df 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
 @@ -963,6 +963,8 @@ pub(crate) struct Staged {
@@ -159,7 +159,7 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e
      /// Drain the queue after submitting this segment (Qualcomm Adreno compute->vertex BDA sync).
      pub(crate) drain_after: bool,
  }
-@@ -2807,7 +2809,10 @@ impl WorkState {
+@@ -2810,7 +2812,10 @@ impl WorkState {
                  }
              }
          }
@@ -171,7 +171,7 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e
          if let Some((.., since)) =
              (fifo.held_since).take_if(|&mut (seq, next, _)| (seq, next) == at)
          {
-@@ -3195,7 +3200,7 @@ fn ready(segment: &Segment) -> bool {
+@@ -3198,7 +3203,7 @@ fn ready(segment: &Segment) -> bool {
  /// with it. It names its command buffer, numbered `seq`, each event whose signal it counted with
  /// the value that event had submitted before, and its moves in place (`crate::alias`), for a
  /// withdrawal ([`withdraw`]).
@@ -180,7 +180,7 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e
      segment: &Segment,
      (seq, index): (u64, usize),
      watch: &mut Vec<Arc<EventInner>>,
-@@ -3209,6 +3214,13 @@ fn stage(
+@@ -3212,6 +3217,13 @@ fn stage(
          drain_after: segment.compute_wrote,
          ..Staged::default()
      };
@@ -194,7 +194,7 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e
      if let Some(part) = &segment.aliased {
          staged.moves.clone_from(&part.moves);
      }
-@@ -4326,7 +4338,12 @@ fn call(
+@@ -4335,7 +4347,12 @@ fn call(
      }
      let met_free = Some(met_free);
      result
@@ -208,7 +208,7 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e
          .map_err(|result| (result, Timed { nanos, met_free }))
  }
  
-@@ -4335,8 +4352,9 @@ fn call(
+@@ -4344,8 +4361,9 @@ fn call(
  /// alone: each segment of one loses its commands, its event signals and the consumer's binary
  /// semaphores it signals, and keeps its progress signal, as every segment of the runtime's keeps
  /// its commands (uploads, copy-ins, makings, hand-overs, the moves the checks found owed,
@@ -221,10 +221,10 @@ index e09e760d2e2a9a63eb9ae58b4034f40c0cee3c9f..6c478af6b519e2de24522251c025a17e
  /// recorded here into `settles`, takes its place and makes those moves: its staging marked those
  /// textures moved (`crate::alias`). Each event signal withdrawn is undone, the last first: its
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..58e05aee2397b8df0a97a0ba4041798f6919a8f6 100644
+index 26c57163571475daa2da9078a88cb220c55f0849..01239f8cb0e7b90f6bc456aa3577f02688e229ac 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -851,6 +851,7 @@ labels! {
+@@ -853,6 +853,7 @@ labels! {
      PointSizeNote = "point_size_note",
      PoolReach = "pool_reach",
      Present = "present",

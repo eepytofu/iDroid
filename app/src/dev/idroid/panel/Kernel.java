@@ -26,6 +26,7 @@ final class Kernel {
     static final String DEFAULT_SERIAL = "F2LXJ0NN0D27";
     private static final String DEFAULT_PAD_SERIAL = "F2LXJ0NN0J31";
     private static final String DEFAULT_MAC_SERIAL = "C02MAC00IDRD";
+    private static final String DEVICE_IDENTITY_PATH = "private/var/db/idroid/device-identity";
     static final int MAX_SERIAL_LENGTH = 32;
     private static final String SERIAL_FIRST = "CDFGHJKMNP";
     private static final String SERIAL_CHARS = "0123456789ACDEFGHJKLMNPQRTUVWXYZ";
@@ -148,6 +149,11 @@ final class Kernel {
         cmd.add(BatteryLink.socketPath(c).getPath());
         cmd.add("--torch-socket");
         cmd.add(TorchLink.socketPath(c).getPath());
+        // Let iOS own its Bluetooth switch even before Android grants radio access.
+        if (device == Device.PHONE && !safe && BluetoothLink.supported(c)) {
+            cmd.add("--bluetooth-socket");
+            cmd.add(BluetoothLink.path(c).getPath());
+        }
         if (device.wifiBridge()) {
             cmd.add("--wifi-socket");
             cmd.add(WifiLink.socketPath(c).getPath());
@@ -177,8 +183,11 @@ final class Kernel {
                 return launchFailed(c, boot, "Invalid phone display option", e);
             }
         } else if (device == Device.MAC) {
-            int[] geom = Device.macPanelGeometry(c);
-            macPanelSpec = MacDesktop.panelSpec(geom);
+            // fwprep job (in GuestFiles.install) writes the macOS display override from
+            // mac-panel, so record the effective geometry, including any valid --panel
+            // override in ikernel.args, before guestPrep runs.
+            macPanelSpec = effectiveMacPanelSpec(c, extra);
+            saveMacPanelSpec(c, macPanelSpec);
         }
         // Guest file staging, fwprep helpers, and locale sync touch different paths from gpu-host
         // startup; overlap them on a worker thread and join before reading camera/Sileo state.
@@ -572,6 +581,20 @@ final class Kernel {
         boot(c);
     }
 
+    /**
+     * The macOS panel specification the next boot will actually use: the desktop's
+     * geometry after any valid --panel in ikernel.args. Shared with SettingsActivity so
+     * the restart prompt compares against the geometry Kernel records.
+     */
+    static String effectiveMacPanelSpec(Context c) {
+        java.util.List<String> extra = lines(new File(Device.MAC.home(c), "ikernel.args"));
+        return effectiveMacPanelSpec(c, BootStats.withoutPhonePackageFlags(extra));
+    }
+
+    private static String effectiveMacPanelSpec(Context c, java.util.List<String> extra) {
+        return BootStats.resolvePanelSpec(MacDesktop.panelSpec(Device.macPanelGeometry(c)), extra);
+    }
+
     /** Returns the active macOS panel spec if this process booted macOS and it is still alive. */
     static String runningMacPanelSpec() {
         Process p = process;
@@ -836,8 +859,21 @@ final class Kernel {
         return isValidSerial(s) ? s : null;
     }
 
-    /** Default serial number for the current device (matching tools/fwprep/registry.go and macos.go). */
+    /** Reads the persisted per-installation serial from the root's Data volume, or null if absent. */
+    static String readDeviceIdentitySerial(File root) {
+        if (root == null) return null;
+        for (String line : lines(new File(root, DEVICE_IDENTITY_PATH))) {
+            if (!line.startsWith("serial=")) continue;
+            String value = line.substring("serial=".length()).trim().toUpperCase(java.util.Locale.US);
+            return isValidSerial(value) ? value : null;
+        }
+        return null;
+    }
+
+    /** Default serial number for the current installation (persisted in device-identity, or legacy fallback). */
     static String defaultSerial(Context c) {
+        String persisted = readDeviceIdentitySerial(new File(home(c), "root"));
+        if (persisted != null) return persisted;
         Device d = Device.current(c);
         if (d == Device.PAD) return DEFAULT_PAD_SERIAL;
         if (d == Device.MAC) return DEFAULT_MAC_SERIAL;

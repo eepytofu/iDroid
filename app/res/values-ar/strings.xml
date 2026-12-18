@@ -238,6 +238,7 @@
     <string name="settings_audio_effects_off">مسار منخفض زمن الاستجابة (افتراضي)، يُبقي نغمة الرنين والاهتزاز متزامنين</string>
     <string name="settings_camera">كاميرا iPhone</string>
     <string name="settings_camera_detail">أوقفها لتقليل استهلاك الذاكرة ومعالج الرسوميات عندما لا تحتاج إلى الكاميرا. يسري ذلك في المرة القادمة التي يبدأ فيها iOS.</string>
+    <string name="bluetooth_permission_off">للعثور على أجهزة Bluetooth في iOS، اسمح لتطبيق iDroid بالوصول إلى «الأجهزة المجاورة» في أذونات التطبيق على Android، ثم أعد تشغيل Bluetooth في iOS.</string>
     <string name="camera_permission_off">اسمح بالوصول إلى الكاميرا من إعدادات تطبيق iDroid في Android.</string>
     <string name="camera_wide">تفضيل الزاوية فائقة الاتساع</string>
     <string name="camera_wide_detail">استخدام أوسع زاوية عند فتح الكاميرا الخلفية لجهاز iPhone في المرة القادمة. تبقى تسميات التكبير في iOS كما هي.</string>

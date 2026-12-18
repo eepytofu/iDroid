@@ -658,19 +658,38 @@ class Host {
             frame.emplace(say, record_now_ns, "swap", static_cast<uint32_t>(rq.in[0]), rq.in[1],
                           rq.in[3], rq.in[4], rq.in[6], rq.in[7]);
           rp.scalars_out = 1;
+          bool unwaited = false;
           const auto epoch = hide_epoch_.load(std::memory_order_relaxed);
-          const auto result = gpulink::run_swap(
+          auto result = gpulink::run_swap(
               [&] {
-                const bool ok = display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) == kIOReturnSuccess;
+                // No wait for the frame's render here: the device shows a present once the
+                // command buffers that write its surface, and the one that signals the render's
+                // event (in[3], in[4]), are submitted to the GPU, and its one queue runs the
+                // window's copy after them (reims-vgpu's present.rs, "The frame's signal").
+                // Waiting for the render's event here held every frame for the GPU, the
+                // completion's post and this thread's wake in turn before the copy was even
+                // queued.
                 if (frame) frame->mark(FrameTrace::Ready);
-                return ok;
+                return true;
               },
               [&](uint64_t* copied) {
                 if (g_verbose) ready = trace_now_ms();
+                // The copy runs behind the frame's render on the GPU, so it waits as long as the
+                // render's event would have (in[5]) and the copy's own time after it.
+                RgfxPresentSurfaceWait signal = {};
+                signal.event_obj_id = display_event(rq.in[3]);
+                signal.value = rq.in[4];
+                signal.timeout_ms = static_cast<uint32_t>(rq.in[5]);
                 const bool ok = present(static_cast<uint32_t>(rq.in[0]), copied, rq.in[1], rq.in[2], epoch,
                                         rq.scalars_in == 10 ? static_cast<uint32_t>(rq.in[8]) : 0,
                                         rq.scalars_in == 10 ? rq.in[9] : 0,
-                                        frame ? &*frame : nullptr) == kIOReturnSuccess;
+                                        frame ? &*frame : nullptr,
+                                        static_cast<int>(std::min<uint64_t>(rq.in[5], kSwapWaitMaxMs)),
+                                        signal.event_obj_id ? &signal : nullptr) == kIOReturnSuccess;
+                // The panel link reads the surface's pages where the device declined the
+                // picture: they hold the frame only once its render has finished.
+                if (!ok)
+                  unwaited = display_wait(fd, peer.get(), rq.in[3], rq.in[4], rq.in[5], &now) != kIOReturnSuccess;
                 if (frame) frame->mark(FrameTrace::Returned);
                 return ok;
               },
@@ -678,6 +697,9 @@ class Host {
                 if (g_verbose) copied_at = trace_now_ms();
                 return display_signal(rq.in[6], rq.in[7]) == kIOReturnSuccess;
               });
+          // A declined picture whose render's wait failed is the failed wait it was before the
+          // present went first: the kernel logs it and presents on its own.
+          if (result == gpulink::SwapResult::Panel && unwaited) result = gpulink::SwapResult::WaitFailed;
           rp.out[0] = static_cast<uint64_t>(result);
           // Read -v's end before any log write and finish the frame trace before the -v
           // summary, so neither log's formatting is charged to a release interval.
@@ -3605,8 +3627,14 @@ class Host {
   // swap-to-picture statistics). `swap`, where nonzero, is the swap's id, which the display tells
   // of once the frame is on the glass (kShown); `not_before_ns`, where nonzero, the time the
   // screen is not to show the picture before.
+  //
+  // `signal`, where given, is the frame's render event as the display holds it and its value:
+  // the device shows the present no sooner than a command buffer that signals it is submitted
+  // to the GPU, or the event reaches it, or its timeout passes (RgfxPresentSurfaceWait).
+  // `render_ms` is how long its render may take before the copy's own wait starts.
   int32_t present(uint32_t surface, uint64_t* copied, uint64_t since_ns, uint64_t period_ns,
-                  uint64_t epoch, uint32_t swap, uint64_t not_before_ns, FrameTrace* frame = nullptr) {
+                  uint64_t epoch, uint32_t swap, uint64_t not_before_ns, FrameTrace* frame = nullptr,
+                  int render_ms = 0, const RgfxPresentSurfaceWait* signal = nullptr) {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0) {
@@ -3641,9 +3669,10 @@ class Host {
     // Before the device has the present: its frame may come to the image reader at once, and
     // while the layer is hidden that drops it.
     display_out_->note_presented(swap, not_before_ns);
-    const uint64_t seqno = stage.posted(post_present(surface));
+    const uint64_t seqno = stage.posted(post_present(surface, signal));
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    copy_changed_.wait_for(hold, std::chrono::milliseconds(present_drawn_ms_),
+    const int drawn_ms = present_drawn_ms_ + render_ms;
+    copy_changed_.wait_for(hold, std::chrono::milliseconds(drawn_ms),
                            [&] { return pending->second != CopyState::kPending; });
     const CopyState state = pending->second;
     if (frame) {
@@ -3665,7 +3694,7 @@ class Host {
       // Its picture may be drawn yet, after the next present is posted: the display then cannot
       // tell that frame from the next present's, and gives it no time.
       if (++presents_not_drawn_ <= 10 || presents_not_drawn_ % 256 == 0)
-        say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, present_drawn_ms_,
+        say("the display: no copy of surface %u's present after %d ms (%llu so far)", surface, drawn_ms,
             (unsigned long long)presents_not_drawn_.load());
     }
     hold.unlock();
@@ -3700,12 +3729,17 @@ class Host {
     return true;
   }
 
-  uint64_t post_present(uint32_t surface) {  // present_lock_ held
+  // `signal`, where given, goes after the generation's place, and says so where the surface is
+  // not in place and has none (RGFX_PRESENT_WAIT_NO_GEN): a generation of 0 would still fill a
+  // cache that holds none yet.
+  uint64_t post_present(uint32_t surface, const RgfxPresentSurfaceWait* signal = nullptr) {  // present_lock_ held
     struct {
       RgfxPresentSurface show;
       RgfxPresentSurfaceGen gen;
+      RgfxPresentSurfaceWait signal;
     } message = {};
     static_assert(offsetof(decltype(message), gen) == RGFX_PRESENT_SURFACE_GEN_OFFSET, "the generation follows");
+    static_assert(offsetof(decltype(message), signal) == RGFX_PRESENT_SURFACE_WAIT_OFFSET, "the signal follows");
     message.show.header.type = RGFX_CMD_PRESENT_SURFACE;
     message.show.iosurface_id = surface;
     message.show.transaction_id = ++present_ids_;
@@ -3723,7 +3757,13 @@ class Host {
       }
     }
     uint64_t seqno = 0;
-    post(cached ? bytes_of(message) : bytes_of(message.show), 0, nullptr, &seqno, [] { return false; });
+    if (signal) {
+      message.signal = *signal;
+      if (!cached) message.signal.flags |= RGFX_PRESENT_WAIT_NO_GEN;
+    }
+    const size_t size = signal ? sizeof message : cached ? RGFX_PRESENT_SURFACE_WAIT_OFFSET : sizeof message.show;
+    post(ControlMessage{reinterpret_cast<const uint8_t*>(&message), size},
+         0, nullptr, &seqno, [] { return false; });
     presents_[seqno] = surface;
     shown_surface_ = surface;
     shown_seqno_ = seqno;
@@ -3881,6 +3921,7 @@ class Host {
 
   DisplayOut* display_out_ = nullptr;  // --display: where presented surfaces go
   static constexpr uint32_t kPresentCopied = 0x49444350;  // IDCP, CompleteAnswer::android_copy_notice
+  static constexpr uint64_t kSwapWaitMaxMs = 60000;  // the most of a swap's wait a present adds to it
   static constexpr int kHiddenPresentWaitMs = 500;  // paces backgrounded-app presents to ~2 Hz while keeping panel-link fallback alive
   int present_drawn_ms_ = kPresentDrawnMs;  // how long a present waits for its picture
   std::atomic<uint64_t> presents_not_drawn_{0};
