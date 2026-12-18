@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "commpage.h"
+#include "diskimage.h"
 #include "cred.h"
 #include "darwin.h"
 #include "ipc.h"
@@ -792,6 +793,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   char** envp = static_cast<char**>(calloc(nenv + 1, sizeof(char*)));
   for (int i = 0; i < argc; ++i) argv[i] = strdup(argv_in[i]);
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
+  diskimage::ExecRequest request;
+  const bool hdiutil = diskimage::plan_exec(path_buf, argv, request);
+  if (hdiutil) snprintf(path_buf, sizeof path_buf, "/bin/sh");
 
   // XNU shell image activation: replace a script with its interpreter, passing
   // all interpreter arguments, the script path, then the original arguments.
@@ -1018,9 +1022,11 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
         Cred& cr = self().cred;
         cred::Ids uid{cr.ruid, cr.euid, cr.svuid};
         cred::Ids gid{cr.rgid, cr.egid, cr.svgid};
-        const bool setuid_exec = (mode & S_ISUID) != 0;
+        // The disk images' notifyutil (diskimage.h): as if setuid root.
+        const bool root_exec = diskimage::root_exec(resolved, argv);
+        const bool setuid_exec = (mode & S_ISUID) != 0 || root_exec;
         const bool setgid_exec = (mode & S_ISGID) != 0;
-        cred::exec_setid(uid, st.st_uid, setuid_exec);
+        cred::exec_setid(uid, root_exec ? 0 : st.st_uid, setuid_exec);
         cred::exec_setid(gid, st.st_gid, setgid_exec);
         cr.ruid = uid.real;
         cr.euid = uid.eff;
@@ -1066,7 +1072,8 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
 
   uint64_t lo, hi;
-  uint64_t sp = loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port);
+  auto stack = [&] { return loader::build_stack(exe, resolved, argc, argv, envp, &lo, &hi, th->thread_port); };
+  uint64_t sp = hdiutil ? 0 : stack();
   loader::Image dyld;
   if (int e = loader::map_dylinker("/usr/lib/dyld", &dyld)) {
     {
@@ -1084,6 +1091,17 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     uint32_t seq = self().suspend_seq.load();
     if (__atomic_load_n(&self().suspend_count, __ATOMIC_ACQUIRE) <= 0) break;
     shm::wait(&self().suspend_seq, seq, -1);
+  }
+
+  // hdiutil's output supplies the shell arguments. Neither the spawn deadline nor
+  // the suspended interval should include extracting or ejecting an image.
+  if (hdiutil) {
+    char** reply = diskimage::run_exec(request);
+    for (int i = 0; i < argc; ++i) free(argv[i]);
+    free(argv);
+    argv = reply;
+    for (argc = 0; argv[argc]; ++argc) {}
+    sp = stack();
   }
 
   ILOG(kLoad, "exec %s: dyld %#llx sp %#llx", resolved, (unsigned long long)dyld.entry,
@@ -2424,6 +2442,19 @@ trap::Sys fork() {
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
+static void prepare_exec_replace() {
+  // Other threads of the old image end with it (exec keeps only the calling thread).
+  stay_if_ending();
+  threads::kill_others();
+  threads::reset_after_fork();
+  kevent::reset_after_exec();
+  gpu::reset_after_fork();
+  iosurface::reset_after_fork();
+  iokit::reset_after_fork();
+  trap::reset_sync_after_fork();
+  trap::necp_reset(trap::NecpReset::Exec);
+}
+
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
@@ -2437,17 +2468,20 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* added[18];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
-  // Other threads of the old image end with it (exec keeps only the calling thread).
-  stay_if_ending();
-  threads::kill_others();
-  threads::reset_after_fork();
-  kevent::reset_after_exec();
-  gpu::reset_after_fork();
-  iosurface::reset_after_fork();
-  iokit::reset_after_fork();
-  trap::reset_sync_after_fork();
-  trap::necp_reset(trap::NecpReset::Exec);
+  prepare_exec_replace();
   exec_image_impl(canonical, invoked, argv, envp, true);
+}
+
+void exec_replace(const char* gpath_in, const char* const* argv) {
+  char hpath[path::kMax], canonical[path::kMax];
+  if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
+  const char* env[20];
+  int n = 0;
+  env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
+  n += guest_env(canonical, env + n);
+  env[n] = nullptr;
+  prepare_exec_replace();
+  exec_image_impl(canonical, gpath_in, argv, env, true);
 }
 
 // The identity the calling thread has assumed (settid), if any: that of the process whose

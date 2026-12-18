@@ -81,4 +81,13 @@ Raster-order-groups-unordered-where-a-small-floor-ho.patch
 Keep-the-ordered-input-variant-where-the-bare-one-ne.patch
 BGRA10_XR-blends-the-shader-s-way-where-dual-source-.patch
 Refresh-shader-API-and-runtime-records-for-small-flo.patch
+Support-linear-padded-ten-bit-photo-planes-at-textur.patch
+A-colour-read-in-place-and-not-returned-is-stored-as.patch
+Prefer-ordered-input-attachments-over-bare-feedback-.patch
+Uncovered-BGRA10_XR-blends-are-lowered-in-the-fragme.patch
+Preserve-feedback-loop-fallback-alongside-ordered-in.patch
+Keep-render-pass-self-dependencies-identical-across-.patch
+Keep-INPUT_ATTACHMENT-usage-on-attachment-views-when.patch
+Retain-fixed-function-two-plane-multiply-outside-inp.patch
+Use-the-bare-variant-s-blend-state-when-drawing-with.patch
 Runtime-flush-only-dirty-host-write-ranges-on-Point-.patch

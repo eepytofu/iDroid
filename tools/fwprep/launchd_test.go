@@ -1574,6 +1574,44 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		t.Fatalf("admin groupmembers = %#v, want darwin GUID", guids)
 	}
 
+	// Apps is only useful if the launcher has a service to handle its request.
+	dock, err := os.ReadFile(filepath.Join(root, "Users/darwin/Library/Preferences/com.apple.dock.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var prefs map[string]any
+	if _, err := plist.Unmarshal(dock, &prefs); err != nil {
+		t.Fatal(err)
+	}
+	tiles, _ := prefs["persistent-apps"].([]any)
+	if len(tiles) < 2 {
+		t.Fatalf("missing Dock apps: %v", tiles)
+	}
+	first := tiles[0].(map[string]any)["tile-data"].(map[string]any)
+	if first["file-data"].(map[string]any)["_CFURLString"] != "file:///System/Applications/Apps.app" {
+		t.Errorf("first Dock app: %v", first)
+	}
+	flags := filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/IntelligenceFlow.plist")
+	checkFlags := func(want map[string]any) {
+		t.Helper()
+		b, err := os.ReadFile(flags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if _, err := plist.Unmarshal(b, &got); err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("IntelligenceFlow: got %v (%v), want %v", got, err, want)
+		}
+	}
+	checkFlags(map[string]any{"Campo": map[string]any{"Enabled": false}})
+	if err := writePlist(flags, map[string]any{"Other": true, "Campo": map[string]any{"Enabled": true, "Extra": "keep"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := enableMacApps(root); err != nil {
+		t.Fatal(err)
+	}
+	checkFlags(map[string]any{"Other": true, "Campo": map[string]any{"Enabled": false, "Extra": "keep"}})
+
 	// Verify 8-bit framebuffer prefs.
 	rawWS, err := os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.windowserver.plist"))
 	if err != nil {
@@ -2105,6 +2143,125 @@ func TestRefreshMacLaunchdRestoresChronodFromOrig(t *testing.T) {
 	}
 	if services, _ := job["MachServices"].(map[string]any); services == nil {
 		t.Fatal("chronod lost its MachServices")
+	}
+}
+
+// TestRefreshMacLaunchdRestoresMenuBarAgent verifies that an existing root switches from
+// the old menu bar fallback (MenuBarQFA off and MenuBarAgent pruned) to the macOS 27
+// MenuBarAgent job and feature flag.  Without this, ControlCenter's lookup for
+// com.apple.MenuBarAgent.systemservices fails, third-party AppKit status-item scenes never
+// appear, and the right-side status items are only partially clickable.
+func TestRefreshMacLaunchdRestoresMenuBarAgent(t *testing.T) {
+	if !macCoreAgents["com.apple.MenuBarAgent"] {
+		t.Fatal("com.apple.MenuBarAgent must be a core macOS agent")
+	}
+	if macDisabledAgents["com.apple.MenuBarAgent"] {
+		t.Fatal("com.apple.MenuBarAgent must not be disabled")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchAgents",
+		"System/Library/LaunchAgents.orig",
+		"System/Library/LaunchDaemons",
+		"Library/Preferences/FeatureFlags/Domain",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const program = "System/Library/CoreServices/MenuBarAgent.app/Contents/MacOS/MenuBarAgent"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, program), []byte("MenuBarAgent"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	job := map[string]any{
+		"Label":     "com.apple.MenuBarAgent",
+		"Program":   "/" + program,
+		"RunAtLoad": true,
+		"KeepAlive": true,
+		"Disabled": map[string]any{
+			"#IfFeatureFlagDisabled": "MenuBar/MenuBarQFA",
+			"#Then":                  true,
+		},
+		"MachServices": map[string]any{"com.apple.MenuBarAgent.systemservices": true},
+	}
+	rawJob, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "/System/Library/LaunchAgents/com.apple.MenuBarAgent.plist"
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchAgents.orig/com.apple.MenuBarAgent.plist"),
+		rawJob, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	origCache := map[string]any{
+		"LaunchDaemons": map[string]any{key: job},
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"), origCache); err != nil {
+		t.Fatal(err)
+	}
+	// The old rules pruned MenuBarAgent and kept the feature flag off.
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeXMLPlist(filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/MenuBar.plist"),
+		map[string]any{"MenuBarQFA": map[string]any{"Enabled": false}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+	if b, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned")); err != nil ||
+		string(b) != macLaunchdPruneVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, macLaunchdPruneVersion)
+	}
+	active, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchAgents/com.apple.MenuBarAgent.plist"))
+	if err != nil {
+		t.Fatalf("MenuBarAgent LaunchAgent not restored: %v", err)
+	}
+	if !bytes.Equal(active, rawJob) {
+		t.Fatal("MenuBarAgent LaunchAgent lost its original definition")
+	}
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	restored, _ := lds[key].(map[string]any)
+	if restored == nil {
+		t.Fatal("MenuBarAgent job was not restored to launchd.plist")
+	}
+	if services, _ := restored["MachServices"].(map[string]any); services == nil {
+		t.Fatal("MenuBarAgent lost its MachServices")
+	}
+
+	rawFlags, err := os.ReadFile(filepath.Join(root, "Library/Preferences/FeatureFlags/Domain/MenuBar.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var flags map[string]any
+	if _, err := plist.Unmarshal(rawFlags, &flags); err != nil {
+		t.Fatal(err)
+	}
+	qfa, _ := flags["MenuBarQFA"].(map[string]any)
+	enabled, _ := qfa["Enabled"].(bool)
+	if !enabled {
+		t.Fatal("MenuBarQFA was not enabled for the restored MenuBarAgent")
 	}
 }
 

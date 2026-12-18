@@ -249,6 +249,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
+  for an installed Mac. Open or save files there to work with the same files as Finder's
+  **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes
+  on the other side. Nothing is copied automatically to Android's public Downloads folder.
 - **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
   fused (or GPS and network) provider's fixes go over the battery link, each with the time
   Android made it. `ikernel` keeps the latest in the shared arena and serves it as

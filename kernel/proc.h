@@ -84,6 +84,10 @@ void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
+// execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
+// process becomes that program, with a plain environment (PATH) and the added strings
+// guest_env gives it.
+[[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);

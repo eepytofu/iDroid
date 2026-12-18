@@ -26,7 +26,7 @@ unbounded so sparse reaches past 64 never drain dirty atoms in untouched gaps):
   Point::Retirement, Point::EventSeen and Point::Staging settles unchanged,
   while draining only overlapping dirty spans for announced blocks before
   vkQueueSubmit2 (restoring drained spans if vkFlushMappedMemoryRanges fails).
-- Bump RUNTIME_VERSION 2631 -> 2632 for the changed submission coherence
+- Bump RUNTIME_VERSION 2633 -> 2634 for the changed submission coherence
   behavior.
 
 Upstream-Status: Pending
@@ -845,24 +845,26 @@ index efdc5e51f240a6132298523ee95cbdfc5d3506e4..d2c587ff5a4406b1e31decc6081ca2cd
          Ok(())
      }
 diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
-index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..b0872dce12bcd957dac8ba44bd7370bcb99e8730 100644
+index c78ce4ab392ed214a0bbfa060ed580b8d3ee048d..f700cbff570393edba42fd3bcd033a4399f219a0 100644
 --- a/crates/metal2vulkan-runtime/src/memory.rs
 +++ b/crates/metal2vulkan-runtime/src/memory.rs
-@@ -741,7 +741,9 @@ pub(crate) struct Block {
+@@ -741,9 +741,11 @@ pub(crate) struct Block {
      pub(crate) dma_buf: Option<std::os::fd::OwnedFd>,
      /// Of a Shared block whose host writes the consumer announces
      /// ([`crate::Block::announce_host_writes`]): set once, from then on.
 -    pub(crate) announced: AtomicBool,
 +    announced: AtomicBool,
+     /// Live indexed textures and views in this heap block, by padded plane format.
+     pub(crate) padded_planes: [AtomicUsize; 2],
 +    /// Dirty host-written ranges awaiting a `Point::Reach` flush on an announced Shared block.
 +    dirty: crate::coherence::Dirty,
  }
  
  impl Block {
-@@ -759,13 +761,54 @@ impl Block {
-             #[cfg(unix)]
+@@ -762,13 +764,54 @@ impl Block {
              dma_buf: None,
              announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
 +            dirty: crate::coherence::Dirty::default(),
          }
      }
@@ -915,26 +917,26 @@ index 0dcc0763f0b5f5883a7fb4fb913bb34a9571fcbb..b0872dce12bcd957dac8ba44bd7370bc
      }
  
      /// A public call handed out a device address of the block's memory, where a shader may write
-@@ -794,6 +837,7 @@ impl Block {
-             #[cfg(unix)]
+@@ -798,6 +841,7 @@ impl Block {
              dma_buf: None,
              announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
 +            dirty: crate::coherence::Dirty::default(),
          }
      }
  
-@@ -820,6 +864,7 @@ impl Block {
-             #[cfg(unix)]
+@@ -825,6 +869,7 @@ impl Block {
              dma_buf: None,
              announced: AtomicBool::new(false),
+             padded_planes: Default::default(),
 +            dirty: crate::coherence::Dirty::default(),
          }
      }
  }
-@@ -4193,6 +4238,7 @@ pub(crate) fn sparse_block(
-         #[cfg(unix)]
+@@ -4199,6 +4244,7 @@ pub(crate) fn sparse_block(
          dma_buf: None,
          announced: AtomicBool::new(false),
+         padded_planes: Default::default(),
 +        dirty: crate::coherence::Dirty::default(),
      }
  }
@@ -1312,7 +1314,7 @@ index ae4337093146c473c8d788d14f3dc4d67c298404..974515012177b8a510b712c4ef2cad7a
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 87f744127681b9f5d70b2ecfdbc42d535a37b320..39482c5a80ed33b9286f794f043eb44fab89ec45 100644
+index d1fe2954430b00147ea15a90d750447b58d29eca..e68cd1d8199deeeaa84a2c6b91e93b0707a6dfd1 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -176,6 +176,9 @@ labels! {
@@ -1326,10 +1328,10 @@ index 87f744127681b9f5d70b2ecfdbc42d535a37b320..39482c5a80ed33b9286f794f043eb44f
      CoherenceEvent = "coherence_event",
      CoherenceFunctionTable = "coherence_function_table",
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 86574f508dab264acd1c143670785f43fac13362..24354d2f61023d25a721bd2c87962090444c0855 100644
+index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..550071d86961d68c9cb19160fd09d95e667fd0cb 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -7985,19 +7985,18 @@ impl Texture {
+@@ -8061,19 +8061,18 @@ impl Texture {
                  }
              }
              // The image lies in the bytes shaders reach: a Managed buffer's device copy takes the
@@ -1355,7 +1357,7 @@ index 86574f508dab264acd1c143670785f43fac13362..24354d2f61023d25a721bd2c87962090
              }
              return named.buffer.did_modify_range(start, span);
          }
-@@ -9427,11 +9426,15 @@ pub(crate) trait TextureObject {
+@@ -9520,11 +9519,15 @@ pub(crate) trait TextureObject {
          })
      }
  
@@ -1376,7 +1378,7 @@ index 86574f508dab264acd1c143670785f43fac13362..24354d2f61023d25a721bd2c87962090
          if let Some(named) = &self.object().named {
              let has_second_plane = self.object().planes.is_some()
                  || self.object().two_plane
-@@ -9440,17 +9443,18 @@ pub(crate) trait TextureObject {
+@@ -9533,17 +9536,18 @@ pub(crate) trait TextureObject {
                      .view
                      .as_ref()
                      .is_some_and(|view| view.parent.planes.is_some());
@@ -1400,7 +1402,7 @@ index 86574f508dab264acd1c143670785f43fac13362..24354d2f61023d25a721bd2c87962090
          }
          if let Body::Image(image) = &self.object().body {
              if let Some(Under::Heap {
-@@ -9458,12 +9462,19 @@ pub(crate) trait TextureObject {
+@@ -9551,12 +9555,19 @@ pub(crate) trait TextureObject {
                  at: Some(at),
              }) = &image._under
              {
@@ -1422,15 +1424,15 @@ index 86574f508dab264acd1c143670785f43fac13362..24354d2f61023d25a721bd2c87962090
      /// lies over ([`BufferObject::shared_block`]), or the Shared heap's its image is placed in
      /// (`crate::CommandBuffer::wrote_block`).
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 65a0c05a045e81c65d4d86c4de2b1a0ed10b0461..3cbf146d8d3906337d9673390078a23ffc5951cd 100644
+index 0c946563ba82eeb5af50c12c2e3fe4ddeab3ec10..206ba7245e1575609063d1ef7f4b7934222cfb55 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
-@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 635;
+@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
  /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
  /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
  /// keeps no history.
--pub const RUNTIME_VERSION: u32 = 2631;
-+pub const RUNTIME_VERSION: u32 = 2632;
+-pub const RUNTIME_VERSION: u32 = 2633;
++pub const RUNTIME_VERSION: u32 = 2634;
  
  /// Writes a digest as lowercase hex.
  pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
