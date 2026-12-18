@@ -236,6 +236,44 @@ inline void replace_blob(uint8_t** dst, uint32_t* dst_len, const uint8_t* src, u
   *dst_len = len;
 }
 
+// Extracts the preferred SHA-256 CDHash (first 20 bytes) from a Mach-O LC_CODE_SIGNATURE
+// SuperBlob at `sig_file_offset` of `sig_size` bytes in `fd`. Returns true if found.
+inline bool parse_cdhash_at(int fd, uint64_t sig_file_offset, uint32_t sig_size,
+                            uint8_t cdhash_out[20]) {
+  if (!cdhash_out || sig_size < 12 || sig_size > kMaxSigBytes) return false;
+  uint8_t* blob = static_cast<uint8_t*>(malloc(sig_size));
+  if (!blob) return false;
+  bool has_cdhash = false;
+  if (pread(fd, blob, sig_size, static_cast<off_t>(sig_file_offset)) ==
+          static_cast<ssize_t>(sig_size) &&
+      be32(blob) == 0xfade0cc0) {
+    uint32_t count = be32(blob + 8);
+    const uint32_t max_count = (sig_size - 12) / 8;
+    if (count > max_count) count = max_count;
+    bool best_sha256 = false;
+    for (uint32_t k = 0; k < count; ++k) {
+      const uint32_t type = be32(blob + 12 + k * 8);
+      const uint32_t boff = be32(blob + 16 + k * 8);
+      if (boff > sig_size || sig_size - boff < 8) continue;
+      const uint8_t* b = blob + boff;
+      const uint32_t magic = be32(b), blen = be32(b + 4);
+      if (blen < 8 || blen > sig_size - boff) continue;
+      if (magic == 0xfade0c02 && (type == 0 || (type >= 0x1000 && type < 0x1005))) {
+        const uint8_t htype = blen > 37 ? b[37] : 0;
+        if (htype == 2 && (!has_cdhash || !best_sha256)) {
+          uint8_t digest[32];
+          sha256(b, blen, digest);
+          memcpy(cdhash_out, digest, 20);
+          has_cdhash = true;
+          best_sha256 = true;
+        }
+      }
+    }
+  }
+  free(blob);
+  return has_cdhash;
+}
+
 // Reads the signature of a (thin or fat) arm64e Mach-O from `fd`.
 // When eager_cdhash is false, SHA-256 hashing of the CodeDirectory is deferred until
 // ensure_cdhash(s, fd) is called. When keep_superblob is false, the raw superblob is

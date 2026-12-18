@@ -173,6 +173,44 @@ void test_frame_policy() {
   check(fake.scans == 2 && fake.sets == 0, "refresh at two seconds with no change to the session");
 }
 
+void test_reporter_moves() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103, 104, 105};
+  fake.window = {105};
+  fake.self = 101;
+  fake.refuse_above = fake.cap = 3;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  fake.self = 104;
+  second(hint);
+  check(fake.sets == 0, "a reporter handoff respects the scan interval");
+  second(hint);
+  check(fake.sets == 1 && fake.set_to.back() == std::vector<int32_t>({104, 105, 101}),
+        "a different reporter joins the capped set without changing the process roster");
+  fake.refuse_above = 0;
+  fake.self = 103;
+  for (int i = 0; i < 6; ++i) second(hint);
+  check(fake.sets == 2 && fake.closes == 0 && fake.reports.size() == 9,
+        "a refused reporter update keeps reporting without retrying every scan");
+}
+
+void test_reporter_after_worker_rename() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102, 103, 104};
+  fake.self = 101;
+  fake.refuse_above = fake.cap = 3;
+  FrameHint hint(seam_say, test_seams(), &fake);
+  second(hint);
+  fake.workers = {102};
+  fake.self = 104;
+  second(hint);
+  second(hint);
+  check(fake.sets == 1 && fake.set_to.back() == std::vector<int32_t>({104, 101, 103}),
+        "renaming a selected worker allows an equal-sized reporter handoff");
+}
+
 void test_cap_after_refusal() {
   Fake fake;
   g = &fake;
@@ -1039,12 +1077,81 @@ void test_refused_same_tid_rotation_keeps_session_size() {
   }
 }
 
+void test_reporter_handoff_with_vgpu_ticks() {
+  static std::unordered_map<int32_t, FrameHint::VgpuRole> roles;
+  static std::unordered_map<int32_t, uint64_t> ticks;
+  auto make_seams = []() {
+    auto seams = test_seams();
+    seams.vgpu_role = [](int32_t tid) { return roles[tid]; };
+    seams.thread_ticks = [](int32_t tid, uint64_t* out) {
+      auto it = ticks.find(tid);
+      return it != ticks.end() && (*out = it->second, true);
+    };
+    return seams;
+  };
+
+  // With tick tracking enabled, a reporter handoff also picks up active vGPU workers, and a
+  // refused handoff does not retry every scan while idle ticks stand.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 101;
+    fake.window = {105};
+    fake.vgpu = {200, 201};
+    fake.threads = {101, 102, 103, 104, 105, 200, 201};
+    fake.refuse_above = fake.cap = 3;
+    roles = {{200, FrameHint::VgpuRole::kQueue}, {201, FrameHint::VgpuRole::kQueue}};
+    ticks = {{200, 10}, {201, 10}};
+    FrameHint hint(seam_say, make_seams(), &fake);
+    second(hint);
+    check(fake.made.back() == std::vector<int32_t>({101, 105, 200}),
+          "initial capped session picks reporter, window and first queue");
+
+    fake.self = 104;
+    ticks[201] += 10;
+    second(hint);
+    second(hint);
+    check(fake.sets == 1 && fake.set_to.back() == std::vector<int32_t>({104, 105, 201}),
+          "reporter handoff with ticks brings in both the new reporter and the active vGPU worker");
+
+    fake.refuse_above = 0;
+    fake.self = 103;
+    for (int i = 0; i < 6; ++i) second(hint);
+    check(fake.sets == 2 && fake.closes == 0 && fake.reports.size() == 9,
+          "refused reporter handoff with tick tracking does not retry every scan");
+  }
+
+  // Without setThreads (API 33), moving to a new reporter without vGPU activity must not
+  // tear down and recreate the live session on tick scans.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 101;
+    fake.window = {105};
+    fake.vgpu = {200, 201};
+    fake.threads = {101, 102, 103, 105, 200, 201};
+    fake.refuse_above = fake.cap = 3;
+    roles = {{200, FrameHint::VgpuRole::kQueue}, {201, FrameHint::VgpuRole::kQueue}};
+    ticks = {{200, 10}, {201, 10}};
+    auto seams = make_seams();
+    seams.set_threads = nullptr;
+    FrameHint hint(seam_say, seams, &fake);
+    second(hint);
+    fake.self = 103;
+    for (int i = 0; i < 4; ++i) second(hint);
+    check(fake.closes == 0 && fake.made.size() == 2,
+          "without setThreads, an unheld reporter does not churn the session when vGPU ticks are idle");
+  }
+}
+
 }  // namespace
 
 int main() {
   test_frame_policy();
   test_timeout_samples();
   test_thread_cap();
+  test_reporter_moves();
+  test_reporter_after_worker_rename();
   test_placement_snapshot();
   test_cap_after_refusal();
   test_refused_then_smaller();
@@ -1067,6 +1174,7 @@ int main() {
   test_active_vgpu_evicts_sleeping_queues_without_idle_churn();
   test_same_tid_activity_and_tier_precedence();
   test_refused_same_tid_rotation_keeps_session_size();
+  test_reporter_handoff_with_vgpu_ticks();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

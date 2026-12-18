@@ -34,6 +34,10 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// A recorded accelerator can be enumerated but cannot execute Metal blits.
+bool has_host();
+// The immutable boot-time liveness descriptor, inherited by guest forks.
+bool is_host_pidfd(int fd);
 // --gpu-only NAME (repeatable): only these programs may see an accelerator.
 void allow_only(const char* program);
 bool restricted();
@@ -51,7 +55,8 @@ int32_t open(uint32_t type);
 void close(uint32_t type);
 // Forgets this process's context (exec: the address space is gone).
 void reset();
-// Keep clientless socket ownership stable across the host fork, including calls in flight.
+// Keep clientless sockets and the surface RAM descriptor stable across
+// the host fork. Acquire after the IOSurface local lock.
 void before_fork();
 void after_fork(bool child);
 // In a fork's child: the parent's client and context are not its own.

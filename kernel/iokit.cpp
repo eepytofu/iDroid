@@ -98,9 +98,9 @@ constexpr int32_t kIOReturnNotFound = static_cast<int32_t>(0xe00002f0);
 constexpr int32_t kIOReturnNoResources = static_cast<int32_t>(0xe00002be);
 constexpr int32_t kIOReturnIPCError = static_cast<int32_t>(0xe00002bf);
 constexpr int32_t kIOReturnNoDevice = static_cast<int32_t>(0xe00002c0);
+constexpr int32_t kIOReturnExclusiveAccess = static_cast<int32_t>(0xe00002c5);
 constexpr int32_t kIOReturnNoMemory = static_cast<int32_t>(0xe00002bd);
 constexpr int32_t kIOReturnNoSpace = static_cast<int32_t>(0xe00002db);
-constexpr uint32_t kWrappedKeyMagic = 0x574b4449;  // 'IDKW': AppleKeyStore wrapped keys
 
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
 #define kPanelWidth (g_panel_width ? g_panel_width : identity::get().panel_width)
@@ -389,7 +389,7 @@ void xml(std::string& o, const Value& v) {
 // A small XML reader for matching dictionaries.
 class XmlParser {
  public:
-  explicit XmlParser(const std::string& s) : s_(s) {}
+  explicit XmlParser(const std::string& s, bool surface) : s_(s), surface_(surface) {}
   bool parse(Value* v) { skip(); return value(v); }
 
  private:
@@ -457,6 +457,16 @@ class XmlParser {
     if (!empty) { std::string n2; bool c2, e2; tag(&n2, &c2, &e2); }
     if (name == "string") { v->t = Value::kString; v->s = t; return true; }
     if (name == "integer") { v->t = Value::kNumber; v->num = strtoull(t.c_str(), nullptr, 0); return true; }
+    if (surface_ && name == "real") {
+      char* end;
+      const double number = strtod(t.c_str(), &end);
+      if (end == t.c_str() || t.find_first_not_of(" \t\r\n", end - t.c_str()) != std::string::npos)
+        return false;
+      v->t = Value::kNumber;
+      v->bits = 63;  // same representation as a binary double
+      memcpy(&v->num, &number, sizeof number);
+      return true;
+    }
     if (name == "data") {
       v->t = Value::kData;
       uint32_t acc = 0;
@@ -475,6 +485,7 @@ class XmlParser {
     return true;
   }
   const std::string& s_;
+  const bool surface_;
   size_t p_ = 0;
 };
 
@@ -487,6 +498,10 @@ struct Node {
   int planes = 0;  // 1 IOService, 2 IODeviceTree
   Value props;
   int parent = -1;
+  int keyboard = -1;  // slot on the panel link, or not a keyboard
+  int mouse = -1;
+  int gamepad = -1;
+  bool hotplug() const { return keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
   std::vector<int> children;
   std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
@@ -496,6 +511,88 @@ int g_dt_root = -1;
 int g_battery = -1;  // the power source (kernel/battery.h)
 std::atomic<bool> g_loaded{false};
 Lock g_load_lock;
+// The host's input devices: services of the generic desktop page.
+constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsageGamepad = 0x05, kUsageKeyboard = 0x06;
+constexpr uint32_t kUsagePageKeyboard = 0x07, kUsageKeyboardPower = 0x66;
+int hid_node_of(uint32_t page, uint32_t usage);
+struct InputSlot {
+  int node = -1, source = -1;
+  // Only delivered reports advance held/buttons/axes. Inventory packets (which
+  // contain borrowed pointers) are never queued.
+  std::deque<hostlink::Input> pending;
+};
+struct KeyboardSlot : InputSlot {
+  uint32_t leds = 0;
+  std::vector<uint32_t> held;  // page << 16 | usage, in press order; g_hid_lock
+};
+KeyboardSlot g_keyboards[hostlink::kKeyboards];
+struct ButtonSlot : InputSlot {
+  uint32_t buttons = 0;
+};
+ButtonSlot g_mice[hostlink::kMice];
+enum PadCapability : uint32_t {
+  kPadAccel = 2, kPadRGB = 16, kPadPaddles = 32, kPadPair = 64, kPadGyro = 128, kPadSurface = 256,
+};
+struct GamepadSlot : ButtonSlot {
+  float axes[6] = {}, touch[4] = {};
+  uint32_t contacts = 0, sequence = 0;
+};
+struct PadSettings {
+  int color = -1;
+  bool motion = true;
+};
+GamepadSlot g_gamepads[hostlink::kGamepads];
+
+InputSlot& input_slot(const Node& n) {
+  if (n.keyboard >= 0) return g_keyboards[n.keyboard];
+  if (n.gamepad >= 0) return g_gamepads[n.gamepad];
+  return g_mice[n.mouse];
+}
+// backboardd receives device changes, but every process reads the same registry.
+struct InputRegistry {
+  shm::Lock lock;
+  hostlink::DeviceInfo keyboards[hostlink::kKeyboards], mice[hostlink::kMice];
+  hostlink::DeviceInfo gamepads[hostlink::kGamepads];
+  uint32_t pad_generation[hostlink::kGamepads]{};
+  uint32_t keyboard_generation[hostlink::kKeyboards]{}, mouse_generation[hostlink::kMice]{};
+  PadSettings settings[hostlink::kGamepads];
+
+  uint32_t& generation(const Node& n) {
+    if (n.gamepad >= 0) return pad_generation[n.gamepad];
+    return n.mouse >= 0 ? mouse_generation[n.mouse] : keyboard_generation[n.keyboard];
+  }
+
+  hostlink::DeviceInfo& device(const Node& n) {
+    if (n.gamepad >= 0) return gamepads[n.gamepad];
+    return n.mouse >= 0 ? mice[n.mouse] : keyboards[n.keyboard];
+  }
+};
+InputRegistry* g_inputs;
+
+bool published(const Node& n) {
+  if (!n.hotplug()) return true;
+  shm::Hold hold(g_inputs->lock);
+  return g_inputs->device(n).flags & 1;
+}
+
+// A registry slot survives unplug, but its service, sender ID and rights do not.
+uint64_t object_data(int node) {
+  const Node& n = g_nodes[node];
+  if (!n.hotplug()) return node;
+  shm::Hold hold(g_inputs->lock);
+  return uint64_t(g_inputs->generation(n)) << 32 | node;
+}
+
+uint64_t registry_id(uint64_t data) {
+  return g_nodes[uint32_t(data)].id + (data & 0xffffffff00000000ull);
+}
+
+bool current_input(const Node& n, uint32_t generation) {
+  if (!n.hotplug()) return true;
+  shm::Hold hold(g_inputs->lock);
+  return (g_inputs->device(n).flags & 1) && g_inputs->generation(n) == generation;
+}
+
 char g_serial_override[64];
 std::string g_default_serial;
 
@@ -1056,6 +1153,31 @@ void size_disk() {
   }
 }
 
+// The service graph is built independently in each guest process. Reserve identical
+// node IDs even when a device connects after boot. Only attached devices match.
+template <typename Slot, size_t N>
+void add_devices(uint32_t usage, Slot (&slots)[N], int Node::*member) {
+  int first = hid_node_of(kUsagePageGenericDesktop, usage);
+  if (first < 0) return;
+  // macOS uses the same usages for its built-in keyboard and trackpad.
+  if (const Value* builtin = g_nodes[first].props.get("Built-In"); builtin && builtin->b) return;
+  uint64_t last = 0;
+  for (const auto& node : g_nodes) if (node.id > last) last = node.id;
+  for (unsigned i = 0; i < N; ++i) {
+    int index = first;
+    if (i) {
+      Node extra = g_nodes[first];
+      extra.name += std::to_string(i);
+      extra.id = ++last;
+      index = static_cast<int>(g_nodes.size());
+      g_nodes[extra.parent].children.push_back(index);
+      g_nodes.push_back(std::move(extra));
+    }
+    g_nodes[index].*member = i;
+    slots[i].node = index;
+  }
+}
+
 // Exposes the device-tree root as IOPlatformExpertDevice in both IODeviceTree and IOService
 // planes (matching XNU's platform expert device node) and populates IOPlatformSerialNumber
 // and DeviceTree serial-number on both IOPlatformExpertDevice and AppleARMPE. libMobileGestalt
@@ -1163,9 +1285,13 @@ void load() {
   configure_platform();
   size_disk();
   add_virtual_services();
-  add_credential_manager();
+  // The iOS passcode model has no macOS prelogin context for SecurityAgent.
+  if (!identity::mac()) add_credential_manager();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
+  add_devices(kUsageKeyboard, g_keyboards, &Node::keyboard);
+  add_devices(2, g_mice, &Node::mouse);
+  add_devices(kUsageGamepad, g_gamepads, &Node::gamepad);
   add_network_stack();
   add_smc();
   add_haptics();
@@ -1227,7 +1353,149 @@ void read_battery(Value& props) {
   if (r.cycles >= 0) set(data, "CycleCount", r.cycles);
 }
 
-const Value& node_properties(int node, Value& snapshot) {
+// NX modifier flags include both the generic modifier and its particular side.
+uint32_t keyboard_modifiers(uint32_t flags) {
+  constexpr uint32_t masks[] = {0x40001, 0x20002, 0x80020, 0x100008, 0x42000, 0x20004, 0x80040, 0x100010,
+                                0x10000, 0x800000};
+  uint32_t result = 0;
+  for (unsigned i = 0; i < std::size(masks); ++i)
+    if (flags & (1u << (8 + i))) result |= masks[i];
+  return result;
+}
+
+// Match the framework's native profiles by the hardware identity. In particular
+// a Sony headset or a generic controller called "Wireless Controller" is not a PS5.
+const char* pad_category(const hostlink::DeviceInfo& info) {
+  if (info.vendor == 0x054c) {
+    switch (info.product) {
+      case 0x05c4: case 0x09cc: case 0x0ba0: return "ps4";
+      case 0x0ce6: case 0x0df2: return "ps5";
+    }
+  }
+  if (info.vendor == 0x057e && (info.product == 0x2009 || (info.product == 0x200e && (info.flags & kPadPair))))
+    return "switch";
+  if (info.vendor == 0x045e && (strstr(info.name, "Xbox") || info.product == 0x02e3 ||
+      info.product == 0x0b00 || info.product == 0x0b05 || info.product == 0x0b22 || info.product == 0x0b13))
+    return "xbox";
+  return "mfi";
+}
+
+void pad_properties(const hostlink::DeviceInfo& info, const PadSettings& settings, Value& props) {
+  auto text = [&](const char* key, const char* value) {
+    Value v;
+    v.t = Value::kString;
+    v.s = value;
+    set_prop(props, key, std::move(v));
+  };
+  const char* category = pad_category(info);
+  text("GameControllerCategory", category);
+  text("Manufacturer", info.vendor == 0x054c ? "Sony" : info.vendor == 0x045e ? "Microsoft" :
+                       info.vendor == 0x057e ? "Nintendo" : "Android");
+  if (!strcmp(category, "switch")) {
+    // A pair is already one device. Don't ask the guest to fuse it again.
+    text("JoyConControllerType", "Pro Controller");
+    text("JoyConInputMode", "STANDARD-FULL");
+  }
+  set_prop(props, "iDroidGamepadFlags", make_num(info.flags, 32));
+  if (info.flags & kPadRGB) set_prop(props, "iDroidGamepadColor", make_num(std::max(0, settings.color), 32));
+  auto element = [](unsigned page, unsigned usage) {
+    Value e;
+    set_prop(e, "UsagePage", make_num(page));
+    set_prop(e, "Usage", make_num(usage));
+    return e;
+  };
+  if (info.flags & kPadPaddles) {
+    for (auto& [key, pointer] : props.dict) if (key == "GameControllerPointer")
+      for (auto& [name, list] : pointer.dict) if (name == "Elements")
+        for (unsigned u = 13; u <= 16; ++u) list.arr.push_back(element(9, u));
+  }
+  if (info.flags & (kPadAccel | kPadGyro)) {
+    set_prop(props, "iDroidGamepadMotion", make_num(settings.motion, 32));
+    auto sensor = [&](const char* key, unsigned first) {
+      Value collection, axes;
+      axes.t = Value::kArray;
+      for (unsigned i = 0; i < 3; ++i) axes.arr.push_back(element(0x20, first + i));
+      set_prop(collection, "Elements", std::move(axes));
+      set_prop(props, key, std::move(collection));
+    };
+    if (info.flags & kPadAccel) sensor("Accel", 0x453);
+    if (info.flags & kPadGyro) sensor("Gyro", 0x457);
+  }
+}
+
+void input_properties(const Node& node, Value& props, const uint32_t* generation) {
+  hostlink::DeviceInfo info;
+  PadSettings settings;
+  {
+    shm::Hold hold(g_inputs->lock);
+    if (generation && *generation != g_inputs->generation(node)) {
+      info = {};
+    } else {
+      info = g_inputs->device(node);
+      if (node.gamepad >= 0) settings = g_inputs->settings[node.gamepad];
+    }
+  }
+  for (auto& [key, v] : props.dict) {
+    if (key == "KeyboardEnabled") v.b = info.flags & 1;
+    else if (key == "VendorID") v.num = info.vendor;
+    else if (key == "ProductID") v.num = info.product;
+    else if (key == "LocationID") v.num = node.gamepad >= 0 ? 0x200 + node.gamepad :
+                                          node.mouse >= 0 ? 0x100 + node.mouse : node.keyboard + 1;
+    else if (key == "Product" && *info.name) v.s = info.name;
+    else if (key == "Manufacturer" && node.gamepad < 0) v.s = "";
+    else if (key == "Transport") v.s = info.flags & 4 ? "Bluetooth" : info.flags & 8 ? "USB" : "Virtual";
+  }
+  if (*info.uuid) {
+    Value serial;
+    serial.t = Value::kString;
+    serial.s = info.uuid;
+    props.dict.emplace_back("PhysicalDeviceUniqueID", serial);
+    props.dict.emplace_back("SerialNumber", std::move(serial));
+  }
+  if (node.gamepad >= 0) {
+    pad_properties(info, settings, props);
+    unsigned level = (info.flags >> 16) & 255;
+    if (level && level <= 101) {
+      Value battery;
+      battery.t = Value::kNumber;
+      battery.num = level - 1;
+      props.dict.emplace_back("BatteryLevel", std::move(battery));
+    }
+    return;
+  }
+  if (node.mouse >= 0) {
+    unsigned count = (info.flags >> 8) & 15;
+    if (!count || count > 8) return;  // older panels use the complete template
+    bool wheel = info.flags & 0x20, pan = info.flags & 0x40;
+    set_prop(props, "HIDPointerButtonCount", make_num(count, 32));
+    set_prop(props, "SupportedHIDEventMask", make_num((1 << 17) | (wheel || pan ? 1 << 6 : 0)));
+    for (auto& [key, collection] : props.dict) {
+      if (key != "RelativePointer" && key != "Scroll") continue;
+      for (auto& [name, elements] : collection.dict) {
+        if (name != "Elements") continue;
+        std::erase_if(elements.arr, [&](const Value& element) {
+          const Value* page = element.get("UsagePage"), *usage = element.get("Usage");
+          if (!page || !usage) return false;
+          if (page->num == 9) return usage->num > count;
+          if (page->num == 1 && usage->num == 0x38) return !wheel;
+          return page->num == 12 && usage->num == 0x238 && !pan;
+        });
+      }
+    }
+    return;
+  }
+  Value globe;
+  globe.t = Value::kBool;
+  globe.b = info.flags & 2;
+  props.dict.emplace_back("SupportsGlobeKey", std::move(globe));
+  Value modifiers;
+  modifiers.t = Value::kNumber;
+  modifiers.bits = 32;
+  modifiers.num = keyboard_modifiers(info.flags);
+  props.dict.emplace_back("HIDKeyboardSupportedModifiers", std::move(modifiers));
+}
+
+const Value& node_properties(int node, Value& snapshot, const uint32_t* generation = nullptr) {
   const Value& props = g_nodes[node].props;
   if (g_nodes[node].cls == "IOBlockStorageDriver") {
     auto& io = proc::transfers();
@@ -1247,9 +1515,13 @@ const Value& node_properties(int node, Value& snapshot) {
     snapshot.dict.emplace_back("Statistics", std::move(stats));
     return snapshot;
   }
-  if (node != g_battery) return props;
+  if (node != g_battery && !g_nodes[node].hotplug()) return props;
   snapshot = props;
-  read_battery(snapshot);
+  if (node == g_battery) {
+    read_battery(snapshot);
+    return snapshot;
+  }
+  input_properties(g_nodes[node], snapshot, generation);
   return snapshot;
 }
 
@@ -1270,7 +1542,7 @@ int registered_plane_bit(const std::string& plane) {
 std::vector<int> children_in(int i, int bit) {
   std::vector<int> r;
   for (int c : g_nodes[i].children)
-    if (g_nodes[c].planes & bit) r.push_back(c);
+    if ((g_nodes[c].planes & bit) && published(g_nodes[c])) r.push_back(c);
   return r;
 }
 
@@ -1309,7 +1581,7 @@ int from_path(const std::string& path) {
     // published here: resolve the last component among the services.
     std::string last = rest.substr(rest.rfind('/') + 1);
     for (size_t k = 0; k < g_nodes.size(); ++k)
-      if ((g_nodes[k].planes & 1) && (g_nodes[k].name == last || g_nodes[k].cls == last))
+      if ((g_nodes[k].planes & 1) && (g_nodes[k].name == last || g_nodes[k].cls == last) && published(g_nodes[k]))
         return static_cast<int>(k);
     return -1;
   }
@@ -1371,6 +1643,7 @@ bool matches(int i, const Value& m) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
   if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
+  if (!published(n)) return false;
   if (const Value* v = m.get("IOProviderClass"))
     if (!conforms(n, v->s)) return false;
   if (const Value* v = m.get("IOClass"))
@@ -1392,12 +1665,12 @@ bool matches(int i, const Value& m) {
     }
   }
   if (const Value* v = m.get("IOPropertyExistsMatch")) {
-    if (v->t == Value::kString && !n.props.get(v->s.c_str())) return false;
+    if (v->t == Value::kString && !props.get(v->s.c_str())) return false;
   }
   if (const Value* v = m.get("IOPathMatch"))
     if (from_path(v->s) != i) return false;
   if (const Value* v = m.get("IORegistryEntryID"))
-    if (v->num != n.id) return false;
+    if (v->num != registry_id(object_data(i))) return false;
   if (const Value* v = m.get("IOParentMatch"))
     if (n.parent < 0 || !matches(n.parent, *v)) return false;
   if (const Value* v = m.get("IOResourceMatch")) {
@@ -1426,23 +1699,89 @@ bool matches(int i, const Value& m) {
   return true;
 }
 
-std::vector<int> match_all(const Value& m) {
-  std::vector<int> r;
+// Whether entry i matches m, and the object it then is. A hotplug slot's generation is taken
+// before the filter reads its properties and must still be the published one after: a
+// controller replaced in between is not handed out under its replacement's generation.
+bool match_object(int i, const Value& m, uint64_t& data) {
+  data = object_data(i);
+  return matches(i, m) && current_input(g_nodes[i], static_cast<uint32_t>(data >> 32));
+}
+
+std::vector<uint64_t> match_all(const Value& m) {
+  std::vector<uint64_t> r;
+  uint64_t data;
   for (size_t i = 0; i < g_nodes.size(); ++i)
-    if (matches(static_cast<int>(i), m)) r.push_back(static_cast<int>(i));
+    if (match_object(static_cast<int>(i), m, data)) r.push_back(data);
   return r;
 }
 
 // ---- per-process objects ----------------------------------------------------------------------
 
 struct Iterator {
-  std::vector<int> items;
-  std::atomic<size_t> pos{0};
+  std::vector<uint64_t> items;  // objects as object_data gives them
+  size_t pos = 0;
+  bool live = false;
+
+  explicit Iterator(std::vector<uint64_t> objects) : items(std::move(objects)) {}
 };
 ObjectList<Iterator> g_iters;
+// backboardd registers for first match, then for general interest on each
+// service. Delivery races both iterator creation and IOIteratorNext.
+std::mutex g_iter_lock;
+struct NotificationHeader {
+  uint32_t size, type;
+  uint64_t refs[8];
+};
+struct Matching {
+  uint64_t notifier;
+  size_t iterator;
+  NotificationHeader header;
+  Value filter;
+};
+struct Interest {
+  uint64_t notifier;
+  int node;
+  NotificationHeader header;
+};
+std::vector<Matching> g_matching;
+std::vector<Interest> g_interest;
+
+// The panel thread publishes to its process's IOHID event system. Evaluate
+// termination filters before clearing the departing device's properties.
+void service_changed(int node, bool attached) {
+  std::erase_if(g_matching, [&](Matching& m) {
+    Iterator& it = *g_iters.at(m.iterator);
+    if (!ipc::io_interest_alive(m.notifier)) {
+      it = Iterator({});
+      return true;
+    }
+    if ((m.header.type == 102) == attached || !matches(node, m.filter)) return false;
+    // IOIteratorNext returning null arms the next wakeup.
+    bool wake = it.items.empty();
+    uint64_t data = object_data(node);
+    if (std::find(it.items.begin() + it.pos, it.items.end(), data) == it.items.end()) it.items.push_back(data);
+    if (wake && !ipc::io_interest_notify(m.notifier, 53, &m.header, sizeof m.header)) {
+      it = Iterator({});
+      return true;
+    }
+    return false;
+  });
+  if (attached) return;
+  std::erase_if(g_interest, [&](Interest& c) {
+    if (c.node != node) return false;
+    struct __attribute__((packed)) {
+      NotificationHeader header;
+      uint32_t message;
+      uint64_t argument;
+    } body{c.header, 0xe0000010 /* kIOMessageServiceIsTerminated */, 0};
+    ipc::io_interest_notify(c.notifier, 53, &body, sizeof body);
+    return true;
+  });
+}
 struct Connection {
   int node;
   uint32_t type;
+  uint32_t generation = 0;
   bool home_button = false;
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
@@ -1472,11 +1811,14 @@ void release_fast_path(Connection& c) {
 
 uint32_t object_port(int node) {
   if (node < 0) return 0;
-  return ipc::io_object_port(static_cast<uint32_t>(node));
+  return ipc::io_object_port(object_data(node));
 }
 
-uint32_t iterator_port(std::vector<int> items) {
-  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(items)));
+uint32_t iterator_port(const std::vector<int>& nodes) {
+  std::vector<uint64_t> objects;
+  objects.reserve(nodes.size());
+  for (int node : nodes) objects.push_back(object_data(node));
+  return ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(objects)));
 }
 
 // ---- request reading ----------------------------------------------------------------------
@@ -1514,6 +1856,11 @@ class Reader {
       return false;
     type.assign(reinterpret_cast<const char*>(p_), size - 1);
     p_ += padded;
+    return references(refs, wide);
+  }
+
+  bool references(uint64_t (&refs)[8], bool wide) {
+    if (end_ - p_ < 4) return false;
     const uint32_t count = u32();
     const uint32_t width = wide ? sizeof(uint64_t) : sizeof(uint32_t);
     if (count > std::size(refs) || end_ - p_ < count * width) return false;
@@ -1526,10 +1873,10 @@ class Reader {
   const uint8_t* end_;
 };
 
-bool parse_matching(const std::string& s, Value* m) {
+bool parse_matching(const std::string& s, Value* m, bool surface = false) {
   if (!s.empty() && (static_cast<uint8_t>(s[0]) == 0xd3 || static_cast<uint8_t>(s[0]) == 0xd4))
     return BinParser(reinterpret_cast<const uint8_t*>(s.data()), s.size()).parse(m);
-  return XmlParser(s).parse(m);
+  return XmlParser(s, surface).parse(m);
 }
 
 std::string describe(const Value& m) {
@@ -2082,6 +2429,7 @@ void swap_end(Swap swap) {
   release_swaps(dropped);
 }
 
+extern std::mutex g_hid_lock;  // (input, below)
 }  // namespace
 
 uint64_t g_cursor_hash = 0;
@@ -2163,6 +2511,9 @@ void reset_after_fork() {
   }
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
+  new (&g_iter_lock) std::mutex();
+  g_matching.clear();
+  g_interest.clear();
   new (&g_swaps_changed) std::condition_variable();
   // (Left, not cleared: the references their layers hold are the parent's to give back.)
   new (&g_swaps) std::deque<Swap>();
@@ -2172,6 +2523,9 @@ void reset_after_fork() {
   g_cursor_hash_h = 0;
   // (Its surfaces are the parent's: the child makes its own, should it show swaps.)
   new (&g_composer) Composer();
+  // Held, perhaps, by the parent's panel link and button threads, which are not here.
+  new (&g_front.lock) std::mutex();
+  new (&g_hid_lock) std::mutex();
 }
 
 namespace {
@@ -2193,10 +2547,9 @@ constexpr uint32_t kHidQueueBytes = 0x10000;                // the whole mapping
 // IODataQueueMemory: u32 queueSize, u32 head, u32 tail, entries (u32 size, data). After
 // the queue an IODataQueueAppendix (u32 version, mach_msg_header_t) the client ignores.
 constexpr uint32_t kHidQueueSize = kHidQueueBytes - 12 - 28;
-constexpr uint32_t kUsagePageGenericDesktop = 0x01, kUsagePageKeyboard = 0x07, kUsagePageConsumer = 0x0C,
-                   kUsagePageDigitizer = 0x0D;
-constexpr uint32_t kUsagePointer = 0x02, kUsageKeyboard = 0x06, kUsageConsumerControl = 0x01,
-                   kUsageTouchScreen = 0x04, kUsageStylus = 0x20;
+constexpr uint32_t kUsagePageConsumer = 0x0C, kUsagePageDigitizer = 0x0D;
+constexpr uint32_t kUsagePointer = 0x02, kUsageConsumerControl = 0x01, kUsageTouchScreen = 0x04;
+constexpr uint32_t kUsageStylus = 0x20;
 // The motion sensors, as the DeviceTree describes them (device-usage-page and device-usage
 // of accel, gyro and compass under the AOP): Apple's vendor page. Device motion and which
 // way up the phone is held, which the AOP works out itself, as locationd looks them up:
@@ -2214,6 +2567,7 @@ struct HidService {
   uint32_t usage_page = 0, usage = 0;  // PrimaryUsagePage, PrimaryUsage: which of the host's events it reports
   uint32_t* queue = nullptr;     // mapped in the guest (this process is its only client)
   uint32_t notify_port = 0;      // the client's receive right, by name
+  uint64_t owner = UINT64_MAX;   // connection index, claimed by map or notification registration
   uint64_t input_time = 0;       // the mach time of its latest event: its queue's times do not go back
   uint32_t pointer_buttons = 0;
 };
@@ -2224,12 +2578,16 @@ struct { bool down, from_edge; int source; float x, y; } g_fingers[5];
 struct { bool in_range, touching; int source; float x, y; } g_stylus;
 struct {
   bool down[2];
-  bool moved, two_finger, dragging;
+  bool moved, two_finger, tap_drag, dragging, scrolling;
   int source;
-  float start_x, start_y, last_x[2], last_y[2];
+  float start_x[2], start_y[2], last_x[2], last_y[2];
+  uint32_t pending_finger;
+  uint64_t sample_ns;
+  bool pending;
+  double scroll_x, scroll_y;
   uint64_t down_ns, last_tap_ns;
 } g_trackpad{};
-constexpr uint32_t kPointerButtonCount = 3;  // IDPT: left, right, middle
+constexpr uint32_t kPointerButtonCount = 5;  // IDPT: left, right, middle, back, forward
 constexpr uint32_t kPointerButtonMask = (1u << kPointerButtonCount) - 1;
 struct PointerButtons { int source; uint32_t mask; };
 std::vector<PointerButtons> g_pointer_buttons;  // only connections holding physical buttons
@@ -2248,7 +2606,7 @@ HidService* hid_service(int node) {
 
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
-    if (h.usage_page == page && h.usage == usage) return &h;
+    if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0) return &h;
   return nullptr;
 }
 
@@ -2579,7 +2937,7 @@ void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, 
     HidKeyboardEventData e;
   } __attribute__((packed)) q{};
   q.h.timestamp = timestamp ? timestamp : mach_time_of(d.input_time, 0);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.sender = registry_id(object_data(d.node));
   q.h.options = kHidOptAbsolute;
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
@@ -2592,6 +2950,182 @@ void enqueue_key(HidService& d, uint32_t usage_page, uint32_t usage, bool down, 
   hid_enqueue(d, &q, sizeof q);
 }
 
+// Lift held keys on the old queue before retiring it, even when the panel
+// disappears without sending individual releases. g_hid_lock held.
+void release_keyboard(unsigned slot) {
+  auto& k = g_keyboards[slot];
+  HidService& d = *hid_service(k.node);
+  for (auto it = k.held.rbegin(); it != k.held.rend(); ++it)
+    enqueue_key(d, *it >> 16, *it & 0xffff, false);
+  k.held.clear();
+  k.leds = 0;
+  enqueue_key(d, kUsagePageKeyboard, kUsageKeyboardPower, false);
+}
+
+bool valid_key(uint32_t key) {
+  uint32_t page = key >> 16, usage = key & 0xffff;
+  return (page == kUsagePageKeyboard && usage >= 4 && usage <= 0xe7 && usage != kUsageKeyboardPower) ||
+         (page == kUsagePageConsumer && usage && usage <= 0x2ff) || (page == 0xff && usage == 3);
+}
+
+void keyboard_key(const hostlink::Input& in) {
+  auto& k = g_keyboards[in.slot];
+  uint32_t page = in.a >> 16, usage = in.a & 0xffff;
+  auto it = std::find(k.held.begin(), k.held.end(), in.a);
+  if (in.b) {
+    if (it != k.held.end()) return;  // iOS generates repeats from the initial down
+    k.held.push_back(in.a);
+  } else {
+    if (it == k.held.end()) return;
+    k.held.erase(it);
+  }
+  HidService& d = *hid_service(k.node);
+  enqueue_key(d, page, usage, in.b, mach_time_of(d.input_time, in.time_ns));
+}
+
+// A game controller's state is a game controller event (IOHIDGameControllerEventData, 112
+// bytes, type 35) of an extended gamepad, in 16.16 fixed point: buttons 0..1, sticks -1..1.
+// Wire order verified against GCExtendedGamepad with independent values for every axis.
+struct HidGameControllerEventData {
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint32_t controller_type;  // 1: extended
+  int32_t dpad_up, dpad_down, dpad_left, dpad_right;
+  int32_t face_x, face_y, face_a, face_b;
+  int32_t stick_x, stick_y, stick_z, stick_rz;
+  int32_t l1, l2, r1, r2;
+  uint32_t stick_buttons;                       // bit 0 left, bit 1 right
+  int32_t l4, r4, m1, m2, m3, m4;
+};
+static_assert(sizeof(HidGameControllerEventData) == 112);
+
+// The buttons of 'IDGP' that a gamepad reports as keys of the consumer page, as
+// GameController reads an MFi gamepad's: Menu (AC Exit), Options (AC
+// Properties), Home (AC Home), Share (Record).
+struct GamepadKey {
+  uint32_t bit, usage;
+};
+constexpr GamepadKey kGamepadKeys[] = {{16, 0x204}, {17, 0x209}, {18, 0x223}, {19, 0xb2}};
+
+struct PadVendorEvent {
+  HidEventHeader h;
+  uint32_t size, type, options;
+  uint8_t depth, reserved[3];
+  uint16_t page, usage;
+  uint32_t version, length;
+} __attribute__((packed));
+
+// GameController's extended event (FF00:43) is a child of the ordinary type 35
+// event. Its parser reads the entire vector in preference to the parent, even
+// when only a finger moved. Keep every held button and axis in the snapshot.
+struct PadReport {
+  HidEventHeader h;
+  HidGameControllerEventData e;
+  PadVendorEvent child;
+  uint64_t valid;
+  float fields[49];
+} __attribute__((packed));
+
+void enqueue_gamepad(HidService& d, const GamepadSlot& pad, uint32_t buttons, const float* axes, uint64_t timestamp) {
+  PadReport q{};
+  q.h.timestamp = timestamp;
+  q.h.sender = registry_id(object_data(d.node));
+  q.h.options = kHidOptAbsolute;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 35;
+  q.e.options = kHidOptAbsolute;
+  q.e.controller_type = 1;
+  auto fixed = [](float v, float lo) { return static_cast<int32_t>(lrintf((v < lo ? lo : v > 1 ? 1 : v) * 65536)); };
+  auto bit = [&](uint32_t b) { return static_cast<int32_t>(buttons >> b & 1) << 16; };
+  q.e.face_a = bit(0);
+  q.e.face_b = bit(1);
+  q.e.face_x = bit(2);
+  q.e.face_y = bit(3);
+  q.e.l1 = bit(4);
+  q.e.r1 = bit(5);
+  q.e.stick_buttons = (buttons >> 8 & 1) | (buttons >> 9 & 1) << 1;
+  q.e.dpad_up = bit(12);
+  q.e.dpad_down = bit(13);
+  q.e.dpad_left = bit(14);
+  q.e.dpad_right = bit(15);
+  q.e.stick_x = fixed(axes[0], -1);
+  q.e.stick_y = fixed(axes[1], -1);
+  q.e.stick_z = fixed(axes[2], -1);
+  q.e.stick_rz = fixed(axes[3], -1);
+  q.e.l2 = fixed(axes[4], 0);
+  q.e.r2 = fixed(axes[5], 0);
+  q.e.m1 = bit(20);
+  q.e.m2 = bit(21);
+  q.e.m3 = bit(22);
+  q.e.m4 = bit(23);
+  const auto& info = g_inputs->gamepads[g_nodes[d.node].gamepad];
+  bool surface = info.flags & kPadSurface;
+  bool paddles = info.flags & kPadPaddles;
+  if (!surface && !paddles) return hid_enqueue(d, &q, offsetof(PadReport, child));
+  q.h.event_count = 2;
+  q.child.h = q.h;
+  q.child.h.event_count = 1;
+  q.child.size = sizeof q - offsetof(PadReport, child.size);
+  q.child.type = 1;
+  q.child.depth = 1;
+  q.child.page = kUsagePageAppleVendor;
+  q.child.usage = 0x43;
+  q.child.length = sizeof q.valid + sizeof q.fields;
+  auto field = [&](unsigned i, float v) {
+    q.fields[i] = std::clamp(v, 0.f, 1.f);
+    q.valid |= 1ull << i;
+  };
+  auto directions = [&](unsigned i, float x, float y) {
+    field(i, y);
+    field(i + 1, -y);
+    field(i + 2, -x);
+    field(i + 3, x);
+  };
+  for (unsigned i = 0; i < 4; ++i) field(i, buttons >> (12 + i) & 1);
+  for (unsigned i = 0; i < 6; ++i) field(4 + i, buttons >> i & 1);
+  directions(10, axes[0], axes[1]);
+  directions(14, axes[2], axes[3]);
+  field(18, axes[4]);
+  field(19, axes[5]);
+  field(20, buttons >> 8 & 1);
+  field(21, buttons >> 9 & 1);
+  if (surface) {
+    directions(25, pad.touch[0], pad.touch[1]);
+    directions(29, pad.touch[2], pad.touch[3]);
+    field(33, pad.contacts >> 2 & 1);
+  }
+  if (paddles) {
+    for (unsigned i = 0; i < 4; ++i) {
+      field(43 + i, buttons >> (20 + i) & 1);  // M1..M4
+      if (info.vendor == 0x045e) field(25 + i, buttons >> (20 + i) & 1);
+    }
+  }
+  hid_enqueue(d, &q, sizeof q);
+}
+
+// Share and the other system buttons are consumer keys, not extra stick samples.
+// On open, replay held controls relative to neutral, not the last sent state.
+void gamepad_report(GamepadSlot& pad, uint32_t buttons, const float* axes, uint64_t time_ns,
+                    bool opening = false, bool touch_changed = false) {
+  constexpr float neutral[6] = {};
+  HidService& d = *hid_service(pad.node);
+  uint64_t timestamp = mach_time_of(d.input_time, time_ns);
+  uint32_t changed = buttons ^ (opening ? 0 : pad.buttons);
+  if ((changed & 0xf0ffff) || touch_changed || (opening && pad.contacts) ||
+      memcmp(axes, opening ? neutral : pad.axes, sizeof pad.axes)) {
+    enqueue_gamepad(d, pad, buttons, axes, timestamp);
+    if (!opening && axes != pad.axes) memcpy(pad.axes, axes, sizeof pad.axes);
+  }
+  for (const auto& k : kGamepadKeys) {
+    if (!(changed >> k.bit & 1)) continue;
+    bool down = buttons >> k.bit & 1;
+    ILOG(kMissing, "gamepad consumer %#x %s at %llu", k.usage, down ? "down" : "up", (unsigned long long)timestamp);
+    enqueue_key(d, kUsagePageConsumer, k.usage, down, timestamp);
+  }
+  pad.buttons = buttons;
+}
+
 // A wheel's turn is a scroll event along y (a watch's Digital Crown: UIKit makes its wheel
 // event of one). The event's data is an axis event's: the three axes as 16.16 fixed point,
 // as IOHIDEventCreateScrollEvent of this firmware stores them.
@@ -2602,19 +3136,19 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void wheel_from_host(HidService& d, float dy, float dx = 0.f) {
-  if (!(dy > -4096.f && dy < 4096.f) || !(dx > -4096.f && dx < 4096.f)) return;
+void scroll_event(HidService& d, float x, float y, uint64_t timestamp) {
+  if (!(fabsf(x) < 32768 && fabsf(y) < 32768)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
   } __attribute__((packed)) q{};
-  q.h.timestamp = mach_time_of(d.input_time, 0);
-  q.h.sender = g_nodes[d.node].id;
+  q.h.timestamp = timestamp;
+  q.h.sender = registry_id(object_data(d.node));
   q.h.event_count = 1;
   q.e.size = sizeof q.e;
   q.e.type = 6;  // scroll
-  q.e.x = static_cast<int32_t>(dx * 65536.f);
-  q.e.y = static_cast<int32_t>(dy * 65536.f);
+  q.e.x = static_cast<int32_t>(roundf(x * 65536.f));
+  q.e.y = static_cast<int32_t>(roundf(y * 65536.f));
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -2625,6 +3159,33 @@ struct HidMotionEventData {  // IOHIDMotionEventData, 40 bytes (tests/guest/hidm
   uint32_t motion_type, motion_subtype, sequence;
 };
 static_assert(sizeof(HidMotionEventData) == 40);
+
+// _GCMotionEventHIDAdapter accepts motion only under the controller's FF00:3B
+// collection. Unlike CoreMotion, it consumes angular velocity in radians/s.
+void pad_sensor(GamepadSlot& pad, const hostlink::Input& in) {
+  auto& d = *hid_service(pad.node);
+  struct {
+    PadVendorEvent parent;
+    HidEventHeader h;
+    HidMotionEventData e;
+  } __attribute__((packed)) q{};
+  q.parent.h = {mach_time_of(d.input_time, in.time_ns), registry_id(object_data(d.node)), 0, 0, 2};
+  q.parent.size = sizeof(PadVendorEvent) - sizeof(HidEventHeader);
+  q.parent.type = 1;
+  q.parent.page = kUsagePageAppleVendor;
+  q.parent.usage = 0x3b;
+  q.h = q.parent.h;
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = in.a == hostlink::kAccelerometer ? 13 : 20;
+  q.e.depth = 1;
+  auto fixed = [](float v) { return static_cast<int32_t>(std::clamp(v, -32768.f, 32767.f) * 65536); };
+  q.e.x = fixed(in.motion[0]);
+  q.e.y = fixed(in.motion[1]);
+  q.e.z = fixed(in.motion[2]);
+  q.e.sequence = ++pad.sequence;
+  hid_enqueue(d, &q, sizeof q);
+}
 
 // A sample of a motion sensor: type 13 accelerometer (g), 20 gyro (degrees a second: CoreMotion
 // gives its clients radians), 21 compass (µT); x, y, z on the device's axes as iOS has them.
@@ -2784,7 +3345,7 @@ const MotionSensor* motion_sensor_of(int node) {
 // its ReportInterval, in microseconds, is how often its clients want samples, together (the
 // most often any of them does), and 0 when none wants any: the host's sensor is turned on
 // and off by it.
-void service_properties(int node, const Request& rq) {
+void service_properties(int node, uint32_t generation, const Request& rq) {
   uint32_t count = 0;
   if (rq.bits & 0x80000000u /*MACH_MSGH_BITS_COMPLEX*/) memcpy(&count, rq.body, 4);
   if (!count || rq.size < 24 + 4 + 16 || rq.body[4 + 11] != 1 /*MACH_MSG_OOL_DESCRIPTOR*/) return;
@@ -2795,6 +3356,49 @@ void service_properties(int node, const Request& rq) {
   Value v;
   if (!vm::range_in_guest(addr, size) || !parse_matching(std::string(reinterpret_cast<const char*>(addr), size), &v))
     return;
+  if (int slot = g_nodes[node].gamepad; slot >= 0) {
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    if (!current_input(g_nodes[node], generation)) return;
+    if (const Value* motor = v.get("iDroidGamepadMotor"); motor && motor->t == Value::kNumber) {
+      hostlink::gamepad_motor(slot, motor->num);
+      return;
+    }
+    if (const Value* rgb = v.get("iDroidGamepadColor"); rgb && rgb->t == Value::kNumber) {
+      shm::Hold guard(g_inputs->lock);
+      if (g_inputs->gamepads[slot].flags & kPadRGB) {
+        auto& color = g_inputs->settings[slot].color;
+        color = rgb->num & 0xffffff;
+        hostlink::gamepad_color(slot, color);
+      }
+      return;
+    }
+    if (const Value* motion = v.get("iDroidGamepadMotion"); motion && motion->t == Value::kNumber) {
+      shm::Hold guard(g_inputs->lock);
+      if (g_inputs->gamepads[slot].flags & (kPadAccel | kPadGyro)) {
+        g_inputs->settings[slot].motion = motion->num != 0;
+        hostlink::gamepad_motion(slot, motion->num != 0);
+      }
+      return;
+    }
+    if (const Value* lights = v.get("JoyConPlayerLights")) {
+      // Players 1..4 light the first one, two, three or four LEDs.
+      if (const Value* leds = lights->get("LED"); leds && leds->arr.size() == 4) {
+        unsigned player = 0;
+        for (const auto& led : leds->arr) {
+          if (led.s == "OFF") break;
+          if (led.s != "ON-SOLID" && led.s != "ON") return;
+          ++player;
+        }
+        hostlink::player_light(slot, 15, player ? 1u << (player - 1) : 0);
+      }
+      return;
+    }
+    ILOG(kMissing, "gamepad output: %s", describe(v).c_str());
+    // The Xbox profile selects a player by LEDMode 6..9.
+    if (const Value* mode = v.get("LEDMode"); mode && mode->t == Value::kNumber)
+      hostlink::player_light(slot, 15, mode->num >= 6 && mode->num <= 9 ? 1u << (mode->num - 6) : 0);
+    return;
+  }
   if (g_nodes[node].cls == "AppleARMBacklight") {
     // CoreBrightness writes a 16.16 slider position independently of physical nits.
     const Value* level = v.get("DisplayBrightnessSliderPosition");
@@ -2808,6 +3412,252 @@ void service_properties(int node, const Request& rq) {
   if (!m) return;
   ILOG(kMissing, "motion sensor %d: every %llu us", m->sensor, (unsigned long long)interval->integer());
   hostlink::sensor_interval(m->sensor, static_cast<uint32_t>(interval->integer()));
+}
+
+// IOHIDEventCreateWithBytesInternal reads doubles and a header per child,
+// unlike IOHIDEventCreateData's compact external format.
+void pointer_event(HidService& d, uint32_t previous, uint32_t buttons, double x, double y, uint64_t timestamp) {
+  struct {
+    HidEventHeader h;
+    HidPointerEventData e;
+    struct Button {
+      HidEventHeader h;
+      uint32_t size, type, options, depth, mask, pressure, clicks, state;
+    } children[8];
+  } __attribute__((packed)) q{};
+  q.h.timestamp = timestamp;
+  q.h.sender = registry_id(object_data(d.node));
+  q.h.event_count = 1;
+  q.e.size = sizeof q.e;
+  q.e.type = 17;
+  q.e.x = x;
+  q.e.y = y;
+  q.e.button_mask = buttons;
+  // IOHIDEventCreateRelativePointerEvent appends a type 2 child for each changed button.
+  for (unsigned i = 0; i < std::size(q.children); ++i) {
+    if (!((buttons ^ previous) & (1u << i))) continue;
+    uint32_t down = (buttons >> i) & 1;
+    // Low byte: one-based button number. Next byte: click count.
+    decltype(q)::Button b{q.h, sizeof b - sizeof b.h, 2, kHidOptAbsolute, 1, buttons, down << 16, 0x101 + i, down};
+    b.h.options = kHidOptAbsolute;
+    b.h.event_count = 1;
+    q.children[q.h.event_count - 1] = b;
+    ++q.h.event_count;
+  }
+  hid_enqueue(d, &q, sizeof q.h + sizeof q.e + (q.h.event_count - 1) * sizeof q.children[0]);
+}
+
+void mouse_report(ButtonSlot& m, uint32_t buttons, float dx, float dy, float sx, float sy, uint64_t ns) {
+  HidService& d = *hid_service(m.node);
+  uint64_t timestamp = mach_time_of(d.input_time, ns);
+  if (buttons != m.buttons || dx || dy) pointer_event(d, m.buttons, buttons, dx, dy, timestamp);
+  m.buttons = buttons;
+  // Android HSCROLL follows the HID AC Pan usage (positive right). An
+  // IOHIDEventDriver negates AC Pan for Scroll X, but passes Wheel Y through.
+  if (sx || sy) scroll_event(d, -sx, sy, timestamp);
+}
+
+// A report may generate several queue entries. Admit the whole report or none,
+// reserving space for a disconnect even if the reader stops immediately. One
+// extra entry covers the unused tail when the circular queue wraps. The reader
+// can only increase our free space while g_hid_lock excludes other producers.
+bool report_fits(const HidService& d) {
+  if (!d.queue || !d.notify_port) return false;
+  uint32_t head = __atomic_load_n(d.queue + 1, __ATOMIC_ACQUIRE);
+  uint32_t tail = __atomic_load_n(d.queue + 2, __ATOMIC_RELAXED);
+  uint32_t free = head > tail ? head - tail : kHidQueueSize - tail + head;
+  const Node& n = g_nodes[d.node];
+  constexpr size_t key = 4 + sizeof(HidEventHeader) + sizeof(HidKeyboardEventData);
+  if (n.keyboard >= 0) {
+    // One new down, all ups, power off/on during handoff, and wrap padding.
+    return free > (g_keyboards[n.keyboard].held.size() + 5) * key;
+  }
+  if (n.gamepad >= 0) {
+    constexpr size_t pad = 4 + sizeof(PadReport);
+    return free > 3 * pad + 2 * std::size(kGamepadKeys) * key;
+  }
+  // Pointer with eight button children (560 bytes), plus a wheel entry.
+  return free > 3 * 560 + 4 + sizeof(HidEventHeader) + sizeof(HidScrollEventData);
+}
+
+void deliver_report(const hostlink::Input& in) {
+  if (in.kind == hostlink::Input::kKeyboardKey) return keyboard_key(in);
+  if (in.kind == hostlink::Input::kGamepad)
+    return gamepad_report(g_gamepads[in.slot], in.a, in.motion, in.time_ns);
+  if (in.kind == hostlink::Input::kPadTouch) {
+    auto& pad = g_gamepads[in.slot];
+    pad.contacts = in.a;
+    for (int i = 0; i < 4; ++i) pad.touch[i] = (in.a >> (i / 2) & 1) ? in.motion[i] : 0;
+    return gamepad_report(pad, pad.buttons, pad.axes, in.time_ns, false, true);
+  }
+  mouse_report(g_mice[in.slot], in.a, in.motion[0], in.motion[1], in.motion[2], in.motion[3], in.time_ns);
+}
+
+// IODataQueue advances head in user space, without a kernel call. Retry only
+// while a mapped reader is behind, including a final up with no later input.
+bool drain_reports(HidService& d) {
+  auto& pending = input_slot(g_nodes[d.node]).pending;
+  while (!pending.empty() && report_fits(d)) {
+    deliver_report(pending.front());
+    pending.pop_front();
+  }
+  return !pending.empty() && d.queue && d.notify_port;
+}
+
+pid_t g_drain_pid;
+void* retry_reports(void*) {
+  for (unsigned delay = 1000;; delay = std::min(delay * 2, 16000u)) {
+    usleep(delay);
+    std::lock_guard<std::mutex> hold(g_hid_lock);
+    bool blocked = false;
+    for (auto& d : g_hid) if (g_nodes[d.node].hotplug()) blocked |= drain_reports(d);
+    if (!blocked) {
+      g_drain_pid = 0;
+      return nullptr;
+    }
+  }
+}
+
+void schedule_drain() {
+  if (g_drain_pid == getpid()) return;
+  pthread_t thread;
+  int err = create_host_thread(&thread, nullptr, retry_reports, nullptr);
+  if (err) {
+    logf("ikernel: cannot start HID queue recovery (%d)", err);
+    return;
+  }
+  pthread_detach(thread);
+  g_drain_pid = getpid();
+}
+
+void submit_report(InputSlot& slot, const hostlink::Input& in) {
+  if (slot.source != in.source) return;
+  HidService& d = *hid_service(slot.node);
+  auto& pending = slot.pending;
+  if (!pending.empty()) drain_reports(d);
+  if (pending.empty() && report_fits(d)) return deliver_report(in);
+
+  // Keep short taps in order during discovery and transient stalls. Beyond the
+  // burst budget retain the final state per usage (the valid set is finite),
+  // the latest pad snapshot, and net mouse travel rather than a stale position.
+  constexpr size_t burst = 256;
+  if (pending.size() < burst) pending.push_back(in);
+  else if (in.kind == hostlink::Input::kKeyboardKey) {
+    // Preserve the ordered prefix and only compact the overflow suffix.
+    auto it = std::find_if(pending.begin() + burst, pending.end(), [&](const auto& old) { return old.a == in.a; });
+    if (it != pending.end()) pending.erase(it);
+    pending.push_back(in);
+  } else if (in.kind == hostlink::Input::kGamepad || in.kind == hostlink::Input::kPadTouch) {
+    // Touch and buttons are independent absolute snapshots; neither may erase
+    // the other's final release when the guest stops draining.
+    auto it = std::find_if(pending.begin() + burst, pending.end(), [&](const auto& old) { return old.kind == in.kind; });
+    if (it != pending.end()) pending.erase(it);
+    pending.push_back(in);
+  } else if (pending.back().a != in.a && pending.size() < 2 * burst) {
+    pending.push_back(in);  // do not move a drag across a button transition
+  } else {
+    auto& last = pending.back();
+    last.time_ns = in.time_ns;
+    last.a = in.a;
+    for (int i = 0; i < 4; ++i) last.motion[i] += in.motion[i];
+  }
+  if (d.queue && d.notify_port) schedule_drain();
+}
+
+// Either the mapping or the notification port can arrive first. A reopened
+// reader starts at the last delivered state, then receives every pending edge.
+void open_input(HidService& d) {
+  const Node& n = g_nodes[d.node];
+  if (!n.hotplug() || !d.queue || !d.notify_port || !published(n)) return;
+  if (n.mouse >= 0) {
+    auto& m = g_mice[n.mouse];
+    if (m.buttons) pointer_event(d, 0, m.buttons, 0, 0, mach_time_of(d.input_time, 0));
+  } else if (n.gamepad >= 0) {
+    auto& p = g_gamepads[n.gamepad];
+    gamepad_report(p, p.buttons, p.axes, 0, true);
+  } else {
+    enqueue_key(d, kUsagePageKeyboard, kUsageKeyboardPower, true);
+    for (uint32_t key : g_keyboards[n.keyboard].held) enqueue_key(d, key >> 16, key & 0xffff, true);
+  }
+  if (drain_reports(d)) schedule_drain();
+}
+
+// Boot identities are visible before the first panel snapshot. A replacement
+// connection can take over a slot; only its owner may subsequently release it.
+void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, uint32_t generation = 0) {
+  bool present = next && (next->flags & 1);
+  if (m.node < 0 || (!present && m.source != source && (m.source != -1 || !next))) return;
+  std::lock_guard<std::mutex> hold(g_iter_lock);
+  const Node& node = g_nodes[m.node];
+  auto& info = g_inputs->device(node);
+  bool had, same;
+  {
+    shm::Hold guard(g_inputs->lock);
+    had = info.flags & 1;
+    same = had && present && info.vendor == next->vendor && info.product == next->product &&
+           !strcmp(info.uuid, next->uuid) && !strcmp(info.name, next->name);
+  }
+  if (!had && !present) return;
+  bool owner_changed = m.source != source;
+  if (!same || owner_changed) {
+    m.pending.clear();
+    if (node.keyboard >= 0) {
+      if (had && (!same || m.source >= 0)) release_keyboard(node.keyboard);
+      hostlink::keyboard_leds(node.keyboard, present ? source : -1, g_keyboards[node.keyboard].leds);
+    } else if (node.gamepad >= 0) {
+      const float neutral[6] = {};
+      auto& pad = g_gamepads[node.gamepad];
+      bool touched = pad.contacts != 0;
+      pad.contacts = pad.sequence = 0;
+      std::fill_n(pad.touch, 4, 0.f);
+      if (m.source >= 0) gamepad_report(pad, 0, neutral, 0, false, touched);
+      if (had && !same) hostlink::gamepad_owner(node.gamepad, -1);
+      if (present) {
+        hostlink::gamepad_owner(node.gamepad, source, generation);
+        if (same) {
+          shm::Hold guard(g_inputs->lock);
+          const auto& settings = g_inputs->settings[node.gamepad];
+          if (settings.color >= 0) hostlink::gamepad_color(node.gamepad, settings.color);
+          if (!settings.motion) hostlink::gamepad_motion(node.gamepad, false);
+        }
+      }
+    } else {
+      auto& mouse = g_mice[node.mouse];
+      if (mouse.buttons) mouse_report(mouse, 0, 0, 0, 0, 0, 0);
+      mouse.buttons = 0;
+    }
+  }
+  if (had && !same) {
+    // Keep the departing client's mapping readable until it closes. A new
+    // occupant must never inherit an unread release or the old wake port.
+    HidService& d = *hid_service(m.node);
+    d.queue = nullptr;
+    d.notify_port = 0;
+    d.owner = UINT64_MAX;
+    service_changed(m.node, false);
+  }
+  {
+    shm::Hold guard(g_inputs->lock);
+    if (had && !same) {
+      ++g_inputs->generation(node);
+    }
+    if (node.gamepad >= 0 && had && !same) {
+      g_inputs->settings[node.gamepad] = {};
+    }
+    info = present ? *next : hostlink::DeviceInfo{};
+  }
+  // A new service announces power on open. Only a live ownership handoff
+  // reuses an open queue; the boot snapshot needs no second power event.
+  if (node.keyboard >= 0 && same && owner_changed && m.source >= 0)
+    enqueue_key(*hid_service(m.node), kUsagePageKeyboard, kUsageKeyboardPower, true);
+  m.source = present ? source : -1;
+  if (present && !same) service_changed(m.node, true);
+  if (!same || owner_changed)
+    ILOG(kMissing, "%s %d %s (VID %04x PID %04x)",
+         node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : "mouse",
+         node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.mouse,
+         !present ? "detached" : same ? "synced" : "attached",
+         present ? next->vendor : 0, present ? next->product : 0);
 }
 
 // Lock held. Motion from another connection must not release buttons held by this one.
@@ -2900,6 +3750,34 @@ void panel_key(uint32_t key, bool down) {
 
 void input_from_host(const hostlink::Input& in) {
   std::lock_guard<std::mutex> hold(g_hid_lock);
+  if (in.kind == hostlink::Input::kKeyboard) return hotplug_device(g_keyboards[in.slot], in.source, in.device);
+  if (in.kind == hostlink::Input::kKeyboardKey) {
+    if (valid_key(in.a)) submit_report(g_keyboards[in.slot], in);
+    return;
+  }
+  if (in.kind == hostlink::Input::kMouseDevice) return hotplug_device(g_mice[in.slot], in.source, in.device);
+  if (in.kind == hostlink::Input::kGamepadDevice) return hotplug_device(g_gamepads[in.slot], in.source, in.device, in.a);
+  if (in.kind == hostlink::Input::kGamepad || in.kind == hostlink::Input::kPadTouch ||
+      in.kind == hostlink::Input::kPadSensor) {
+    auto& pad = g_gamepads[in.slot];
+    if (pad.source != in.source) return;
+    unsigned flags = g_inputs->gamepads[in.slot].flags;
+    if (in.kind == hostlink::Input::kPadTouch && (!(flags & kPadSurface) || in.a > 7)) return;
+    int count = in.kind == hostlink::Input::kGamepad ? 6 : in.kind == hostlink::Input::kPadTouch ? 4 : 3;
+    for (int i = 0; i < count; ++i) if (!std::isfinite(in.motion[i])) return;
+    if (in.kind == hostlink::Input::kPadSensor) {
+      unsigned sensor = in.a == hostlink::kAccelerometer ? kPadAccel : in.a == hostlink::kGyro ? kPadGyro : 0;
+      // Don't queue stale IMU samples ahead of button edges while a client is stalled.
+      if ((flags & sensor) && g_inputs->settings[in.slot].motion && pad.pending.empty() && report_fits(*hid_service(pad.node)))
+        pad_sensor(pad, in);
+      return;
+    }
+    return submit_report(pad, in);
+  }
+  if (in.kind == hostlink::Input::kMouse) {
+    for (int i = 0; i < 4; ++i) if (!std::isfinite(in.motion[i])) return;
+    return submit_report(g_mice[in.slot], in);
+  }
   if (in.kind == hostlink::Input::kDisconnected) {
     for (auto it = g_key_sources.begin(); it != g_key_sources.end();) {
       it->second.erase(in.source);
@@ -2916,6 +3794,9 @@ void input_from_host(const hostlink::Input& in) {
       if (s) stylus_from_host(*s, 6, 0, g_stylus.x, g_stylus.y, 0.f, 0.f, 0.f, 0);
       else g_stylus = {};
     }
+    for (auto& k : g_keyboards) hotplug_device(k, in.source, nullptr);
+    for (auto& m : g_mice) hotplug_device(m, in.source, nullptr);
+    for (auto& pad : g_gamepads) hotplug_device(pad, in.source, nullptr);
     if (HidService* d = hid_service_for(kUsagePageDigitizer, kUsageTouchScreen)) {
       for (uint32_t i = 0; i < 5; ++i) {
         auto& f = g_fingers[i];
@@ -2985,18 +3866,30 @@ void input_from_host(const hostlink::Input& in) {
         else { *out_dx = raw_dx; *out_dy = raw_dy; }
       };
       const uint64_t when = in.time_ns ? in.time_ns : now_ns();
+      auto finish_sample = [&] {
+        g_trackpad.pending = false;
+        const double sx = g_trackpad.scroll_x, sy = g_trackpad.scroll_y;
+        const double slop = g_trackpad.scrolling ? 0.5 : 4.0;
+        if (sx * sx + sy * sy <= slop * slop) return;
+        g_trackpad.moved = g_trackpad.scrolling = true;
+        // One Mac wheel unit moves a WebKit document by 40 points.
+        constexpr double kWheelPerPixel = -1.0 / 40.0;
+        scroll_event(*p, static_cast<float>(sx * kWheelPerPixel), static_cast<float>(sy * kWheelPerPixel),
+                     mach_time_of(p->input_time, g_trackpad.sample_ns));
+        g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
+      };
       if (in.b == 0) {  // finger down
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
-          bool drag = (fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
-                       when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL);
+          // The first contact of a scroll can look like the second tap of
+          // a drag. Wait for motion before pressing the primary button.
+          g_trackpad.tap_drag = fi == 0 && g_trackpad.source == in.source && g_trackpad.last_tap_ns &&
+                                when > g_trackpad.last_tap_ns && when - g_trackpad.last_tap_ns < 300'000'000ULL;
           g_trackpad.down_ns = when;
           g_trackpad.source = in.source;
           g_trackpad.moved = false;
           g_trackpad.two_finger = false;
-          g_trackpad.dragging = drag;
-          g_trackpad.start_x = cx;
-          g_trackpad.start_y = cy;
-          if (drag) pointer_from_host(*p, 0.0, 0.0, in.time_ns);
+          g_trackpad.dragging = false;
+          g_trackpad.pending = false;
         } else if (g_trackpad.source != in.source) {
           return;
         } else {
@@ -3005,7 +3898,11 @@ void input_from_host(const hostlink::Input& in) {
             pointer_from_host(*p, 0.0, 0.0, in.time_ns);
           }
           g_trackpad.two_finger = true;
+          g_trackpad.scrolling = false;
+          g_trackpad.scroll_x = g_trackpad.scroll_y = 0.0;
         }
+        g_trackpad.start_x[fi] = cx;
+        g_trackpad.start_y[fi] = cy;
         g_trackpad.down[fi] = true;
         g_trackpad.last_x[fi] = cx;
         g_trackpad.last_y[fi] = cy;
@@ -3018,29 +3915,57 @@ void input_from_host(const hostlink::Input& in) {
         g_trackpad.last_y[fi] = cy;
         double dx = 0.0, dy = 0.0;
         rotate_delta(raw_dx, raw_dy, &dx, &dy);
-        if (fi == 0) {
-          const double tx = static_cast<double>(cx - g_trackpad.start_x) * kPanelWidth;
-          const double ty = static_cast<double>(cy - g_trackpad.start_y) * kPanelHeight;
-          if (!g_trackpad.moved && tx * tx + ty * ty > 64.0) {
+        if (g_trackpad.two_finger) {
+          if (!g_trackpad.down[1 - fi]) return;
+          // Opposing fingers can move far without moving their midpoint.
+          // Suppress tap-to-click independently of the scroll threshold.
+          const double tx = (cx - g_trackpad.start_x[fi]) * kPanelWidth;
+          const double ty = (cy - g_trackpad.start_y[fi]) * kPanelHeight;
+          if (tx * tx + ty * ty > 8 * 8) g_trackpad.moved = true;
+
+          // PanelView gives both contacts in a sample the same timestamp.
+          // Decide on the combined movement, also accepting a client that
+          // sends only the changed contact (flush at next sample or lift).
+          if (g_trackpad.pending && (g_trackpad.sample_ns != in.time_ns || g_trackpad.pending_finger == fi))
+            finish_sample();
+          g_trackpad.scroll_x += dx * 0.5;
+          g_trackpad.scroll_y += dy * 0.5;
+          if (g_trackpad.pending) {
+            finish_sample();
+          } else {
+            g_trackpad.pending = true;
+            g_trackpad.pending_finger = fi;
+            g_trackpad.sample_ns = in.time_ns;
+            // Without IDTM each contact is a separate arrival.
+            if (!in.time_ns) finish_sample();
+          }
+          return;
+        }
+        if (fi == 0 && !g_trackpad.moved) {
+          const double tx = static_cast<double>(cx - g_trackpad.start_x[fi]) * kPanelWidth;
+          const double ty = static_cast<double>(cy - g_trackpad.start_y[fi]) * kPanelHeight;
+          if (tx * tx + ty * ty <= 64.0) {
+            if (g_trackpad.tap_drag) return;
+          } else {
+            // Start a tap-and-drag at the click, including the withheld motion.
+            if (g_trackpad.tap_drag) rotate_delta(tx, ty, &dx, &dy);
             // A title bar can consume tap-and-drag as a double click. Start a
             // single press only when a stationary hold turns into motion.
-            if (!g_trackpad.two_finger && !g_trackpad.dragging && when >= g_trackpad.down_ns &&
-                when - g_trackpad.down_ns >= 350'000'000ULL) {
+            if (g_trackpad.tap_drag ||
+                (when >= g_trackpad.down_ns && when - g_trackpad.down_ns >= 350'000'000ULL)) {
               g_trackpad.dragging = true;
               pointer_from_host(*p, 0.0, 0.0, in.time_ns);
             }
             g_trackpad.moved = true;
           }
         }
-        if (g_trackpad.two_finger) {
-          if (fi == 0 && std::abs(dy) > 0.5) {
-            g_trackpad.moved = true;
-            wheel_from_host(*p, static_cast<float>(dy * 0.12));
-          }
-        } else if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
+        if (fi == 0 && (dx != 0.0 || dy != 0.0)) {
           pointer_from_host(*p, dx * 0.85, dy * 0.85, in.time_ns);
         }
       } else {  // finger up / cancel
+        if (g_trackpad.pending && in.b == 2) finish_sample();
+        g_trackpad.pending = false;
+        if (in.b == 3) g_trackpad.moved = true;  // a later up cannot complete a cancelled tap
         g_trackpad.down[fi] = false;
         if (!g_trackpad.down[0] && !g_trackpad.down[1]) {
           const bool tap = (in.b == 2 && !g_trackpad.moved);
@@ -3093,7 +4018,8 @@ void input_from_host(const hostlink::Input& in) {
   } else if (in.kind == hostlink::Input::kWheel) {
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
     if (!d) d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl);
-    if (d) wheel_from_host(*d, in.y, in.x);
+    if (d && fabsf(in.x) < 4096 && fabsf(in.y) < 4096)
+      scroll_event(*d, in.x, in.y, mach_time_of(d->input_time, 0));
   } else if (in.kind == hostlink::Input::kSensor) {
     for (const auto& m : kMotionSensors) {
       if (m.sensor != static_cast<int>(in.a)) continue;
@@ -3220,7 +4146,7 @@ bool extended_pixels(const Value& d, iosurface::Plane& plane) {
 
 bool surface_props(const std::string& ser, iosurface::Props* p) {
   Value d;
-  if (!parse_matching(ser, &d) || d.t != Value::kDict) return false;
+  if (!parse_matching(ser, &d, /*surface=*/true) || d.t != Value::kDict) return false;
   *p = {};
   p->width = num_of(d, "IOSurfaceWidth");
   p->height = num_of(d, "IOSurfaceHeight");
@@ -3261,6 +4187,12 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 
 void init_input() {
   g_buttons = shm::make<ButtonReports>();
+  g_inputs = shm::make<InputRegistry>();
+  // shm::make supplies zeroed storage, not C++ member initializers.
+  for (auto& settings : g_inputs->settings) settings = {};
+  std::copy_n(hostlink::boot_mice, hostlink::kMice, g_inputs->mice);
+  std::copy_n(hostlink::boot_gamepads, hostlink::kGamepads, g_inputs->gamepads);
+  std::copy_n(hostlink::boot_keyboards, hostlink::kKeyboards, g_inputs->keyboards);
 }
 
 bool disk_node(const char* name, bool* raw, uint32_t* rdev) {
@@ -3295,6 +4227,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   load();
   Reader rd(rq);
   int node = kind == Kobj::kIoObject ? static_cast<int>(rq.kobj_data) : -1;
+  const uint32_t object_generation = rq.kobj_data >> 32;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
   Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
@@ -3331,17 +4264,24 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2802: {  // io_iterator_next
-      int item = -1;
+      std::lock_guard<std::mutex> hold(g_iter_lock);
+      uint32_t port = 0;
       if (iter) {
-        const size_t i = iter->pos.fetch_add(1, std::memory_order_relaxed);
-        if (i < iter->items.size()) item = iter->items[i];
+        Iterator& it = *iter;
+        if (it.pos < it.items.size()) port = ipc::io_object_port(it.items[it.pos++]);
+        else if (it.live) {
+          it.items.clear();
+          it.pos = 0;
+        }
       }
-      out.ports.push_back(object_port(item));
+      out.ports.push_back(port);
       return true;
     }
-    case 2803:  // io_iterator_reset
-      if (iter) iter->pos.store(0, std::memory_order_relaxed);
+    case 2803: {  // io_iterator_reset
+      std::lock_guard<std::mutex> hold(g_iter_lock);
+      if (iter) iter->pos = 0;
       return true;
+    }
     case 2834:  // io_iterator_is_valid
       out.u32(1);
       return true;
@@ -3350,7 +4290,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string ms = rq.id == 2844 ? rd.cstr() : rd.inband();
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
-      out.u32(matches(node, m) ? 1 : 0);
+      out.u32(current_input(g_nodes[node], object_generation) && matches(node, m) ? 1 : 0);
       return true;
     }
     case 2873: case 2804: case 2880: case 2881: {
@@ -3358,32 +4298,60 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string ms = (rq.id == 2873 || rq.id == 2804) ? rd.cstr() : rd.inband();
       Value m;
       if (!parse_matching(ms, &m)) { out.ret = kIOReturnBadArgument; return true; }
-      std::vector<int> found = match_all(m);
+      std::vector<uint64_t> found = match_all(m);
       ILOG(kMissing, "IOKit match %s -> %zu", describe(m).c_str(), found.size());
-      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(object_port(found.empty() ? -1 : found[0]));
-      else out.ports.push_back(iterator_port(found));
+      if (rq.id == 2873 || rq.id == 2880) out.ports.push_back(found.empty() ? 0 : ipc::io_object_port(found[0]));
+      else out.ports.push_back(ipc::kobject_port(Kobj::kIoIterator, g_iters.add(std::move(found))));
       return true;
     }
-    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64): current matches
+    case 2883: case 2884: case 2849: case 2868: {  // io_service_add_notification(_bin, _64)
       std::string type = rd.cstr();
       std::string ms = (rq.id == 2849 || rq.id == 2868) ? rd.cstr() : rd.inband();
       Value m;
-      std::vector<int> found;
-      if (parse_matching(ms, &m) && (type == "IOServiceFirstPublish" || type == "IOServicePublish" ||
-                                     type == "IOServiceFirstMatch" || type == "IOServiceMatched"))
-        found = match_all(m);
+      NotificationHeader header{};
+      if (type == "IOServiceFirstPublish" || type == "IOServicePublish") header.type = 100;
+      if (type == "IOServiceFirstMatch" || type == "IOServiceMatched") header.type = 101;
+      if (type == "IOServiceTerminate") header.type = 102;
+      if (!header.type || !parse_matching(ms, &m)) {
+        out.ports.push_back(iterator_port({}));
+        return true;
+      }
+      std::lock_guard<std::mutex> hold(g_iter_lock);
+      std::vector<uint64_t> found;
+      if (header.type != 102) found = match_all(m);
       ILOG(kMissing, "IOKit notification %s %s -> %zu", type.c_str(), describe(m).c_str(), found.size());
-      out.ports.push_back(iterator_port(found));
+      size_t index = g_iters.add(std::move(found));
+      const Value* provider = m.get("IOProviderClass");
+      int hid = g_keyboards[0].node >= 0 ? g_keyboards[0].node :
+                g_mice[0].node >= 0 ? g_mice[0].node : g_gamepads[0].node;
+      if (hid >= 0 && (!provider || conforms(g_nodes[hid], provider->s)) &&
+          rq.nports == 1 && rd.references(header.refs, rq.id == 2884 || rq.id == 2868)) {
+        out.reply_notifier = ipc::io_matching_create(rq.ports[0], index);
+        if (out.reply_notifier) {
+          g_iters.at(index)->live = true;
+          g_matching.push_back({out.reply_notifier, index, header, std::move(m)});
+        }
+      }
+      out.ports.push_back(out.reply_notifier ? 0 : ipc::kobject_port(Kobj::kIoIterator, index));
       return true;
     }
     case 2850: case 2869: {  // io_service_add_interest_notification(_64)(type, wake_port, reference)
-      // The notification object. Of the services here only the battery changes: its
-      // clients hear of every new reading. A null object reads as a failure
-      // (IORegisterForSystemPower's callers give up).
+      // A null notifier reads as a failure (IORegisterForSystemPower's callers give up).
       std::string type;
       uint64_t refs[8] = {};
       if (rq.nports != 1 || !rd.interest(type, refs, rq.id == 2869)) {
         out.ret = kIOReturnBadArgument;
+        return true;
+      }
+      if (node >= 0 && g_nodes[node].hotplug() && type == "IOGeneralInterest") {
+        std::lock_guard<std::mutex> hold(g_iter_lock);
+        if (!current_input(g_nodes[node], rq.kobj_data >> 32)) { out.ret = kIOReturnNoDevice; return true; }
+        out.reply_notifier = ipc::io_interest_create(rq.ports[0], rq.kobj_data);
+        if (!out.reply_notifier) { out.ret = kIOReturnBadArgument; return true; }
+        Interest c{out.reply_notifier, node, {12, 160, {}}};
+        memcpy(c.header.refs, refs, sizeof refs);
+        g_interest.push_back(c);
+        out.ports.push_back(0);
         return true;
       }
       if (node >= 0 && node == g_battery && type == "IOGeneralInterest") {
@@ -3452,7 +4420,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2871:  // io_registry_entry_get_registry_entry_id
-      out.u64(node >= 0 ? g_nodes[node].id : 0);
+      out.u64(node >= 0 ? registry_id(rq.kobj_data) : 0);
       return true;
     case 2813: case 2814: case 2833: case 2806: {
       // child / parent iterator (plane), create_iterator(plane, options), registry_create_iterator
@@ -3483,7 +4451,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::string nm = rd.cstr();
       uint32_t cap = rd.u32();
       Value snapshot;
-      const Value* v = node_properties(node, snapshot).get(nm.c_str());
+      const Value* v = node_properties(node, snapshot, &object_generation).get(nm.c_str());
       if (!v) { out.ret = kIOReturnNoResources; return true; }
       std::string bytes;
       if (!prop_bytes(*v, &bytes)) { out.ret = kIOReturnBadArgument; return true; }
@@ -3505,13 +4473,12 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         nm = rd.cstr();
         options = rd.u32();
       }
-      const Value* v = nullptr;
       Value snapshot;
+      const Value* v = node_properties(node, snapshot, &object_generation).get(nm.c_str());
       if (options & 2) {
-        for (int c = node; c >= 0 && !v; c = g_nodes[c].parent)
+        for (int c = g_nodes[node].parent; c >= 0 && !v; c = g_nodes[c].parent)
           v = node_properties(c, snapshot).get(nm.c_str());
       } else if (options & 1) {
-        v = node_properties(node, snapshot).get(nm.c_str());
         const int bit = registered_plane_bit(plane);
         if (!v && bit && (g_nodes[node].planes & bit)) {
           std::vector<uint8_t> visited(g_nodes.size(), 0);
@@ -3530,8 +4497,6 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
             }
           }
         }
-      } else {
-        v = node_properties(node, snapshot).get(nm.c_str());
       }
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
@@ -3569,7 +4534,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2811: case 2878: case 2888: {  // get_properties (XML), _bin, _bin_buf(buf, bufsize)
       if (!need_node()) return true;
       Value snapshot;
-      Value all = node_properties(node, snapshot);
+      Value all = node_properties(node, snapshot, &object_generation);
       if (all.t != Value::kDict) all.t = Value::kDict;
       std::vector<uint8_t> bytes;
       if (rq.id == 2811) {
@@ -3657,7 +4622,15 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       // The event queue.
       std::lock_guard<std::mutex> hold(g_hid_lock);
+      if (!current_input(n, c.generation)) {
+        out.ret = kIOReturnNoDevice;
+        return true;
+      }
       HidService* h = hid_service(c.node);
+      if (n.hotplug() && h->owner != UINT64_MAX && h->owner != rq.kobj_data) {
+        out.ret = kIOReturnExclusiveAccess;
+        return true;
+      }
       if (!h->queue) {
         uint64_t addr = 0;
         if (vm::map_anon(&addr, kHidQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
@@ -3666,6 +4639,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         h->queue = reinterpret_cast<uint32_t*>(addr);
         h->queue[0] = kHidQueueSize;
+        open_input(*h);
+      }
+      if (n.hotplug()) {
+        h->owner = rq.kobj_data;
+        c.report_queue = reinterpret_cast<uint64_t>(h->queue);
       }
       out.u64(reinterpret_cast<uint64_t>(h->queue));
       out.u64(kHidQueueBytes);
@@ -3677,7 +4655,20 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (conn && conforms(g_nodes[conn->node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
-        hid_service(conn->node)->notify_port = rq.nports ? rq.ports[0] : 0;
+        int index = conn->node;
+        HidService& d = *hid_service(index);
+        const auto& cn = *conn;
+        if (!current_input(g_nodes[index], cn.generation)) { out.ret = kIOReturnNoDevice; return true; }
+        if (g_nodes[index].hotplug()) {
+          if (d.owner != UINT64_MAX && d.owner != rq.kobj_data) {
+            out.ret = kIOReturnExclusiveAccess;
+            return true;
+          }
+          if (rq.nports && rq.ports[0]) d.owner = rq.kobj_data;
+        }
+        bool opening = !d.notify_port;
+        d.notify_port = rq.nports ? rq.ports[0] : 0;
+        if (opening) open_input(d);
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -3689,6 +4680,18 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         conn->home_button = false;
       }
       if (rq.id == 2816 && conn) {
+        auto& cn = *conn;
+        if (g_nodes[cn.node].hotplug()) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          HidService& d = *hid_service(cn.node);
+          if (d.owner == rq.kobj_data) {
+            d.owner = UINT64_MAX;
+            d.queue = nullptr;
+            d.notify_port = 0;
+          }
+          if (cn.report_queue) vm::deallocate(cn.report_queue, kHidQueueBytes);
+          cn.report_queue = 0;
+        }
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) gpu::close(conn->type);
         release_fast_path(*conn);
         if (!g_nodes[conn->node].socket.empty()) {
@@ -3698,8 +4701,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (rq.id == 2828 || rq.id == 2821) {
         const int n = rq.id == 2828 ? node : conn ? conn->node : -1;
-        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService")))
-          service_properties(n, rq);
+        if (n >= 0 && (g_nodes[n].cls == "AppleARMBacklight" || conforms(g_nodes[n], "IOHIDEventService"))) {
+          uint32_t generation = rq.id == 2828 ? rq.kobj_data >> 32 : conn->generation;
+          service_properties(n, generation, rq);
+        }
         out.u32(0);  // result
       }
       return true;
@@ -3727,6 +4732,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (conforms(g_nodes[node], gpu::kServiceClass)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
+      uint32_t generation = rq.kobj_data >> 32;
+      if (!current_input(g_nodes[node], generation)) {
+        out.ret = kIOReturnNoDevice;
+        return true;
+      }
       if (conforms(g_nodes[node], "IO80211Controller") || conforms(g_nodes[node], "IO80211Interface")) {
         out.ret = kIOReturnUnsupported;
         return true;
@@ -3743,7 +4753,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           return true;
         }
       }
-      const uint64_t opened = g_conns.add(node, type);
+      const uint64_t opened = g_conns.add(node, type, generation);
       g_conns.at(opened)->package_fd = package_fd;
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
@@ -3778,8 +4788,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     }
     case 2817: {  // io_connect_get_service
-      if (conn) out.ports.push_back(object_port(conn->node));
-      else out.ret = kIOReturnBadArgument;
+      if (conn) {
+        const auto& c = *conn;
+        out.ports.push_back(ipc::io_object_port(uint64_t(c.generation) << 32 | c.node));
+      } else out.ret = kIOReturnBadArgument;
       return true;
     }
     case 2865: case 2866: {  // io_connect_method, io_connect_async_method
@@ -3975,17 +4987,22 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // while main-display YCbCr composition uses Composer::shown directly and --gpu-not
         // backboardd retains CPU scaler transfers).
         const char* exe_base = strrchr(g_exe_path, '/');
-        bool has_event_port = gpu::present() && !gpu::kept_from_here() &&
-                              strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0;
-        if (!has_event_port) {
-          for (uint64_t s : scalars) {
-            if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {
-              has_event_port = true;
-              break;
-            }
+        // Unknown extensions may carry events. Never scan an arbitrary out-of-line body.
+        constexpr size_t kTransferSize = 0x1b0;
+        if (scalars.size() > 16 || (selector == 1 && inband.size() > kTransferSize) ||
+            (strcmp(exe_base ? exe_base + 1 : g_exe_path, "backboardd") == 0 &&
+             !gpu::kept_from_here() && gpu::has_host())) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        bool has_event_port = false;
+        for (uint64_t s : scalars) {
+          if (s && s <= 0xffffffffu && swap_event_name(static_cast<uint32_t>(s))) {
+            has_event_port = true;
+            break;
           }
         }
-        if (!has_event_port && selector == 1 && inband.size() >= 0x1b0) {
+        if (!has_event_port && selector == 1 && inband.size() == kTransferSize) {
           for (size_t o = 0x70; o + 4 <= inband.size(); o += 4) {
             uint32_t w = 0;
             memcpy(&w, inband.data() + o, 4);
@@ -4176,31 +5193,32 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         // has been unlocked since boot 4. A phone without a passcode: its keybag is open
         // from boot on (what waits for "first unlock" goes ahead).
         oscal[0] = 2 | 4;
-      } else if (cls == "AppleKeyStore" && selector == 10 && !inband.empty() && inband.size() <= 64) {
-        // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
-        // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
-        // that keeps a secret from whoever holds the files: a wrapped key is the key in an
-        // envelope (magic, class, then the key: 8 bytes longer, as AES key wrap makes it)
-        // that only unwraps as the class it was wrapped for.
-        uint32_t env[2] = {kWrappedKeyMagic, scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0};
-        if (inband_out < 8 + inband.size()) { out.ret = kIOReturnNoSpace; return true; }
-        inband_out = static_cast<uint32_t>(8 + inband.size());
-        obytes.resize(inband_out);
-        memcpy(obytes.data(), env, 8);
-        memcpy(obytes.data() + 8, inband.data(), inband.size());
-        if (scalar_out >= 1) oscal[0] = env[1];
+      } else if (cls == "AppleKeyStore" && selector == 10) {
+        // aks_wrap_key(handle, class, [flags]; inband=key) -> wrapped key, class.
+        const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
+        const uint32_t cls_id = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        std::vector<uint8_t> wrapped;
+        const int32_t r = aks::wrap_key(handle, cls_id,
+                                        reinterpret_cast<const uint8_t*>(inband.data()),
+                                        inband.size(), wrapped);
+        if (r) { out.ret = r; return true; }
+        if (inband_out < wrapped.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(wrapped.size());
+        obytes.assign(wrapped.begin(), wrapped.end());
+        if (scalar_out >= 1) oscal[0] = cls_id;
       } else if (cls == "AppleKeyStore" && selector == 11) {
-        // aks_unwrap_key(wrapped, class, handle) -> key
-        uint32_t env[2] = {};
-        if (inband.size() >= 8) memcpy(env, inband.data(), 8);
-        uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
-        if (inband.size() <= 8 || env[0] != kWrappedKeyMagic || env[1] != cls_wanted ||
-            inband_out < inband.size() - 8) {
-          out.ret = kIOReturnBadArgument;  // not a key wrapped here, or for another class
-          return true;
-        }
-        inband_out = static_cast<uint32_t>(inband.size() - 8);
-        obytes.assign(inband.begin() + 8, inband.end());
+        // aks_unwrap_key(handle, class; inband=wrapped) -> key
+        const int32_t handle = !scalars.empty() ? static_cast<int32_t>(scalars[0]) : 0;
+        const uint32_t cls_wanted = scalars.size() > 1 ? static_cast<uint32_t>(scalars[1]) : 0;
+        std::vector<uint8_t> plain;
+        const int32_t r = aks::unwrap_key(handle, cls_wanted,
+                                          reinterpret_cast<const uint8_t*>(inband.data()),
+                                          inband.size(), plain);
+        if (r) { out.ret = r; return true; }
+        if (inband_out < plain.size()) { out.ret = kIOReturnNoSpace; return true; }
+        inband_out = static_cast<uint32_t>(plain.size());
+        obytes.assign(plain.begin(), plain.end());
+        aks::crypto::secure_zero(plain.data(), plain.size());
       } else if (cls == "AppleKeyStore" && (selector == 17 || selector == 35)) {
         // selector 35 (aks_get_extended_device_state) is read by SpringBoard's MobileKeyBag
         // (-[SBFMobileKeyBag _queue_aksDeviceState]) with the same parser as 17; zeros parse as
@@ -4269,8 +5287,25 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       } else if (conforms(g_nodes[cn.node], "IOHIDEventService")) {
         // IOHIDEventServiceUserClient: 0 open(options), 1 close, 2 copyEvent(type, options;
         // the matching event) -> the event. Only the telephony device answers copyEvent,
-        // with the ring/silent switch's position; nothing takes element values.
-        if (selector == 2) {
+        // with the ring/silent switch's position. 3 sets an element (page, usage, value).
+        int slot = g_nodes[cn.node].keyboard;
+        if (selector == 3 && slot >= 0 && scalars.size() == 3 && scalars[0] == 8 && scalars[1] >= 1 && scalars[1] <= 3) {
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          if (current_input(g_nodes[cn.node], cn.generation)) {
+            uint32_t bit = 1u << (scalars[1] - 1);
+            auto& k = g_keyboards[slot];
+            k.leds = scalars[2] ? k.leds | bit : k.leds & ~bit;
+            hostlink::keyboard_leds(slot, k.source, k.leds);
+          }
+        } else if (selector == 3 && g_nodes[cn.node].gamepad >= 0 && scalars.size() == 3 &&
+            scalars[0] == 8 && scalars[1] >= 0x4f && scalars[1] <= 0x52) {
+          // A late command from a terminated client must not identify its replacement.
+          std::lock_guard<std::mutex> hold(g_hid_lock);
+          if (current_input(g_nodes[cn.node], cn.generation)) {
+            uint32_t bit = 1u << (scalars[1] - 0x4f);
+            hostlink::player_light(g_nodes[cn.node].gamepad, bit, scalars[2] ? bit : 0);
+          }
+        } else if (selector == 2) {
           const auto& n = g_nodes[cn.node].props;
           const Value* page = n.get("PrimaryUsagePage");
           const Value* usage = n.get("PrimaryUsage");

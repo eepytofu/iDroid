@@ -17,6 +17,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -125,10 +126,11 @@ static bool g_swap_blocked = false;
 static bool g_swap_release = false;
 
 namespace gpu {
-bool available = false, excluded = false;
+bool available = false, excluded = false, hosted = false;
 bool present() { return available; }
+bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
-bool kept_from_here() { return false; }
+bool kept_from_here() { return excluded; }
 int32_t open(uint32_t) { return 0; }
 void close(uint32_t) {}
 // Echo the first and last scalar and a short, unaligned structure. Deliberately
@@ -180,6 +182,13 @@ static struct {
 namespace hostlink {
 int g_refresh_hz = 60;
 static InputSink deliver_input;
+DeviceInfo boot_keyboards[kKeyboards], boot_mice[kMice], boot_gamepads[kGamepads];
+void keyboard_leds(unsigned, int, uint32_t) {}
+void gamepad_owner(unsigned, int, uint32_t) {}
+void gamepad_color(unsigned, uint32_t) {}
+void gamepad_motion(unsigned, bool) {}
+void gamepad_motor(unsigned, uint32_t) {}
+void player_light(unsigned, uint32_t, uint32_t) {}
 void start() {}
 void set_input_sink(InputSink sink) { deliver_input = sink; }
 void power(bool) {}
@@ -315,12 +324,17 @@ uint64_t trap(uint32_t, const uint64_t*) { return 0; }
 }  // namespace iosurface
 
 namespace scaler {
-int32_t method(uint32_t, const std::string&) { return 0; }
+static int transfers;
+int32_t method(uint32_t, const std::string&) { ++transfers; return 0; }
 bool knows(const iosurface::Props&) { return false; }
 void copy(const iosurface::Props&, const uint8_t*, Rect, const iosurface::Props&, uint8_t*, Box, uint32_t, bool) {}
 }  // namespace scaler
 
 namespace ipc {
+uint64_t io_interest_create(uint32_t, uint64_t) { abort(); }
+uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
+bool io_interest_alive(uint64_t) { abort(); }
+bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   if (name >= 0x3000 && name < 0x3100) {
     if (data) *data = gpu::kEventPortTag | (name - 0x3000);
@@ -333,7 +347,11 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return mig::Kobj::kNone;
 }
 uint32_t kobject_port(mig::Kobj, uint64_t data) { return 0x4000 + static_cast<uint32_t>(data); }
-uint32_t io_object_port(uint32_t node) { return 0x4000 + node; }
+thread_local uint64_t g_last_io_object;  // a port name keeps no generation: what it was made for
+uint32_t io_object_port(uint64_t node) {
+  g_last_io_object = node;
+  return 0x4000 + node;
+}
 uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t) { return 0; }
 }  // namespace ipc
 
@@ -530,10 +548,175 @@ static uint32_t* open_hid_queue(uint64_t node, uint64_t& conn) {
   return reinterpret_cast<uint32_t*>(addr);
 }
 
+static void test_trackpad_scroll(const uint32_t* pointer) {
+  using Input = hostlink::Input;
+  uint64_t now = 3'000'000'000;
+  auto contact = [&](uint32_t finger, uint32_t phase, float x = .5f, float y = .5f, bool same_sample = false) {
+    if (!same_sample) now += 8'000'000;
+    hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = finger, .b = phase,
+                             .x = x, .y = y, .time_ns = now});
+  };
+  uint32_t offset = pointer[2];
+  // The queue carries a size word, a 28-byte header and a 28-byte scroll report.
+  auto scrolled = [&](int x, int y, double distance = -1.0) {
+    int32_t dx = 0, dy = 0;
+    const uint32_t end = pointer[2];
+    while (offset < end) {
+      const uint32_t* entry = pointer + 3 + offset / 4;
+      offset += 4 + entry[0];
+      if (entry[0] != 56 || entry[9] != 6) return false;
+      dx += static_cast<int32_t>(entry[12]);
+      dy += static_cast<int32_t>(entry[13]);
+    }
+    if (distance >= 0 && std::abs((dx * x + dy * y) * 40.0 / 65536 - distance) > 0.01)
+      return false;
+    return offset == end && (dx > 0) - (dx < 0) == x && (dy > 0) - (dy < 0) == y;
+  };
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .5002f, .5003f);
+  contact(1, 1, .5002f, .5003f);
+  expect("two-finger tap tolerates small motion", pointer[2], offset);
+  contact(0, 2);
+  contact(1, 2);
+  const uint32_t* button = pointer + 3 + offset / 4;
+  expect("two-finger tap is still a secondary click", button[1 + (28 + 40) / 4], 2);
+  offset = pointer[2];
+
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f);
+  expect("the first contact alone does not emit half a scroll", pointer[2], offset);
+  contact(1, 1, .55f, .5f, true);
+  expect("horizontal scroll tracks both fingers at the Mac wheel scale",
+         scrolled(-1, 0, identity::get().panel_width * .05), 1);
+  contact(1, 1, .55f, .45f);
+  contact(0, 1, .55f, .5f, true);
+  expect("scroll follows the centroid when only the second finger moves",
+         scrolled(0, 1, identity::get().panel_height * .025), 1);
+  contact(1, 2);
+  contact(0, 1, .65f, .4f);
+  contact(0, 2);
+  expect("lifting one finger ends scrolling without a click", pointer[2], offset);
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(1, 3);
+  contact(0, 2);
+  expect("a cancelled contact suppresses the right click", pointer[2], offset);
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 0, .b = 1, .x = .5f, .y = .45f});
+  expect("an untimestamped contact scrolls on arrival", scrolled(0, 1), 1);
+  hostlink::deliver_input({.kind = Input::kTrackpad, .source = 2, .a = 1, .b = 1, .x = .5f, .y = .55f});
+  expect("a later untimestamped movement cannot cancel the first", scrolled(0, -1), 1);
+  contact(0, 2);
+  contact(1, 2);
+  offset = pointer[2];
+  for (float step : {3.f, 16.f}) {
+    contact(0, 0);
+    contact(1, 0);
+    for (int i = 1; i <= 5; ++i) {
+      float dx = i * step / identity::get().panel_width;
+      contact(1, 1, .5f + dx);
+      contact(0, 1, .5f - dx, .5f, true);
+    }
+    contact(0, 2);
+    contact(1, 2);
+    expect("a pinch neither scrolls nor right-clicks", pointer[2], offset);
+    offset = pointer[2];
+  }
+  iokit::g_touch_rotate = 90;
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .53f, .54f);
+  contact(1, 1, .53f, .54f, true);
+  contact(0, 2);
+  contact(1, 2);
+  expect("diagonal scrolling follows display rotation", scrolled(1, -1), 1);
+  iokit::g_touch_rotate = 0;
+
+  // A two-finger gesture often follows a tap to focus the document. The
+  // contacts arrive separately; do not inject a second primary click.
+  auto masks = [&](std::initializer_list<uint32_t> expected) {
+    const uint32_t end = pointer[2];
+    uint32_t at = offset;
+    offset = end;
+    for (auto mask : expected) {
+      if (at + 4 + 28 + 48 > end) return false;
+      const uint32_t* entry = pointer + 3 + at / 4;
+      if (entry[9] != 17 || entry[1 + (28 + 40) / 4] != mask) return false;
+      at += 4 + entry[0];
+    }
+    return at == end;
+  };
+  auto tap = [&] { contact(0, 0); contact(0, 2); };
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 1, .5002f);
+  contact(1, 0);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a secondary tap just after focus never presses the primary button", masks({2, 0}), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .5f, .45f);
+  contact(1, 2);
+  contact(0, 2);
+  expect("scrolling immediately after a tap does not double-click", scrolled(0, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(1, 0);
+  contact(0, 1, .55f, .45f);
+  contact(1, 1, .55f, .45f, true);
+  contact(1, 2);
+  contact(0, 2);
+  expect("a diagonal scroll after focus emits just one wheel report",
+         pointer[2] == offset + 60 && scrolled(-1, 1), 1);
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 3);
+  expect("cancelling a second tap does not click", masks({}), 1);
+  tap();
+  tap();
+  expect("a deliberate double tap still clicks twice", masks({1, 0, 1, 0}), 1);
+  now += 400'000'000;
+  tap();
+  offset = pointer[2];
+  contact(0, 0);
+  contact(0, 1, .5002f);
+  contact(0, 1, .55f);
+  contact(0, 2, .55f);
+  expect("tap-and-drag presses before motion and releases on lift", masks({1, 1, 0}), 1);
+  contact(0, 0);
+  now += 400'000'000;
+  contact(0, 1, .55f);
+  contact(0, 3, .55f);
+  expect("a cancelled long-press drag releases the primary button", masks({1, 1, 0}), 1);
+
+  // Android reports back and forward alongside the three ordinary buttons.
+  // A mouse disconnect must not release another connection's primary drag.
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 3, .a = 1});
+  offset = pointer[2];
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 8 | 16 | 32});
+  const uint32_t* side = pointer + 3 + offset / 4;
+  expect("both side buttons have HID children", side[1 + 24 / 4], 3);  // header event_count
+  hostlink::deliver_input({.kind = Input::kPointer, .source = 4, .a = 16});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 4});
+  hostlink::deliver_input({.kind = Input::kDisconnected, .source = 3});
+  expect("side buttons preserve a drag, ignore unknown bits and release on unplug", masks({25, 17, 1, 0}), 1);
+}
+
 static void test_touch_startup() {
   using Input = hostlink::Input;
   uint64_t pointer_conn, touch_conn;
-  const auto* pointer = open_hid_queue(2, pointer_conn);
+  const auto* pointer = open_hid_queue(4, pointer_conn);
   if (!pointer || !hostlink::deliver_input || hid_request(2818, mig::Kobj::kIoConnect, pointer_conn).ret) {
     expect("open and arm pointer queue", 0, 1);
     return;
@@ -569,7 +752,7 @@ static void test_touch_startup() {
   // Keep the taps a second apart so the second cannot start a tap-and-drag.
   send(Input::kTouch, 1, 1, 0);  // touchscreen exists but isn't open yet
   expect("explicit trackpad tap works before touchscreen opens", tap_trackpad(1'000'000'000), 1);
-  const auto* touch = open_hid_queue(3, touch_conn);
+  const auto* touch = open_hid_queue(5, touch_conn);
   if (!touch) {
     expect("open touchscreen queue", 0, 1);
     return;
@@ -587,6 +770,7 @@ static void test_touch_startup() {
   send(Input::kTouch, 1, 0, 2);
   expect("ready touchscreen receives both down and up", touch_down_tail != 0 && touch[2] > touch_down_tail, 1);
   expect("ready direct touch does not move the trackpad queue", pointer[2], pointer_tail);
+  test_trackpad_scroll(pointer);
 
   const uint32_t saved = g_log_mask;
   for (bool trace : {false, true}) {
@@ -646,6 +830,50 @@ static mig::ReplySpec call_method(uint64_t conn, uint32_t selector, const std::v
   mig::ReplySpec out;
   if (!iokit::serve(mig::Kobj::kIoConnect, rq, out)) out.ret = 0x7fffffff;
   return out;
+}
+
+static void test_scaler_host_fallbacks() {
+  constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr uint32_t event = 0x3001;
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>AppleM2ScalerCSCDriver</string></dict>");
+  const auto node = ask_port(2873, mig::Kobj::kIoObject, 0, match);
+  const auto driver = node == ~0ull ? ~0ull : ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, 0));
+  expect("open CPU scaler fallback fixture", driver != ~0ull, 1);
+  if (driver == ~0ull) return;
+  auto call = [&](uint64_t scalar, const std::string& bytes, size_t count = 1) {
+    std::vector<uint64_t> scalars(count, 0);
+    if (!scalars.empty()) scalars.back() = scalar;
+    return call_method(driver, 1, scalars, bytes.data(), bytes.size(), 0).ret;
+  };
+  const int before = scaler::transfers;
+  std::string transfer(0x1b0, 0);
+  strcpy(g_exe_path, "/usr/libexec/backboardd");
+  expect("CPU-only backboardd", call(0, transfer), 0);
+  gpu::available = true;
+  expect("record-only backboardd stays on CPU", call(0, transfer), 0);
+  expect("record-only still rejects shared events", call(event, transfer), unsupported);
+  gpu::hosted = true;
+  expect("live Metal backboardd falls back", call(0, transfer), unsupported);
+  gpu::hosted = false;
+  expect("exited host allows event-free CPU transfer", call(0, transfer), 0);
+  expect("exited host still rejects shared events", call(event, transfer), unsupported);
+  expect("unsupported extended transfer", call(0, transfer + "more"), unsupported);
+  expect("event in final scalar slot", call(event, transfer, 16), unsupported);
+  expect("oversized scalar list rejected", call(0, transfer, 17), unsupported);
+  gpu::hosted = true;
+  gpu::excluded = true;
+  expect("excluded backboardd stays on CPU", call(0, transfer), 0);
+  gpu::excluded = false;
+  strcpy(g_exe_path, "/usr/libexec/backboardd-helper");
+  expect("only exact basename matches", call(0x4001, transfer), 0);
+  expect("scalar GPU event", call(event, transfer), unsupported);
+  memcpy(transfer.data() + 0x1ac, &event, 4);
+  expect("last in-band GPU event", call(0, transfer), unsupported);
+  expect("only supported requests reached CPU scaler", scaler::transfers - before, 5);
+  gpu::hosted = false;
+  gpu::available = false;
+  g_exe_path[0] = 0;
 }
 
 static void* alloc_guest_ool(size_t size) {
@@ -898,6 +1126,12 @@ static void test_aks_ref_key_dispatch() {
   constexpr int32_t kBadArg = static_cast<int32_t>(0xe00002c2);
   constexpr int32_t kNoSpace = static_cast<int32_t>(0xe00002db);
   constexpr int32_t kUnsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr int32_t kNotFound = static_cast<int32_t>(0xe00002f0);
+  static constexpr uint8_t kAksTestKey[aks::kMasterKeySize] = {
+      0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30,
+      0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x3f, 0x40,
+  };
+  aks::set_master_key_for_test(kAksTestKey);
 
   std::string match, type;
   putCStr(match, "<dict><key>IOProviderClass</key><string>AppleKeyStore</string></dict>");
@@ -1057,6 +1291,18 @@ static void test_aks_ref_key_dispatch() {
                logged.find("AppleKeyStore type 0 selector 11") != std::string::npos &&
                logged.find("AppleKeyStore type 0 selector 43") != std::string::npos,
            1);
+    expect("AKS selector 10 wraps 16B key to 24B ciphertext without leaking plaintext",
+           unwrap_in.size() == 24 &&
+               memmem(unwrap_in.data(), unwrap_in.size(), wrap_secret, sizeof wrap_secret) == nullptr,
+           1);
+    expect("AKS selector 11 rejects mismatched keybag handle",
+           call_method(aks_conn, 11, {1, 10}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret, kBadArg);
+    expect("AKS selector 10 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 10, {0, aks::kKeyClassAkpu, 0}, wrap_secret, sizeof wrap_secret, 128, 1).ret,
+           kNotFound);
+    expect("AKS selector 11 rejects kKeyClassAkpu with kIOReturnNotFound",
+           call_method(aks_conn, 11, {0, aks::kKeyClassAkpu}, unwrap_in.data(), unwrap_in.size(), 128, 0).ret,
+           kNotFound);
   }
 
   // Unknown AKS selector 43 op and non-symmetric key type return kIOReturnUnsupported
@@ -1167,6 +1413,69 @@ static void* use_services(void* arg) {
     if (ask_port(2817, mig::Kobj::kIoConnect, conn) != node) ++g_wrong_connection;  // io_connect_get_service
   }
   return nullptr;
+}
+
+// Two mice that keep replacing each other in slot 1 while another thread looks one of them up by
+// its name: each lookup must answer with that mouse's own attachment, never with the one that
+// replaced it after its properties matched. One replacement moves the generation by one, so
+// "Mouse A" only ever has generations of one parity. The replacements start once the lookups
+// have. After each arrival of mouse A they wait for a lookup to find it and for the next one to
+// begin, then replace it a little later each round, so the replacements land all along that
+// lookup's scan. Each wait is bounded, and the rounds go on until the lookups have found mouse A
+// often enough (or a bound is reached), whatever the threads' scheduling.
+static constexpr int kMaxReplacements = 40000, kWantFound = 1000;
+static const hostlink::DeviceInfo kMouseA{123, 458, 1, "6f0d4c2e-9a51-4b7e-8c3d-1e2f3a4b5c6d", "Mouse A"};
+static const hostlink::DeviceInfo kMouseB{123, 459, 1, "0a9b8c7d-6e5f-4a3b-9c2d-1e0f9a8b7c6d", "Mouse B"};
+static std::atomic<bool> g_looking{false}, g_replacing{false};
+static std::atomic<int> g_found_a{0}, g_lookups{0};
+static void* replace_mice(void*) {
+  using Clock = std::chrono::steady_clock;
+  auto wait = [](std::atomic<int>& counter, int seen, std::chrono::microseconds bound) {
+    const auto until = Clock::now() + bound;
+    while (counter == seen && Clock::now() < until) {}
+  };
+  while (!g_looking) {}
+  for (int i = 0; i < kMaxReplacements && g_found_a < kWantFound; ++i) {
+    const bool a = i & 1;
+    hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1,
+                             .device = a ? &kMouseA : &kMouseB, .source = 3});
+    if (!a) continue;
+    wait(g_found_a, g_found_a.load(), std::chrono::milliseconds(2));
+    wait(g_lookups, g_lookups.load(), std::chrono::milliseconds(2));
+    const auto until = Clock::now() + std::chrono::microseconds((i / 2) % 64 * 4);
+    while (Clock::now() < until) {}
+  }
+  g_replacing = false;
+  return nullptr;
+}
+
+static void test_match_during_replacement() {
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &kMouseA, .source = 3});
+  std::string filter;
+  putCStr(filter, "<dict><key>Product</key><string>Mouse A</string></dict>");
+  expect("find mouse A", ask_port(2873, mig::Kobj::kIoMain, 0, filter) != ~0ull, 1);
+  const uint64_t first = ipc::g_last_io_object >> 32;
+  // Mouse B is in before the lookups start: each lookup that finds mouse A found one the
+  // replacing thread brought back, so none can count without a replacement.
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &kMouseB, .source = 3});
+  expect("mouse A gone before the replacements", ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull, 1);
+  g_replacing = true;
+  pthread_t t;
+  if (pthread_create(&t, nullptr, replace_mice, nullptr)) {
+    expect("start the replacing thread", 0, 1);
+    return;
+  }
+  int wrong = 0;
+  g_looking = true;
+  while (g_replacing) {
+    ++g_lookups;
+    if (ask_port(2873, mig::Kobj::kIoMain, 0, filter) == ~0ull) continue;  // mouse B is in
+    ++g_found_a;
+    if (((ipc::g_last_io_object >> 32) - first) & 1) ++wrong;
+  }
+  pthread_join(t, nullptr);
+  expect("lookups during replacement found mouse A", g_found_a >= kWantFound, 1);
+  expect("lookups during replacement name mouse A's own attachment", wrong, 0);
 }
 
 static void test_swap() {
@@ -1353,12 +1662,27 @@ int main() {
       {"props", Val::dictOf({})},
       {"children", Val::arrOf({})},
   });
+  Val mouse = Val::dictOf({
+      {"name", Val("mouse")}, {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(8)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(1)}, {"PrimaryUsage", Val(2)}, {"Product", Val("Mouse")}})},
+      {"children", Val::arrOf({})},
+  });
+  Val pad = Val::dictOf({
+      {"name", Val("gamepad")}, {"class", Val("IOHIDEventDriver")},
+      {"chain", Val::arrOf({Val("IOHIDEventService"), Val("IOService")})},
+      {"id", Val(9)}, {"planes", Val(1)},
+      {"props", Val::dictOf({{"PrimaryUsagePage", Val(1)}, {"PrimaryUsage", Val(5)}, {"Product", Val("Game Controller")},
+                            {"GameControllerCategory", Val("mfi")}})},
+      {"children", Val::arrOf({})},
+  });
   Val platform = Val::dictOf({
       {"name", Val("D27AP")},
       {"class", Val("AppleARMPE")},
       {"chain", Val::arrOf({Val("AppleARMPE"), Val("IOPlatformExpert"), Val("IOService"),
                             Val("IORegistryEntry"), Val("OSObject")})},
-      {"id", Val(8)},
+      {"id", Val(10)},
       {"planes", Val(1)},
       {"props", Val::dictOf({
           {"IOPlatformSerialNumber", Val("F2LXJ0NN0D27")},
@@ -1372,7 +1696,7 @@ int main() {
       {"name", Val("device-tree")},
       {"class", Val("IOService")},
       {"chain", Val::arrOf({Val("IOService"), Val("IORegistryEntry"), Val("OSObject")})},
-      {"id", Val(9)},
+      {"id", Val(11)},
       {"planes", Val(2)},
       {"props", Val::dictOf({
           {"name", Val::data(std::string("device-tree\0", 12))},
@@ -1402,6 +1726,12 @@ int main() {
       {"name", Val("IOResources")}, {"class", Val("IOResources")}, {"id", Val(12)}, {"planes", Val(1)},
       {"chain", Val::arrOf({Val("IOResources"), Val("IOService")})},
   });
+  Val scaler = Val::dictOf({
+      {"name", Val("AppleM2ScalerCSCDriver")}, {"class", Val("AppleM2ScalerCSCDriver")},
+      {"chain", Val::arrOf({Val("AppleM2ScalerCSCDriver"), Val("IOService")})},
+      {"id", Val(13)}, {"planes", Val(1)}, {"props", Val::dictOf({})},
+      {"children", Val::arrOf({})},
+  });
   Val rootVal = Val::dictOf({
       {"name", Val("Root")},
       {"class", Val("IORegistryEntry")},
@@ -1409,7 +1739,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);
@@ -1444,6 +1774,9 @@ int main() {
 
   shm::init();
   iokit::init();
+  hostlink::boot_mice[1] = {123, 456, 1, "20aa1f43-243d-49c3-8861-2a8b370aed3a", "Composite Keyboard"};
+  hostlink::boot_gamepads[2] = {0x045e, 0x0b13, 1, "805160ff-b9e7-41c3-8c07-a756ad12a678", "Xbox Wireless Controller"};
+  iokit::init_input();
   iokit::init_panel_power();
   path::set_root(root);
 
@@ -1491,6 +1824,35 @@ int main() {
   test_surface_copyout();
 
   std::string payload;
+  // Before a panel connects, only the boot mouse must match, with its own identity.
+  std::string filter;
+  putCStr(filter, "<dict><key>PrimaryUsage</key><integer>2</integer></dict>");
+  expect("empty mouse slot", ask(2844, 2, filter, &payload), 0);
+  expect("absent mouse must not match", u32At(payload, 0), 0);
+  filter.clear();
+  putCStr(filter, "<dict><key>IONameMatch</key><string>mouse1</string></dict>");
+  const uint64_t bootMouse = ask_port(2873, mig::Kobj::kIoMain, 0, filter);
+  expect("find boot mouse", bootMouse != ~0ull, 1);
+  filter.clear();
+  putCStr(filter, "<dict><key>Product</key><string>Composite Keyboard</string></dict>");
+  expect("boot mouse identity", ask(2844, bootMouse, filter, &payload), 0);
+  expect("advertise boot mouse before panel", u32At(payload, 0), 1);
+  filter.clear();
+  putCStr(filter, "<dict><key>PrimaryUsage</key><integer>5</integer></dict>");
+  expect("empty controller slot", ask(2844, 3, filter, &payload), 0);
+  expect("absent controller must not match", u32At(payload, 0), 0);
+  filter.clear();
+  putCStr(filter, "<dict><key>IONameMatch</key><string>gamepad2</string>"
+                  "<key>GameControllerCategory</key><string>xbox</string>"
+                  "<key>Product</key><string>Xbox Wireless Controller</string></dict>");
+  mig::Request match{};
+  match.id = 2873;
+  match.data = reinterpret_cast<const uint8_t*>(filter.data());
+  match.data_size = filter.size();
+  mig::ReplySpec result;
+  expect("advertise correct controller profile before panel",
+         iokit::serve(mig::Kobj::kIoObject, match, result) && !result.ret && result.ports.size() == 1 && result.ports[0], 1);
+
   // io_registry_entry_get_property_bytes (2812): a bool is "Yes"/"No", as XNU's
   // is_io_registry_entry_get_property_bytes makes it; a missing property is
   // kIOReturnNoResources; a buffer too small is kIOReturnIPCError, with nothing copied.
@@ -1577,7 +1939,7 @@ int main() {
   iokit::g_panel_width = 0;
   iokit::g_panel_height = 0;
 
-  auto fb_opened = hid_request(2862, mig::Kobj::kIoObject, 4, 0);
+  auto fb_opened = hid_request(2862, mig::Kobj::kIoObject, 6, 0);
   uint64_t fb_conn = 0;
   expect("open IOMobileFramebufferShim",
          (!fb_opened.ret && fb_opened.ports.size() == 1 &&
@@ -1956,6 +2318,13 @@ int main() {
     return ret;
   };
   std::string recOol;
+  // A recursive lookup must still honor the starting service's attachment generation.
+  expect("recursive boot mouse identity", askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), 0);
+  const hostlink::DeviceInfo replacement{123, 457, 1, "a291b422-6688-4b50-8ee1-86d1c05f498e", "New mouse"};
+  hostlink::deliver_input({.kind = hostlink::Input::kMouseDevice, .slot = 1, .device = &replacement, .source = 3});
+  expect("old mouse cannot read replacement identity",
+         askRec(bootMouse, "IOService", "PhysicalDeviceUniqueID", &recOol), kIOReturnNotFound);
+  test_match_during_replacement();
   expect("recursive downward IOPlatformSerialNumber",
          askRec(0, "IOService", "IOPlatformSerialNumber", &recOol), 0);
   checkStr("recursive IOPlatformSerialNumber value", recOol, "<string>F2LXJ0NN0D27</string>");
@@ -2003,9 +2372,7 @@ int main() {
             ipc::kobject_of(surf_opened.ports[0], &surf_conn) != mig::Kobj::kNone) ? 0 : 1,
            0);
 
-    auto sendCreate = [&](const Val& dict) {
-      std::string inband("\xd3\x00\x00\x00", 4);
-      encode(dict, true, inband);
+    auto sendSerialized = [&](const std::string& inband) {
       std::string req;
       put32(req, 0);  // selector 0: create
       put32(req, 0);  // 0 input scalars
@@ -2019,6 +2386,11 @@ int main() {
       put64(req, 0);  // ool_addr
       put64(req, 0);  // ool_out
       return ask(2865, static_cast<uint32_t>(surf_conn), req, nullptr, mig::Kobj::kIoConnect);
+    };
+    auto sendCreate = [&](const Val& dict) {
+      std::string inband("\xd3\x00\x00\x00", 4);
+      encode(dict, true, inband);
+      return sendSerialized(inband);
     };
 
     iosurface::g_surface_create_calls = 0;
@@ -2218,8 +2590,23 @@ int main() {
     }
     expect("surface_props rejects negative/out-of-range extended pixel counts",
            all_bad_rejected && iosurface::g_surface_create_calls == calls_before ? 1 : 0, 1);
+
+    auto xml = [](const char* margin) {
+      return std::string("<dict><key>IOSurfaceWidth</key><real>64.0</real>"
+                         "<key>IOSurfacePlaneInfo</key><array><dict>"
+                         "<key>IOSurfacePlaneExtendedPixelsOnLeft</key>") + margin +
+             "</dict></array></dict>";
+    };
+    expect("XML real dimensions and margins parse like binary doubles",
+           !sendSerialized(xml("<real> 4.0 </real>")) && iosurface::g_last_surface_props.width == 64 &&
+               iosurface::g_last_surface_props.planes[0].ext_left == 4, 1);
+    expect("XML negative margin rejected", sendSerialized(xml("<real>-0.5</real>")), kIOReturnBadArgument);
+    expect("XML malformed real rejected", sendSerialized(xml("<real>4px</real>")), kIOReturnBadArgument);
+    expect("XML numeric string stays a string",
+           !sendSerialized(xml("<string>4.0</string>")) && !iosurface::g_last_surface_props.planes[0].ext_left, 1);
   }
 
+  test_scaler_host_fallbacks();
   test_package_service(root);
 
   std::string rm = std::string("rm -rf ") + root;

@@ -204,9 +204,78 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   right edge is Android's for this, so an iOS app's own swipe from that edge (Safari's
   forward) does not reach it.
   macOS uses native touchscreen input by default, including app-supported multi-finger
-  gestures. **Settings → Navigation and input → macOS touch input** can switch to **Trackpad** without rebooting.
+  gestures. Choose a mode under **Settings → Navigation and input → macOS touch input**
+  or hold the pointer button on the key bar. **Touch as mouse** positions the cursor
+  at the finger. Tap to click, drag with one finger, tap with two to right-click, or
+  slide both to scroll. This mode works with apps that wait for mouse events, such
+  as the zoom button's window menu on 26B131. A short press on the pointer button
+  switches between **Trackpad** and the last direct mode without rebooting.
   When macOS is shown on an external display, the device running the app acts as a trackpad
   regardless of this setting.
+- **Mac menus (`MacMenuBar.java`).** In either direct mode tap a menu title, then tap
+  an item. In full screen, tap the top edge once to reveal the menu bar first. The Aqua
+  agent checks the on-screen menu bar bounds on demand. Only a short tap on a visible
+  bar sends a pointer click. A hidden edge receives a hover, and drags, multi-touch
+  and touches without an agent reply follow the selected input mode.
+- **Mac text input (`MacControls.java`, `guest/panel/mac-input.c`).** After login, tap **文**
+  on the Mac key bar to compose text with Android's keyboard. The Aqua agent selects the
+  built-in Unicode Hex Input layout while the panel holds a local socket open. The panel
+  sends committed text over the normal HID link with one Option chord per printable
+  character in the Basic Multilingual Plane. Tabs and line breaks use the actual
+  Tab and Return keys. Terminal can lose supplementary characters such as many
+  emoji. If a commit includes one, the panel rejects the entire commit before
+  sending any keys and suggests using **Clipboard** instead.
+  The clipboard is left alone. Up to 256 characters can be queued at a time.
+  With a modifier down the panel only accepts one mapped ASCII key as a shortcut.
+  Release modifiers before committing composed text.
+  Closing the keyboard restores the previous layout. A manual layout change or loss of
+  focus cancels pending text. The regular keyboard remains available without the agent.
+- **Mac shortcuts.** Tap **⌘** to show editing actions such as Select All, Copy, Undo
+  and Save. **Full Screen** sends **⌃⌘F** to enter or leave full screen in supported apps.
+  These use the foreground Mac app's keyboard shortcuts and its own clipboard.
+  **⇧**, **⌃**, **⌥** and **⌘** stay down for one key. For example, tap **⇧** then
+  **←** to select the previous character. Tap a modifier again to cancel it.
+- **Mac clipboard.** Tap **Clipboard** on the Mac key bar and choose the direction to
+  copy plain text once (up to 65,534 UTF-8 bytes). Paste in the destination app as usual.
+  Each action uses a separate connection to the Aqua agent. Nothing watches the
+  clipboard in the background.
+- **External HID queues.** Keyboards, mice and controllers buffer input during discovery
+  and while the event reader is behind. A delayed reader can receive a final release
+  without another physical input. Under sustained overload, intermediate events can be
+  combined to preserve final key and controller states and net mouse travel.
+  Each service has one event queue owner. Matching iterators retain the generation
+  of each device so a delayed termination still identifies the departing device.
+  Detaching discards undelivered input and releases controls already sent to the reader.
+- **External keyboards.** Only connected keyboards publish HID services. The panel sends
+  all eight slots on connection, including empty slots for devices unplugged during boot.
+  On removal, held keys are released on the old queue before the service terminates.
+  Keyboard Power events let iOS switch between physical and software input.
+- **External mice.** A mouse source on a composite Android device is independent of its
+  keyboard or controller. A typing keyboard's mouse interface activates on its first
+  non-empty pointer report; movement, clicks and wheel events are buffered while the
+  service opens. The phone reserves eight HID service slots. At boot and on each
+  panel connection the host supplies its inventory; `backboardd` receives IOKit matching and
+  termination notifications as devices come and go. Mouse reports carry timestamped relative
+  motion, an eight-button mask and both scroll axes. The registry advertises the five
+  standard Android button positions, extra positions as observed, and wheel axes
+  reported by the device. The panel never turns mouse input
+  into touches; iOS handles the pointer and clicks.
+- **Controllers.** Up to four independent HID services appear and disappear as controllers
+  connect and disconnect. Each has its own event queue. Sticks, triggers and game buttons
+  arrive as extended gamepad events; system buttons are consumer keys on that service.
+  Controller motion arrives as a vendor collection with accelerometer or gyro children,
+  separate from the phone sensors. On pads with a touch surface or paddles the extended
+  report also carries a full GameController element vector, so moving a finger preserves
+  held buttons. The panel owning the slot receives player lights, RGB, motion control
+  and motor commands. Switch player assignments stay virtual because even closing
+  a light session can stall Android input globally. The panel sends bounded motor
+  effects and renews held levels. On focus regain the panel restores the latest
+  sustained levels for that connection and discards transient pulses.
+  Android battery readings, when available, appear as `BatteryLevel`
+  percentages in the registry. Paired Joy-Cons share a slot and use the lower known
+  battery reading; each half keeps its own inputs and vibration channels.
+  Stick and trigger travel use the joystick collection's axis ranges and dead zones.
+  On combined devices, ambiguous keyboard arrows and Record stay with the typing keyboard.
 - **Motion sensors (`MotionSensors.java`).** Android's accelerometer, gyroscope and
   magnetometer, each turned on while iOS wants it (CMMotionManager's updates, through the
   sensors' HID services in `backboardd`) at the rate it asks for; samples go over the panel
@@ -217,6 +286,10 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   held (from gravity, sent when it changes), from which `locationd` tells `backboardd` how
   to turn the screen. `locationd` is enabled again for this (on a phone only: a watch's
   registry has no motion services).
+- **Mac files (`IosFiles.java`).** Android's Files app and system file picker list **Mac Downloads**
+  for an installed Mac. Open or save files there to work with the same files as Finder's
+  **Downloads** folder, even when the Mac is off. Refresh or reopen a folder after changes
+  on the other side. Nothing is copied automatically to Android's public Downloads folder.
 - **Location (`LocationLink.java`).** While iDroid is in front on an iPhone or iPad, Android's
   fused (or GPS and network) provider's fixes go over the battery link, each with the time
   Android made it. `ikernel` keeps the latest in the shared arena and serves it as

@@ -445,6 +445,24 @@ int main() {
     cp::free_parsed_sig(&side_sig);
   }
 
+  // 8. Direct parse_cdhash_at() matches parse_macho_signature() and rejects corrupt/short blobs.
+  {
+    auto cd = build_codedir(0x20400, 2, "cdhash.match", true, "TEAM123456", true);
+    auto sb = build_superblob({{0, cd}});
+    auto img = build_thin_macho(sb);
+    int fd = make_memfd(img);
+    cp::ParsedSig sig{};
+    uint8_t fast_cdhash[20]{};
+    const bool parsed_full = fd >= 0 && cp::parse_macho_signature(fd, &sig) && sig.has_cdhash;
+    const bool parsed_fast = fd >= 0 && cp::parse_cdhash_at(fd, 256, static_cast<uint32_t>(sb.size()), fast_cdhash);
+    check(parsed_full && parsed_fast && memcmp(sig.cdhash, fast_cdhash, 20) == 0,
+          "parse_cdhash_at matches parse_macho_signature SHA-256 cdhash");
+    check(!cp::parse_cdhash_at(fd, 256, 8, fast_cdhash), "parse_cdhash_at rejects short sig_size");
+    check(!cp::parse_cdhash_at(fd, 0, 64, fast_cdhash), "parse_cdhash_at rejects non-superblob offset");
+    if (fd >= 0) close(fd);
+    cp::free_parsed_sig(&sig);
+  }
+
   printf("codesigntest: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }

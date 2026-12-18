@@ -33,6 +33,8 @@ import zlib
 FRAME, POWER, TOUCH, KEY = 0x42464449, 0x57504449, 0x43544449, 0x594B4449
 WHEEL = 0x52434449
 SENSOR_RATE = 0x52534449
+KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR = 0x4C4B4449, 0x4C474449, 0x56474449
+GAMEPAD_COLOR, GAMEPAD_ENABLE = 0x43474449, 0x45474449
 AUDIO = 0x55414449
 
 
@@ -47,10 +49,9 @@ def recv_exact(s, n):
 
 
 def read_message(s):
-    """('frame', (w, h, seq, rgba)) or ('power', on). Motion sensor rates (this has no
-    sensors to send samples of) are passed over."""
+    """Read frames and power, skipping peripheral requests this viewer cannot serve."""
     magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
-    while magic == SENSOR_RATE:
+    while magic in (SENSOR_RATE, KEYBOARD_LEDS, GAMEPAD_LIGHTS, GAMEPAD_MOTOR, GAMEPAD_COLOR, GAMEPAD_ENABLE):
         magic, a, b, c = struct.unpack("<4I", recv_exact(s, 16))
     if magic == POWER:
         return "power", bool(a)

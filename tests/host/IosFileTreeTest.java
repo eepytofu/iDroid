@@ -193,6 +193,24 @@ public final class IosFileTreeTest {
                 label + ": moving cached component outside and symlinking back must be rejected");
     }
 
+    private static void testMacDownloads(Path tmp) throws Exception {
+        Path home = tmp.resolve("mac");
+        Path root = home.resolve("root");
+        Path downloads = root.resolve("Users/darwin/Downloads");
+        check(IosFileTree.macDownloads(tmp.toFile(), home.toFile()) == null, "missing Downloads");
+        Files.createDirectories(downloads);
+        check(downloads.toFile().equals(IosFileTree.macDownloads(tmp.toFile(), home.toFile())), "Mac Downloads");
+        Files.delete(downloads);
+        check(IosFileTree.macDownloads(tmp.toFile(), home.toFile()) == null, "removed Downloads");
+        Files.createSymbolicLink(downloads, root);
+        check(IosFileTree.macDownloads(tmp.toFile(), home.toFile()) == null, "redirected Downloads");
+        Files.delete(downloads);
+        Files.delete(downloads.getParent());
+        Files.createDirectories(root.resolve("private/Downloads"));
+        Files.createSymbolicLink(downloads.getParent(), root.resolve("private"));
+        check(IosFileTree.macDownloads(tmp.toFile(), home.toFile()) == null, "redirected home");
+    }
+
     private static void testLocalStorage() throws Exception {
         Path tmp = Files.createTempDirectory("ios-local-storage-test");
         try {
@@ -356,6 +374,13 @@ public final class IosFileTreeTest {
             Files.createSymbolicLink(root.resolve("escape-root"), outsideSecret);
             Files.createSymbolicLink(root.resolve("inside-link"), root.resolve("notes.txt"));
 
+            for (String alias : new String[]{".", "/", "notes/..", "sub/../.", "dir//name"}) {
+                try {
+                    IosFileTree.inside(root.toFile(), alias, "mac.downloads:" + alias);
+                    throw new AssertionError("accepted alias " + alias);
+                } catch (FileNotFoundException expected) { }
+            }
+
             Set<String> rootNames = names(IosFileTree.listChildren(root.toFile(), "", "phone.files:"));
             check(!rootNames.contains(".Trash"), ".Trash hidden at root");
             check(!rootNames.contains(".Trashes"), ".Trashes hidden at root");
@@ -423,6 +448,7 @@ public final class IosFileTreeTest {
             check("do-not-delete".equals(readText(outsideSecret)), "outside symlink target untouched");
 
             testLocalStorage();
+            testMacDownloads(tmp);
 
             System.out.println("IosFileTreeTest passed: root bookkeeping, user dotfiles, confinement, folder move, localStorage");
         } finally {

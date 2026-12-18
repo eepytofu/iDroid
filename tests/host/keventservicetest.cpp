@@ -14,6 +14,7 @@
 #include "../../kernel/ipc.h"
 #include "../../kernel/kevent.h"
 #include "../../kernel/log.h"
+#include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
 #include "../../kernel/threads.h"
@@ -93,10 +94,10 @@ void ownership(uint32_t owner, bool overlap, bool expected) {
   static uint64_t id = 10;
   ++id;
   uint64_t state = owner;
-  // Insert the port last so the scan visits it before NOTE_WL_THREAD_REQUEST.
+  // Insert the port first so the FIFO active scan visits it before NOTE_WL_THREAD_REQUEST.
   Event changes[] = {
-      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&state), 0, 0}},
-      {id + 100, -8, 1, 0x400, 0, 0, 0, 0, {}}};
+      {id + 100, -8, 1, 0x400, 0, 0, 0, 0, {}},
+      {id, -17, 1, 0x400, 0, 1, 0, 0, {0, reinterpret_cast<uint64_t>(&state), 0, 0}}};
   Batch result{};
   on_peek = overlap ? interleave : nullptr;
   int n = serve(id, kSelf, changes, 2, result);
@@ -145,8 +146,8 @@ void workq() {
   check(drain(false) == 0 && !on_peek, "arrival while busy");
   check(kevent::workq_pending(false), "rescan after lookup");
   message = true;
-  check(drain(false) == 2 && events[0].id == 52 && events[1].id == 51,
-        "deliver unrelated work and the pending port");
+  check(drain(false) == 2 && events[0].id == 51 && events[1].id == 52,
+        "deliver pending port and unrelated work");
   message = false;
   check(drain(false) == 0, "clear level readiness");
   check(!kevent::workq_pending(false), "queue drained");
@@ -160,11 +161,11 @@ void workq() {
 // A full batch (128) of ports that are found empty delivers nothing; the event behind it,
 // whose wakeup is spent, is still delivered by the same collection.
 void batch() {
-  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
-  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // head-inserted: last scanned
   Event ports[130]{};
   for (unsigned i = 0; i < 130; ++i) ports[i] = {300 + i, -8, 1, 0x400, 0, 0, 0, 0, {}};
   kevent::workq_apply(reinterpret_cast<uint64_t>(ports), 130);
+  Event user{200, -10, 0x11, 0x400, 0, 0x01000000, 0, 0, {}};
+  kevent::workq_apply(reinterpret_cast<uint64_t>(&user), 1);  // tail-inserted: last scanned
   Event events[16]{};
   uint64_t left;
   int n = kevent::workq_collect(0, 0, reinterpret_cast<uint64_t>(events), 0, 0, &left, false, nullptr);
@@ -206,11 +207,10 @@ void rearmed() {
   auto q = kevent::kqueue_create(), observer = kevent::kqueue_create();
   check(!q.err && !observer.err && !socketpair(AF_UNIX, SOCK_STREAM, 0, g_sv), "rearmed setup");
   g_observer = observer.v0;
-  Event64 port{400, -8, 1, 0, 0, 0, {}};  // EVFILT_MACHPORT, EV_ADD: active, found empty
   Event64 level{static_cast<uint64_t>(g_sv[0]), -1, 1, 0, 0, 0, {}};  // EVFILT_READ: scanned first
+  Event64 port{400, -8, 1, 0, 0, 0, {}};  // EVFILT_MACHPORT, EV_ADD: active after level, found empty
   Event64 once{static_cast<uint64_t>(g_sv[0]), -1, 0x11, 0, 0, 0, {}};  // EV_ADD | EV_ONESHOT
   Event64 out{};
-  kevent64(q.v0, &port, nullptr, 0);
   kevent64(q.v0, &level, nullptr, 0);
   // The observer shares the descriptor's epoll registration: once it reports, so is the
   // queue's read watch active.
@@ -218,6 +218,7 @@ void rearmed() {
   check(write(g_sv[1], "x", 1) == 1 && kevent64(g_observer, nullptr, &out, 5) == 1, "read watch active");
   char buf[8];
   check(read(g_sv[0], buf, sizeof buf) == 1, "drained");
+  kevent64(q.v0, &port, nullptr, 0);
   on_peek = [] {
     Event64 again{static_cast<uint64_t>(g_sv[0]), -1, 0x11, 0, 0, 0, {}}, seen{};
     kevent64(g_observer, &again, nullptr, 0);
@@ -255,7 +256,8 @@ namespace proc {
 std::atomic<uint32_t>* events_word() { return nullptr; }  // no process watcher
 bool poll_children() { return false; }
 int32_t self_pid() { return 1; }
-bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*) { return false; }
+void unwatch_exit(ExitWatch*) {}
+bool event_state(int32_t, uint32_t*, uint32_t*, bool*, int32_t*, ExitWatch**) { return false; }
 void post_signal(int32_t, int) {}
 uint32_t signal_posts(int32_t, int) { return 0; }
 void set_signal_watched(bool) {}

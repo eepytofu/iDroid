@@ -1508,6 +1508,15 @@ void unhold(uint32_t id) {
   if (detach(id)) drop_global(id);
 }
 
+bool ram_pixels(uint32_t id, uint64_t base, uint64_t length, uint64_t* at) {
+  Local l;
+  if (!local(id, &l) || !l.in_ram || base < l.addr + kStatePage || length > l.len ||
+      base - l.addr > l.len - length)
+    return false;
+  *at = l.ram_at + (base - l.addr);
+  return true;
+}
+
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
   Local l;
   if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;

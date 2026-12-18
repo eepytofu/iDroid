@@ -197,6 +197,7 @@ jobs:
             app/src/dev/idroid/panel/BundleAssets.java tests/host/BundleAssetsTest.java \
             app/src/dev/idroid/panel/FirmwareRange.java tests/host/FirmwareRangeTest.java \
             app/src/dev/idroid/panel/PanelOutbox.java tests/host/PanelOutboxTest.java \
+            app/src/dev/idroid/panel/PanelOutput.java tests/host/PanelOutputTest.java \
             app/src/dev/idroid/panel/VolumeKeys.java tests/android/VolumeKeysTest.java \
             app/src/dev/idroid/panel/OrientationLockSyncState.java tests/host/OrientationLockSyncTest.java \
             app/src/dev/idroid/panel/IosFileTree.java tests/host/IosFileTreeTest.java \
@@ -216,8 +217,9 @@ jobs:
           for cls in SileoBootstrapTest PhoneDisplayTest PosterCacheTest MacDesktopTest ScrollPacingTest MacKeyMapTest \
                      ExternalTrackpadTest AvcProtocolTest TorchLinkTest FirmwareChunkLogTest \
                      FirmwareConnectionsTest IpaSpaceTest IpaPayloadTest \
-                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest VolumeKeysTest \
-                     OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest AppCrashesTest \
+                     InstallJobsTest MotionAxesTest BundleAssetsTest FirmwareRangeTest PanelOutboxTest PanelOutputTest \
+                     VolumeKeysTest OrientationLockSyncTest IosFileTreeTest SendToAndroidStateTest FirmwareStagingTest \
+                     AppCrashesTest \
                      BootStatsTest GpuCacheKeyTest BootWaitTest CameraYuvTest ExitSummaryTest HapticDetectorTest NetworkReportTest \
                      UpdateSiteTest UpdateFeedTest NetworkSummaryTest MacKeyMapCharTest; do
             java -cp build/host/java-classes "dev.idroid.panel.$cls"

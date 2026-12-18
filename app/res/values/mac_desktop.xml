@@ -1,5 +1,18 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="settings_mac_mouse">Touch as mouse</string>
+    <string name="settings_mac_mouse_detail">In Touch as mouse, tap to click or slide to drag. Tap with two fingers to right-click or slide them to scroll. Hold the pointer button on the key bar to choose a mode.</string>
+    <string name="mac_command_key">Command and Mac shortcuts</string>
+    <string name="mac_shortcut_undo">Undo</string>
+    <string name="mac_shortcut_redo">Redo</string>
+    <string name="mac_shortcut_find">Find</string>
+    <string name="mac_shortcut_save">Save</string>
+    <string name="mac_shortcut_full_screen">Full Screen</string>
+    <string name="mac_unicode_input">Type with the Android input method. Temporarily use Unicode Hex Input on the Mac.</string>
+    <string name="mac_unicode_unavailable">Unicode input is unavailable. Sign in to the Mac and try again.</string>
+    <string name="mac_unicode_modifier">Nothing sent. Release the modifier keys before entering text.</string>
+    <string name="mac_unicode_unsupported">Nothing sent. This text contains unsupported characters. Use Clipboard to copy it to the Mac.</string>
+    <string name="mac_unicode_retry">Text not sent. Wait for typing to finish, then try up to 256 characters at a time.</string>
     <string name="mac_desktop_title">Desktop on a computer</string>
     <string name="mac_desktop_summary_off">Use macOS full-screen on a computer via scrcpy or external display</string>
     <string name="mac_desktop_summary_on">Ready · %1$s</string>

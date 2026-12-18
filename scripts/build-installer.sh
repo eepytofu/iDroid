@@ -64,3 +64,9 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=17.0 -Os -fobjc-ar
   -dynamiclib -install_name /usr/libexec/idroid-sensors.dylib -framework Foundation -framework CoreLocation \
   -framework UIKit -framework CoreMotion guest/panel/Motion.m -o "$O/idroid-sensors.dylib"
 codesign -f -s - "$O/idroid-sensors.dylib"
+
+# User-session input source for the Mac key bar.
+xcrun -sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -Os -Wall \
+  -framework Carbon -framework CoreFoundation -framework ApplicationServices -framework CoreGraphics \
+  guest/panel/mac-input.c -o "$O/idroid-mac-input"
+codesign -f -s - "$O/idroid-mac-input"

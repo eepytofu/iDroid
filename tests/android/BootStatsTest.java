@@ -58,7 +58,7 @@ public class BootStatsTest {
         if (!filtered.equals(java.util.Arrays.asList("--guest-env", "VALUE=--tweaks",
                 "--gpu", "@host", "/bin/example", "--sileo")))
             throw new AssertionError("phone-only flags must not leak to iPad or consume option values");
-        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--pacga-trap"}) {
+        for (String flag : new String[]{"--avc-decoder", "--hevc-decoder", "--vp9-decoder", "--av1-decoder", "--pacga-trap"}) {
             filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
                     flag, "--sileo", "--tweaks", "--gpu", "@host"));
             if (!filtered.equals(java.util.Arrays.asList(flag, "--gpu", "@host")))
@@ -70,7 +70,8 @@ public class BootStatsTest {
             throw new AssertionError("GPU after package flag");
         if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", "--sileo", "--tweaks", "--gpu", "@host")))
             throw new AssertionError("GPU after tweak flag");
-        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder"}) {
+        for (String flag : new String[]{"--no-qos-nice", "--pacga-trap", "--avc-decoder", "--hevc-decoder",
+                "--vp9-decoder", "--av1-decoder"}) {
             if (BootStats.optionWidth(flag) != 1) throw new AssertionError("expected width 1 for " + flag);
             if (!BootStats.requestsGpu(java.util.Arrays.asList("ikernel", flag, "--gpu", "@host")))
                 throw new AssertionError("GPU host after " + flag);

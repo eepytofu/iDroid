@@ -50,7 +50,8 @@
 // preferred order is tried truncated, and a refusal still falls back as below.
 //
 // Guest processes come and go with their threads. Scan at most once every two seconds and
-// retry only when the full set changes, including after a refusal. API 34 can update a live
+// retry on a changed roster or a new reporter outside the accepted set. A refused handoff
+// keeps the old session without retrying that reporter each scan. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
 //
 // Some phones' power HALs have no hint sessions at all. Their service reports a preferred
@@ -498,7 +499,8 @@ class FrameHint {
   // foreground control/ring0 and lane threads, then freshly arrived 0-tick control/ring0 and
   // lane threads, then held idle support/display-reader/driver-event and queue workers, and
   // finally remaining unheld idle threads by role and TID.
-  std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
+  std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified,
+                                 bool promote_self = true) const {
     struct VgpuCandidate {
       int32_t tid;
       VgpuRole role;
@@ -510,7 +512,10 @@ class FrameHint {
     std::vector<int32_t> chosen;
     for (const ClassifiedThread& entry : classified) {
       if (entry.is_self) {
-        chosen.push_back(entry.tid);
+        if (promote_self)
+          chosen.push_back(entry.tid);
+        else
+          fresh_host.push_back(entry.tid);
         continue;
       }
       const bool held = std::binary_search(tids_.begin(), tids_.end(), entry.tid);
@@ -586,8 +591,16 @@ class FrameHint {
   void update_threads(int64_t now, std::vector<int32_t> all, const Thread* snapshot) {
     threads_at_ = now;
     if (all.empty()) return;
+    const int32_t self = seams_.self();
+    const bool new_reporter = self != reporter_;
+    reporter_ = self;
     const bool same_tids = (all == all_);
-    if (same_tids && (!session_ || (!snapshot && !seams_.thread_ticks))) return;
+    const bool reporter_handoff =
+        same_tids && session_ && new_reporter && seams_.set_threads &&
+        !std::binary_search(tids_.begin(), tids_.end(), self) &&
+        std::binary_search(all.begin(), all.end(), self);
+    const bool track_ticks = same_tids && session_ && (snapshot || seams_.thread_ticks);
+    if (same_tids && !reporter_handoff && !track_ticks) return;
     const std::vector<int32_t> prev_all = all_;
     if (!same_tids) all_ = std::move(all);
 
@@ -611,9 +624,24 @@ class FrameHint {
     size_t n = 0;
     std::vector<int32_t> ranked;
     if (same_tids) {
-      // Keep an accepted smaller cap while TIDs stand; rotate only when active kVgpu overtakes idle.
-      if (eligible.size() <= tids_.size()) return;
-      ranked = preferred(classified);
+      // Keep an accepted smaller cap while TIDs stand; rotate on a new reporter handoff
+      // (including equal-sized handoffs after a worker rename) or when active kVgpu overtakes idle.
+      if (reporter_handoff) {
+        if (eligible.size() < tids_.size()) return;
+      } else {
+        if (eligible.size() <= tids_.size()) return;
+        const bool vgpu_promoted =
+            std::any_of(classified.begin(), classified.end(), [&](const ClassifiedThread& e) {
+              if (e.kind != ThreadKind::kVgpu ||
+                  std::binary_search(tids_.begin(), tids_.end(), e.tid))
+                return false;
+              return e.tick_delta >= kPromoteTickDelta ||
+                     (e.fresh_vgpu && (e.role == VgpuRole::kControl || e.role == VgpuRole::kLane));
+            });
+        if (!vgpu_promoted) return;
+      }
+      const bool promote_self = reporter_handoff || std::binary_search(tids_.begin(), tids_.end(), self);
+      ranked = preferred(classified, promote_self);
       n = std::min(tids_.size(), ranked.size());
       if (matches_current_session({ranked.begin(), ranked.begin() + n})) return;
     } else if (session_ && eligible.size() > kMaxSessionThreads && tids_.size() == kMaxSessionThreads) {
@@ -654,7 +682,7 @@ class FrameHint {
       if (try_initial(classified, eligible, ranked, n)) return;
     } else if (same_tids && session_) {
       // Live TIDs did not change and the previous session is still intact: keep its
-      // accepted size instead of halving down on a refused activity-only rotation.
+      // accepted size instead of halving down on a refused same-TID rotation or handoff.
       refused(n);
       return;
     }
@@ -734,6 +762,7 @@ class FrameHint {
   void* session_ = nullptr;
   std::vector<int32_t> tids_;  // the session's, sorted
   std::vector<int32_t> all_;   // this process's, as last read
+  int32_t reporter_ = 0;  // last reporter observed at the normal scan interval
   std::vector<Thread> pending_;
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read

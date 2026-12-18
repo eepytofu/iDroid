@@ -115,6 +115,15 @@ final class IosFileTree {
         return atRoot && ROOT_BOOKKEEPING.contains(name);
     }
 
+    // fwprep creates Downloads on install and repair. A link anywhere in its
+    // ancestry must not expose another part of the guest as a provider root.
+    static File macDownloads(File files, File home) {
+        File dir = new File(home, "root/Users/darwin/Downloads");
+        for (File path = dir; !files.equals(path); path = path.getParentFile())
+            if (path == null || !Files.isDirectory(path.toPath(), LinkOption.NOFOLLOW_LINKS)) return null;
+        return dir;
+    }
+
     /** The Files app's File Provider Storage folder inside mobileDir, or null until created. */
     static File localStorage(File mobileDir) {
         if (mobileDir == null) return null;
@@ -256,6 +265,13 @@ final class IosFileTree {
 
     /** base/rel, if it stays inside base through links; throws otherwise. */
     static File inside(File base, String rel, String id) throws FileNotFoundException {
+        // A document id must name the root only by its empty path. In particular,
+        // an alias like "folder/.." must not permit deletion of the root.
+        if (!rel.isEmpty()) {
+            for (String part : rel.split("/", -1))
+                if (part.isEmpty() || part.equals(".") || part.equals(".."))
+                    throw new FileNotFoundException("invalid document path: " + id);
+        }
         File f = rel.isEmpty() ? base : new File(base, rel);
         try {
             String b = base.getCanonicalPath();
