@@ -9,11 +9,11 @@ Pool acquire/ready semaphores pre-acquire and settle unconsumed signals before d
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
- crates/reims-vgpu-vulkan/src/recorder.rs      |   1 +
- .../src/rt_platform/swapchain.rs              | 740 ++++++++++++------
- crates/reims-vgpu/src/graphics/rt_window.rs   |  10 +-
- crates/reims-vgpu/src/graphics/sink.rs        |  55 +-
- 4 files changed, 546 insertions(+), 260 deletions(-)
+ crates/reims-vgpu-vulkan/src/recorder.rs      |    1 +
+ .../src/rt_platform/swapchain.rs              | 1635 +++++++++++++----
+ crates/reims-vgpu/src/graphics/rt_window.rs   |   10 +-
+ crates/reims-vgpu/src/graphics/sink.rs        |   55 +-
+ 4 files changed, 1376 insertions(+), 325 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/recorder.rs b/crates/reims-vgpu-vulkan/src/recorder.rs
 index 6e5c5f77bf723e808c3db77e3f79c24bc4d4376c..f7692bacbcb67046226bb2cd85619c412a89b727 100644
@@ -28,10 +28,98 @@ index 6e5c5f77bf723e808c3db77e3f79c24bc4d4376c..f7692bacbcb67046226bb2cd85619c41
                  let encoder = encoder.expect("a blit encoder");
                  let cmd = BlitCmd::CopyTextureToBuffer {
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a83443149 100644
+index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..1045c30c517da84816e4e8b75515c71fddd16178 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
-@@ -106,8 +106,8 @@ use crate::core::sync::MutexGuard;
+@@ -12,7 +12,7 @@
+ //! in it, `texture::drawable_descriptor`), the present mode (MAILBOX where offered, else FIFO; on
+ //! Android FIFO) and the images asked for, their usage ([`image_usage`]), the size
+ //! ([`extent_for`]), the take of an image in calls of
+-//! 1 ms for up to 33 ms ([`take_image`]), the wait for its fence, the remake that hands the old
++//! 1 ms for up to 33 ms ([`take_image`]), the remake that hands the old
+ //! swapchain over as `oldSwapchain` ([`remake`]), the retired swapchains destroyed once their
+ //! presents are known complete, from present fences or Vulkan's rules ([`Presents`], [`Fences`]),
+ //! and the one lock every call into the window system runs under ([`WSI`]), which the two
+@@ -30,16 +30,24 @@
+ //! last line's. Which mode a window presents with depends on what its surface offers, and no
+ //! other line says it.
+ //!
+-//! **Each frame, in rt's order.** The take of an image with a fence, the fence waited for; then
+-//! `drawable_acquired`, rt's part of `nextDrawable`, which moves the image to its home layout in
+-//! the upload of rt's next submission; the display's encoders into the image's texture;
+-//! `present_drawable` with the image's binary semaphore ([`RtSwapchain::encode_ready`]), before
+-//! the commit; the commit; `wait_until_scheduled`; and, where the command buffer did not end
+-//! without running, `vkQueuePresentKHR` on rt's presenting queue (`Device::with_present_queue`),
+-//! waiting on the semaphore ([`RtSwapchain::present`]). A command buffer that ends without running
+-//! signals nothing: nothing is presented, and the swapchain is made again (rt's guide, "Known gaps
+-//! of presenting"). An image taken for a frame that then encodes nothing stays taken, its
+-//! `drawable_acquired` made, for the next draw.
++//! **Each frame, in rt's order.** Two binary semaphores (acquire and ready) are popped from the
++//! swapchain's pools (or created, retrying on out-of-memory errors) before `vkAcquireNextImageKHR`
++//! takes the next image with the acquire semaphore and no CPU fence; then
++//! [`RtSwapchain::encode_acquire`] records `acquire_drawable` on the frame's command buffer,
++//! queueing the GPU wait on the acquire semaphore and moving the image to its home layout before
++//! the display's encoders draw into the image's texture; [`RtSwapchain::encode_ready`] records
++//! `present_drawable` with the frame's ready binary semaphore before the commit; then the commit,
++//! `wait_until_scheduled`, and, where the command buffer did not end without running,
++//! `vkQueuePresentKHR` on rt's presenting queue (`Device::with_present_queue`), waiting on that
++//! ready semaphore ([`RtSwapchain::present`]). Completed in-flight command buffers recycle their
++//! acquire semaphore and the image's prior ready semaphore back to the pools and advance
++//! [`Presents`] ([`RtSwapchain::drain_retired`]). A command buffer that ends in error or is
++//! abandoned before completing signals nothing to present: nothing is presented, the swapchain is
++//! marked stale to be made again, and its semaphores are classified as `Dirty::Unsettled` (if
++//! the acquire binary wait was never submitted, recycling the unused ready semaphore at once) or
++//! `Dirty::Consumed` (if the binary wait was already submitted, so cleanup never double-waits it).
++//! An image taken for a frame that then encodes nothing stays held with its acquire and ready
++//! semaphores for the next draw.
+ //!
+ //! **The presenting queue** is the one queue rt submits all its work on, on every device, under
+ //! the lock every submission of rt's takes: a present holds rt's submissions while it runs, and
+@@ -54,17 +62,23 @@
+ //! each present's wait before its call for rt's lock of the presenting queue, and each
+ //! `vkCreateSwapchainKHR` call.
+ //!
+-//! **Destroying a swapchain** (rt's guide, "Destroying a swapchain"). Every command buffer that
+-//! drew into or presented one of its images has completed, waited for as it retires, and so has
+-//! each of its presents (above). An image taken and not presented since, its `drawable_acquired`
+-//! made (a frame that encoded nothing), has had a command buffer with commands committed after
+-//! that call complete, which carried its move home: the retire commits a clear of the image on an
+-//! rt command queue of the swapchain's own, whose work rt submits on its one queue as it does all
+-//! its work, and waits for it ([`RtSwapchain::settle_acquired`]). Then its images' textures go,
+-//! then their semaphores and the swapchain. The clear is on the device's list
+-//! of command buffers in flight from before its commit until the wait returns, so a loss's lines
+-//! name it, with the swapchain image it renders (`super::fault`'s docs, "The command buffers in
+-//! flight"), outside the commit order the platform's own indices go back by.
++//! **Destroying a swapchain** (rt's guide, "Destroying a swapchain"). Every in-flight command
++//! buffer that drew into or presented one of its images has completed, waited for and drained as
++//! it retires, and so has each of its presents (above). An image still held (taken and not
++//! committed or presented since) returns its unused ready semaphore to the pool and is settled by
++//! committing a minimal `acquire_drawable` command buffer on an rt command queue of the
++//! swapchain's own, whose work rt submits on its one queue as it does all its work, and waiting
++//! for it to consume the acquire semaphore and move the image home
++//! ([`RtSwapchain::settle_acquired`]); if that fails or the device is lost, the acquire semaphore
++//! joins `dirty` (`Dirty::Unsettled` or `Dirty::Consumed`). Any `Dirty::Unsettled` semaphores are
++//! then consumed by a standalone `vkQueueSubmit2` wait and all `Dirty::{Unsettled, Consumed}`
++//! semaphores are destroyed only after `vkDeviceWaitIdle` establishes completion
++//! ([`RtSwapchain::clean_dirty`]). Then retired swapchains' images' textures go, then their
++//! last-present ready semaphores and the swapchain itself, and at `Drop` the pooled semaphores
++//! go too. The settling command buffer is on the device's list of command buffers in flight from
++//! before its commit until the wait returns, so a loss's lines name it with the swapchain image
++//! (`super::fault`'s docs, "The command buffers in flight"), outside the commit order the
++//! platform's own indices go back by.
+ //!
+ //! **Without present fences** (no `swapchainMaintenance1` on the device), a retired swapchain's
+ //! last present is known complete from Vulkan's rules alone, and where it is not in time, the
+@@ -86,7 +100,7 @@
+ //! that answered `VK_ERROR_DEVICE_LOST`, which the swapchain reports to rt as the device's loss,
+ //! rt's `Device::report_loss`, so that rt ends the device's work as at a loss it meets itself), the
+ //! swapchain makes no Vulkan call on it but its end's destroys: no create, take, wait, present or
+-//! remake, and no clear of rt's at a retire. Every draw answers [`Acquired::Lost`] at once, and a
++//! remake, and no settling command buffer or dirty-semaphore cleanup at a retire. Every draw answers [`Acquired::Lost`] at once, and a
+ //! present presents nothing; the window keeps the frame it shows. Vulkan allows any call on a lost
+ //! device ("It is still legal to call any API command on the device and child objects", the
+ //! specification's "Lost Device"), and the calls achieve nothing there; Intel's Windows driver for
+@@ -106,8 +120,8 @@ use crate::core::sync::MutexGuard;
  use crate::core::trace;
  use crate::swapchain::{
      Acquired, COLOR_SPACE, END_WAIT_NS, FIFO_IMAGES, Fences, Frame, MAILBOX_IMAGES, Presents,
@@ -42,7 +130,22 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
  };
  
  use super::RtObj;
-@@ -230,16 +230,20 @@ unsafe fn presents_to_window(
+@@ -128,11 +142,11 @@ const NEXT_DRAWABLE: &str = "nextDrawable";
+ /// The call rt's refusals of a present are counted under.
+ const PRESENT_DRAWABLE: &str = "presentDrawable:";
+ 
+-/// A swapchain's clear at its retire of `texture`, an image's taken and not presented
++/// A swapchain's settling acquire at its retire of `texture`, an image taken and not presented
+ /// ([`RtSwapchain::settle_acquired`]), as the device's list of command buffers in flight holds it
+ /// (`super::fault`'s docs, "The command buffers in flight"): a command buffer of the host's own,
+-/// committed now, outside the commit order, of one render pass into the image, a window's
+-/// swapchain image.
++/// committed now, outside the commit order, carrying `acquire_drawable` for a window's swapchain
++/// image.
+ fn retire_clear(texture: &RtObj<RtTexture>) -> Flight {
+     let clear = EncoderNames {
+         attachments: vec![(Point::Color(0), texture.named().name())],
+@@ -230,16 +244,20 @@ unsafe fn presents_to_window(
  struct Image {
      /// rt's drawable texture over it.
      texture: RtObj<RtTexture>,
@@ -73,7 +176,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
  }
  
  /// A swapchain and its images.
-@@ -257,7 +261,9 @@ struct Chain {
+@@ -257,7 +275,9 @@ struct Chain {
  impl Chain {
      /// The number of its last present, 0 where none was made.
      fn last_present(&self) -> u64 {
@@ -84,7 +187,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
      }
  }
  
-@@ -281,8 +287,13 @@ pub struct RtSwapchain {
+@@ -281,8 +301,13 @@ pub struct RtSwapchain {
      format: vk::Format,
      /// The present mode.
      mode: vk::PresentModeKHR,
@@ -100,7 +203,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
      /// The swapchain, once made.
      chain: Option<Chain>,
      /// Swapchains retired, kept until nothing uses them.
-@@ -293,10 +304,8 @@ pub struct RtSwapchain {
+@@ -293,10 +318,8 @@ pub struct RtSwapchain {
      fences: Option<Fences>,
      /// The swapchain is out of date, or suboptimal: the next draw makes it again.
      stale: bool,
@@ -113,7 +216,34 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
      /// The surface is lost: no swapchain will be made of it.
      lost: bool,
      /// The last making of the swapchain was refused, which was logged: the next refusal is not.
-@@ -399,9 +408,6 @@ impl RtSwapchain {
+@@ -304,8 +327,9 @@ pub struct RtSwapchain {
+     /// The image counts the last line of its present mode gave: the images asked for and those
+     /// made ([`RtSwapchain::make`]).
+     told: Option<(u32, usize)>,
+-    /// The rt command queue a retire commits its clears on ([`RtSwapchain::settle_acquired`]),
+-    /// made at the first, whose work rt submits on its one queue as it does all its work.
++    /// The rt command queue a retire commits its settling acquires on
++    /// ([`RtSwapchain::settle_acquired`]), made at the first, whose work rt submits on its one
++    /// queue as it does all its work.
+     settling: Option<rt::CommandQueue>,
+     /// The fence a wait for the presenting queue to idle submits with no batch and waits for
+     /// ([`RtSwapchain::wait_idle`]), made at the first such wait; unsignalled, with nothing
+@@ -339,10 +363,13 @@ impl Remaking for Remake<'_> {
+     }
+ 
+     fn has_retired(&self) -> bool {
+-        !self.swapchain.retired.is_empty()
++        !self.swapchain.device_lost() && !self.swapchain.retired.is_empty()
+     }
+ 
+     fn end_retired(&mut self) {
++        if self.swapchain.device_lost() {
++            return;
++        }
+         self.swapchain
+             .end_retired("a swapchain made with none to hand over");
+     }
+@@ -399,9 +426,6 @@ impl RtSwapchain {
              unsafe { surface_api.get_physical_device_surface_present_modes(physical, surface) }
                  .map_err(|e| destroy(refused("vkGetPhysicalDeviceSurfacePresentModesKHR", e)))?;
          let mode = present_mode(&modes);
@@ -123,7 +253,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          drop(wsi);
          let fences = device.has_present_fences().then(Fences::default);
          Ok(RtSwapchain {
-@@ -413,13 +419,16 @@ impl RtSwapchain {
+@@ -413,13 +437,16 @@ impl RtSwapchain {
              surface,
              format,
              mode,
@@ -142,7 +272,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              held: None,
              lost: false,
              refusing: false,
-@@ -512,8 +521,8 @@ impl RtSwapchain {
+@@ -512,8 +539,8 @@ impl RtSwapchain {
      }
  
      /// The next image to draw a frame of `size` pixels into: the one kept from the last draw,
@@ -153,15 +283,28 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
      /// module doc). Makes the swapchain first where there is none, where it is stale, or where
      /// its size is another. [`Acquired::Lost`], with no call made, once rt's device is known lost
      /// (the module doc, "A lost device").
-@@ -524,6 +533,7 @@ impl RtSwapchain {
+@@ -524,10 +551,19 @@ impl RtSwapchain {
          if size.0 == 0 || size.1 == 0 {
              return Acquired::Retry;
          }
 +        self.drain_retired();
++        if self.device_lost() {
++            return self.lost_device();
++        }
          let current = self.chain.as_ref().map(|c| c.size);
          if self.stale || current != Some(size) {
              match self.remake(size) {
-@@ -548,15 +558,27 @@ impl RtSwapchain {
+-                Ok(()) => self.refusing = false,
++                Ok(()) => {
++                    self.refusing = false;
++                    if self.device_lost() {
++                        return self.lost_device();
++                    }
++                }
+                 Err(_) if self.device_lost() => return self.lost_device(),
+                 Err(e) if self.lost => {
+                     log::warn!(
+@@ -548,15 +584,27 @@ impl RtSwapchain {
                  }
              }
          }
@@ -184,17 +327,17 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 +            Ok(pair) => pair,
 +            Err(e) => {
 +                self.note("vkCreateSemaphore", e);
-+                log::warn!(target: TARGET, kind:? = e; "vkCreateSemaphore: {e}");
 +                if self.device_lost() {
 +                    return self.lost_device();
 +                }
-+                return Acquired::Failed;
++                log::warn!(target: TARGET, kind:? = e; "vkCreateSemaphore: {e}");
++                return Self::sem_create_error(e);
 +            }
 +        };
          let clock = crate::os::OsClock::new();
          let began = clock.now_mono();
          let elapsed = || {
-@@ -571,14 +593,14 @@ impl RtSwapchain {
+@@ -571,14 +619,14 @@ impl RtSwapchain {
                  let wsi = WSI.lock();
                  let timed = asked.is_some() || counted;
                  let locked = timed.then(trace::now);
@@ -214,7 +357,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
                      )
                  };
                  let returned = timed.then(trace::now);
-@@ -599,10 +621,21 @@ impl RtSwapchain {
+@@ -599,10 +647,21 @@ impl RtSwapchain {
              elapsed,
          );
          long.end("window-take");
@@ -237,7 +380,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              }
              Err(vk::Result::TIMEOUT | vk::Result::NOT_READY) => Acquired::Retry,
              Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
-@@ -646,74 +679,38 @@ impl RtSwapchain {
+@@ -646,74 +705,49 @@ impl RtSwapchain {
          answer_seen(&self.device, call, result);
      }
  
@@ -272,17 +415,6 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 -            }
 -            Err(vk::Result::TIMEOUT) => {
 -                self.pending = Some(index);
--                Acquired::Retry
--            }
--            Err(vk::Result::ERROR_DEVICE_LOST) => {
--                self.note("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST);
--                self.lost_device()
--            }
--            Err(e) => {
--                log::warn!(target: TARGET, kind:? = e; "vkWaitForFences: {e}");
--                Acquired::Failed
--            }
--        }
 +    /// Obtains both semaphores before acquire, returning `a` on failure so no signal is orphaned.
 +    fn take_sem_pair<E>(
 +        ap: &mut Vec<vk::Semaphore>,
@@ -291,6 +423,25 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 +    ) -> Result<(vk::Semaphore, vk::Semaphore), E> {
 +        let a = ap.pop().map_or_else(&mut mk, Ok)?;
 +        Ok((a, rp.pop().map_or_else(mk, Ok).inspect_err(|_| ap.push(a))?))
++    }
++
++    /// Maps a non-loss `vkCreateSemaphore` failure: transient OOM retries on the next draw so the
++    /// presenter is not dropped; other errors end presentation.
++    fn sem_create_error(result: vk::Result) -> Acquired {
++        match result {
++            vk::Result::ERROR_OUT_OF_HOST_MEMORY | vk::Result::ERROR_OUT_OF_DEVICE_MEMORY => {
+                 Acquired::Retry
+             }
+-            Err(vk::Result::ERROR_DEVICE_LOST) => {
+-                self.note("vkWaitForFences", vk::Result::ERROR_DEVICE_LOST);
+-                self.lost_device()
+-            }
+-            Err(e) => {
+-                log::warn!(target: TARGET, kind:? = e; "vkWaitForFences: {e}");
+-                Acquired::Failed
+-            }
++            _ => Acquired::Failed,
+         }
      }
  
 -    /// Image `index`, taken, its fence waited for: held once rt's `drawable_acquired` of its
@@ -342,7 +493,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
      }
  
      /// The texture over `frame`'s image, which the display's draw draws into. A recorded stream
-@@ -727,29 +724,28 @@ impl RtSwapchain {
+@@ -727,33 +761,33 @@ impl RtSwapchain {
          texture
      }
  
@@ -392,7 +543,13 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
      }
  
      /// Presents `frame`, whose command buffer `command_buffer` was committed with its
-@@ -770,32 +766,33 @@ impl RtSwapchain {
+-    /// [`RtSwapchain::encode_ready`]: once rt has scheduled it, on rt's presenting queue, with a
++    /// [`RtSwapchain::encode_acquire`] and [`RtSwapchain::encode_ready`]: once rt has scheduled
++    /// it, on rt's presenting queue, with a
+     /// fence of its own where the device has present fences. A swapchain the compositor reports
+     /// out of date or suboptimal, or whose frame ended without running, is made again at the next
+     /// draw. Waits for the scheduling alone. False where nothing was presented: the commit was
+@@ -770,32 +804,33 @@ impl RtSwapchain {
              // draw (rt's guide, "Presenting").
              return false;
          }
@@ -437,7 +594,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              let kind = match &scheduled {
                  Ok(()) => "a status of Error".to_owned(),
                  Err(e) => class(e),
-@@ -804,16 +801,23 @@ impl RtSwapchain {
+@@ -804,16 +839,23 @@ impl RtSwapchain {
                  target: TARGET, kind:% = kind;
                  "a window frame ended without running ({scheduled:?}): the swapchain is made again"
              );
@@ -464,7 +621,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          let indices = [index];
          let fence = self.fences.as_mut().and_then(|f| f.take(&self.vk));
          let fences = [fence.unwrap_or_default()];
-@@ -870,9 +874,13 @@ impl RtSwapchain {
+@@ -870,9 +912,13 @@ impl RtSwapchain {
          }
          // Numbered whatever the compositor answers: a present it rejects still waits on its
          // semaphore.
@@ -480,9 +637,25 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          }
          match presented {
              Ok(suboptimal) => self.stale |= suboptimal,
-@@ -927,23 +935,16 @@ impl RtSwapchain {
-     /// home run ([`RtSwapchain::settle_acquired`]), waiting on nothing else; its images' textures
-     /// and semaphores stay until [`RtSwapchain::destroy`].
+@@ -915,6 +961,7 @@ impl RtSwapchain {
+         if let Some(newest) = newest
+             && !self.device_lost()
+             && !self.wait_fences(newest)
++            && !self.device_lost()
+         {
+             self.wait_idle(why);
+         }
+@@ -923,58 +970,67 @@ impl RtSwapchain {
+         }
+     }
+ 
+-    /// Takes the swapchain out once its frames have completed and every image taken has its move
+-    /// home run ([`RtSwapchain::settle_acquired`]), waiting on nothing else; its images' textures
+-    /// and semaphores stay until [`RtSwapchain::destroy`].
++    /// Waits for in-flight command buffers, drains completed work, settles any held image acquire
++    /// ([`RtSwapchain::settle_acquired`]) and any `Dirty::{Unsettled, Consumed}` semaphores
++    /// ([`RtSwapchain::clean_dirty`]), and takes the current swapchain out; its images' textures
++    /// and last-present semaphores stay until [`RtSwapchain::destroy`].
      fn retire(&mut self) -> Option<Chain> {
 -        let mut chain = self.chain.take()?;
 -        for image in &mut chain.images {
@@ -513,10 +686,21 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 +        chain
      }
  
-     /// Commits a clear of each image of `chain` whose `drawable_acquired` was made and that no
-@@ -955,12 +956,26 @@ impl RtSwapchain {
-     /// goes all the same. With rt's device known lost, none is committed: nothing runs there any
-     /// more, a move home included (the module doc, "A lost device").
+-    /// Commits a clear of each image of `chain` whose `drawable_acquired` was made and that no
+-    /// committed command buffer presented since, on an rt command queue of the swapchain's own
+-    /// (whose work rt submits on its one queue as it does all its work), and waits for it: a
+-    /// command buffer with commands committed after the call has then completed, which
+-    /// carried the image's move home (the module doc, "Destroying a swapchain"). What the image
+-    /// held is never shown: the swapchain goes. A clear rt refuses is logged, and the swapchain
+-    /// goes all the same. With rt's device known lost, none is committed: nothing runs there any
+-    /// more, a move home included (the module doc, "A lost device").
++    /// Settles a held image of `chain` (taken by `vkAcquireNextImageKHR` and not committed or
++    /// presented since): returns its unused ready semaphore to the pool, then commits a minimal
++    /// `acquire_drawable` command buffer on the swapchain's own rt command queue and waits for it
++    /// so the acquire semaphore is consumed and the image moves home (the module doc, "Destroying
++    /// a swapchain"). On refusal, error, or a lost device, no further submission is made and the
++    /// acquire semaphore is queued in `dirty` (`Dirty::Unsettled` or `Dirty::Consumed`) for
++    /// [`RtSwapchain::clean_dirty`] or `Drop`.
      fn settle_acquired(&mut self, chain: &mut Chain) {
 -        if self.device_lost() {
 +        let Some((index, acq, ready)) = self.held.take() else {
@@ -545,17 +729,31 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 +                self.dirty.push((acq, Dirty::Unsettled));
                  log::warn!(
                      target: TARGET, kind:% = class(&e);
-                     "rt refused the clear of a window image taken and not presented ({e}), which \
-@@ -974,7 +989,7 @@ impl RtSwapchain {
-     /// and waited for: listed among the device's command buffers committed and not complete, for a loss's
-     /// lines, from before its commit until the wait returns (`super::fault`'s docs, "The command
-     /// buffers in flight"; [`retire_clear`]), which changes nothing it commits or when.
+-                    "rt refused the clear of a window image taken and not presented ({e}), which \
+-                     settles its move home before its swapchain goes"
++                    "rt refused the settling acquire of a window image taken and not presented \
++                     ({e}), which consumes its acquire semaphore and moves it home before its \
++                     swapchain goes"
+                 );
+             }
+         }
+     }
+ 
+-    /// A clear of `texture` in a command buffer of the swapchain's own rt command queue, committed
+-    /// and waited for: listed among the device's command buffers committed and not complete, for a loss's
+-    /// lines, from before its commit until the wait returns (`super::fault`'s docs, "The command
+-    /// buffers in flight"; [`retire_clear`]), which changes nothing it commits or when.
 -    fn clear(&mut self, texture: &RtObj<RtTexture>) -> Result<(), rt::Error> {
++    /// Commits a minimal `acquire_drawable` command buffer for `texture` and `acq` on the
++    /// swapchain's own rt command queue and waits for completion, consuming the acquire semaphore
++    /// and moving the image home without encoding a render pass. Listed among the device's command
++    /// buffers in flight from before its commit until the wait returns (`super::fault`'s docs,
++    /// "The command buffers in flight"; [`retire_clear`]).
 +    fn clear(&mut self, texture: &RtObj<RtTexture>, acq: vk::Semaphore) -> Result<bool, rt::Error> {
          let queue = match &self.settling {
              Some(queue) => queue.clone(),
              None => {
-@@ -984,28 +999,118 @@ impl RtSwapchain {
+@@ -984,28 +1040,118 @@ impl RtSwapchain {
              }
          };
          let command_buffer = queue.command_buffer()?;
@@ -688,10 +886,69 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          }
      }
  
-@@ -1164,39 +1269,14 @@ impl RtSwapchain {
-         self.presents.done(last)
-     }
- 
+@@ -1018,12 +1164,18 @@ impl RtSwapchain {
+             return;
+         }
+         self.poll_fences();
++        if self.device_lost() {
++            return;
++        }
+         if self.retired.len() > RETIRED {
+             let oldest = self.retired.first().map_or(0, Chain::last_present);
+-            if !self.wait_fences(oldest) {
++            if !self.wait_fences(oldest) && !self.device_lost() {
+                 self.wait_idle("more retired swapchains than are kept");
+             }
+         }
++        if self.device_lost() {
++            return;
++        }
+         let (done, kept): (Vec<Chain>, Vec<Chain>) = std::mem::take(&mut self.retired)
+             .into_iter()
+             .partition(|c| self.presents.done(c.last_present()));
+@@ -1050,6 +1202,9 @@ impl RtSwapchain {
+     fn wait_idle(&mut self, why: &str) {
+         log::debug!(target: TARGET, "waiting for the presenting queue to idle: {why}");
+         if !self.drain() {
++            if self.device_lost() {
++                return;
++            }
+             let commands = &self.vk;
+             // SAFETY: the wait submits nothing, on rt's presenting queue inside its lock.
+             let wait = |queue: vk::Queue| unsafe { commands.queue_wait_idle(queue) };
+@@ -1059,6 +1214,9 @@ impl RtSwapchain {
+                 log::warn!(target: TARGET, kind:? = e; "vkQueueWaitIdle: {e}");
+             }
+         }
++        if self.device_lost() {
++            return;
++        }
+         self.presents.idle();
+         // Every enqueued present's fence has signalled.
+         self.poll_fences();
+@@ -1135,7 +1293,13 @@ impl RtSwapchain {
+             match unsafe { self.vk.reset_fences(&[fence]) } {
+                 Ok(()) => fences.free.push(fence),
+                 // SAFETY: as above.
+-                Err(_) => unsafe { self.vk.destroy_fence(fence, None) },
++                Err(e) => {
++                    answer_seen(&self.device, "vkResetFences", e);
++                    unsafe { self.vk.destroy_fence(fence, None) };
++                    if self.device.is_lost() {
++                        break;
++                    }
++                }
+             }
+             self.presents.signalled(number);
+         }
+@@ -1160,43 +1324,22 @@ impl RtSwapchain {
+                 self.note("vkWaitForFences", e);
+             }
+         }
+-        self.poll_fences();
+-        self.presents.done(last)
+-    }
+-
 -    /// Waits for an image still pending on the fence, up to [`END_WAIT_NS`], so the fence is
 -    /// unsignalled with nothing pending on it; where the wait runs out, it is left behind and
 -    /// another made. The image's index where its fence signalled: it was taken. With rt's device
@@ -699,7 +956,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 -    /// (the module doc, "A lost device").
 -    fn settle_fence(&mut self) -> Option<u32> {
 -        let index = self.pending.take()?;
--        if self.device_lost() {
+         if self.device_lost() {
 -            return None;
 -        }
 -        // SAFETY: the fence is live.
@@ -716,11 +973,16 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 -            {
 -                self.fence = fence;
 -            }
--        }
++            return false;
+         }
 -        waited.is_ok().then_some(index)
--    }
--
-     /// Destroys `chain`: its textures first, then its semaphores and the swapchain.
++        self.poll_fences();
++        self.presents.done(last)
+     }
+ 
+-    /// Destroys `chain`: its textures first, then its semaphores and the swapchain.
++    /// Destroys `chain`: its textures first, then its last-present ready semaphores and the
++    /// swapchain.
      fn destroy(&self, chain: Chain) {
          let _wsi = WSI.lock();
          let Chain { raw, images, .. } = chain;
@@ -732,7 +994,28 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          drop(images);
          // SAFETY: every frame of the swapchain has completed and every image taken has its move
          // home run ([`RtSwapchain::retire`]), its last present is complete, its semaphore's wait
-@@ -1319,22 +1399,10 @@ impl RtSwapchain {
+@@ -1213,6 +1356,9 @@ impl RtSwapchain {
+     /// A swapchain for a window of `size` pixels, passing `old` as its `oldSwapchain`, its images
+     /// rt's drawable textures (the module doc). A refusal for a lost surface marks it lost.
+     fn make(&mut self, size: (u64, u64), old: vk::SwapchainKHR) -> Result<Chain, Unmade> {
++        if self.device_lost() {
++            return Err(Unmade::Unasked(Refused("rt's device is lost".to_owned())));
++        }
+         let _wsi = WSI.lock();
+         // SAFETY: the surface and physical device are live, of one instance.
+         let caps = unsafe {
+@@ -1301,8 +1447,8 @@ impl RtSwapchain {
+         refused(what, result)
+     }
+ 
+-    /// `swapchain`'s images, made with `info`, each wrapped as rt's drawable texture with a
+-    /// semaphore of its own; rt's refusal of a texture is counted.
++    /// `swapchain`'s images, made with `info`, each wrapped as rt's drawable texture; rt's refusal
++    /// of a texture is counted.
+     fn wrap(
+         &self,
+         swapchain: vk::SwapchainKHR,
+@@ -1319,28 +1465,16 @@ impl RtSwapchain {
              texture::drawable_descriptor(extent.width, extent.height, info.image_format);
          let reached = texture::reaches(descriptor.usage, descriptor.pixel_format);
          let mut images: Vec<Image> = Vec::with_capacity(raw_images.len());
@@ -756,7 +1039,14 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              };
              // SAFETY: the image is one `vkGetSwapchainImagesKHR` gives of `swapchain`, made on
              // rt's device with `info`, exclusive to rt's one queue family; no other drawable
-@@ -1351,27 +1419,12 @@ impl RtSwapchain {
+             // texture is over it, and it is not taken. The swapchain is destroyed only once every
+             // command buffer that used the texture has completed, and the move home of its last
+-            // `drawable_acquired` has run, and its texture is gone ([`RtSwapchain::retire`],
++            // `acquire_drawable` has run, and its texture is gone ([`RtSwapchain::retire`],
+             // [`RtSwapchain::destroy`]).
+             let made =
+                 unsafe { (self.device.rt()).new_drawable_texture(&descriptor, index, raw, info) };
+@@ -1351,27 +1485,12 @@ impl RtSwapchain {
                          self.device.indices().give_back(own);
                      }
                      rt_refused(NEXT_DRAWABLE, &e);
@@ -786,7 +1076,23 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              });
          }
          Ok(images)
-@@ -1409,17 +1462,24 @@ impl Drop for RtSwapchain {
+@@ -1400,26 +1519,34 @@ fn answer_seen(device: &RtDevice, call: &'static str, result: vk::Result) {
+ }
+ 
+ impl Drop for RtSwapchain {
+-    /// The swapchain's end, on the render thread: its frames complete and its taken images'
+-    /// moves home run, and where a present is not known complete, the swapchain waits for its
+-    /// presents' fences, or for the presenting queue to idle (the module doc); then every
+-    /// swapchain's images' textures, its semaphores and the swapchain go, then the fences and the
+-    /// surface. With rt's device known lost, it waits for none of it, and its only Vulkan calls
+-    /// are the destroys (the module doc, "A lost device").
++    /// The swapchain's end, on the render thread: in-flight frames complete, any held acquire and
++    /// `Dirty::{Unsettled, Consumed}` semaphores are settled, and where a present is not known
++    /// complete, the swapchain waits for its presents' fences or for the presenting queue to idle
++    /// (the module doc); then every swapchain's images' textures, last-present ready semaphores,
++    /// and swapchain go, then pooled semaphores (plus remaining dirty semaphores when safe on a
++    /// lost device), fences, and the surface. With rt's device known lost, it waits for none of
++    /// it, and its only Vulkan calls are the destroys (the module doc, "A lost device").
      fn drop(&mut self) {
          let last = self.retire();
          self.retired.extend(last);
@@ -816,7 +1122,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              if let Some(fence) = self.drained {
                  self.vk.destroy_fence(fence, None);
              }
-@@ -1529,6 +1589,7 @@ mod tests {
+@@ -1529,6 +1656,7 @@ mod tests {
              let buffer = buffer.expect("never a raise").expect("a Shared buffer");
              let made = queue.command_buffer(on).expect("never a raise");
              let made = made.expect("a command buffer");
@@ -824,7 +1130,23 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              let mut pass = rt::RenderPassDescriptor::default();
              let attachment = &mut pass.color_attachments[0];
              attachment.texture = Some(texture.rt().clone());
-@@ -1616,6 +1677,7 @@ mod tests {
+@@ -1592,10 +1720,11 @@ mod tests {
+     }
+ 
+     /// A traced frame of a window's swapchain over a headless surface, on the GPU the test holds:
+-    /// each take of its image writes `winacquire`, the wait for the image's fence `winfence`, and
+-    /// its present `winpresent`, all on the thread that draws, on the trace's clock (`cbdone`'s):
+-    /// each time a value holds is at or after the one before it, and none is after its line's own
+-    /// time; the last take answered an image, its fence signalled, and the present succeeded.
++    /// each take of its image writes `winacquire` (with no `winfence`, since acquire signals a
++    /// binary semaphore rather than a CPU fence), and its present writes `winpresent`, all on the
++    /// thread that draws, on the trace's clock (`cbdone`'s): each time a value holds is at or
++    /// after the one before it, and none is after its line's own time; the last take answered an
++    /// image and the present succeeded.
+     #[test]
+     fn a_traced_window_frame_writes_its_takes_and_present_on_vulkan() {
+         // nextest runs each test in a process of its own, whose trace file is this one
+@@ -1616,6 +1745,7 @@ mod tests {
          let texture = swapchain.texture(frame).expect("the frame's drawable");
          let made = queue.command_buffer(on).expect("never a raise");
          let made = made.expect("a command buffer");
@@ -832,7 +1154,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          let mut pass = rt::RenderPassDescriptor::default();
          let attachment = &mut pass.color_attachments[0];
          attachment.texture = Some(texture.rt().clone());
-@@ -1645,11 +1707,11 @@ mod tests {
+@@ -1645,11 +1775,11 @@ mod tests {
          let (takes, fences, presents) =
              (lines("winacquire"), lines("winfence"), lines("winpresent"));
          assert!(
@@ -846,7 +1168,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
              assert_eq!(th, thread, "{text}");
              // The values are times but the last, which is the call's answer.
              let (&answer, times) = f[1..].split_last().unwrap();
-@@ -1660,7 +1722,6 @@ mod tests {
+@@ -1660,7 +1790,6 @@ mod tests {
          let answered =
              |lines: &[(String, Vec<u64>)]| lines.last().and_then(|(_, f)| f.last().copied());
          assert_eq!(answered(&takes), Some(1), "{text}");
@@ -854,7 +1176,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          assert_eq!(answered(&presents), Some(1), "{text}");
      }
  
-@@ -1688,6 +1749,7 @@ mod tests {
+@@ -1688,6 +1817,7 @@ mod tests {
          let texture = swapchain.texture(frame).expect("the frame's drawable");
          let made = queue.command_buffer(on).expect("never a raise");
          let made = made.expect("a command buffer");
@@ -862,7 +1184,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          let mut pass = rt::RenderPassDescriptor::default();
          let attachment = &mut pass.color_attachments[0];
          attachment.texture = Some(texture.rt().clone());
-@@ -1830,6 +1892,7 @@ mod tests {
+@@ -1830,6 +1960,7 @@ mod tests {
          let texture = swapchain.texture(frame).expect("the frame's drawable");
          let made = queue.command_buffer(on).expect("never a raise");
          let made = made.expect("a command buffer");
@@ -870,7 +1192,7 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
          let mut pass = rt::RenderPassDescriptor::default();
          pass.color_attachments[0].texture = Some(texture.rt().clone());
          pass.color_attachments[0].load_action = rt::LoadAction::Clear;
-@@ -1841,6 +1904,195 @@ mod tests {
+@@ -1841,14 +1972,900 @@ mod tests {
          made
      }
  
@@ -966,10 +1288,25 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 +        use ash::vk::Handle as _;
 +        let (s1, s2) = (vk::Semaphore::from_raw(1), vk::Semaphore::from_raw(2));
 +        let oom = vk::Result::ERROR_OUT_OF_HOST_MEMORY;
++        let dev_oom = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
 +        let lost = vk::Result::ERROR_DEVICE_LOST;
 +        let (mut ap, mut rp, mut mk) = (vec![], vec![], [Ok(s1), Err(oom)].into_iter());
 +        assert!(RtSwapchain::take_sem_pair(&mut ap, &mut rp, || mk.next().unwrap()) == Err(oom));
 +        assert!(ap == [s1] && rp.is_empty());
++        assert!(RtSwapchain::take_sem_pair(&mut ap, &mut rp, || Err(dev_oom)) == Err(dev_oom));
++        assert!(ap == [s1] && rp.is_empty());
++        assert!(matches!(
++            RtSwapchain::sem_create_error(oom),
++            Acquired::Retry
++        ));
++        assert!(matches!(
++            RtSwapchain::sem_create_error(dev_oom),
++            Acquired::Retry
++        ));
++        assert!(matches!(
++            RtSwapchain::sem_create_error(vk::Result::ERROR_UNKNOWN),
++            Acquired::Failed
++        ));
 +
 +        let ok = |w: &[vk::SemaphoreSubmitInfo<'_>]| w.len() == 1 && w[0].semaphore == s1;
 +        let go = |d: &mut _, unidled: &mut bool, g: &mut Vec<_>, sr: Option<_>, ir: Option<_>| {
@@ -1063,9 +1400,712 @@ index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..25fe6805c7b5cd0981379462f81ebe4a
 +        assert!(d.is_empty() && g == [s1, s2]);
 +    }
 +
++    #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
++    struct VkCounts {
++        create_semaphore: usize,
++        acquire_next_image: usize,
++        surface_caps: usize,
++        create_swapchain: usize,
++        destroy_swapchain: usize,
++        queue_present: usize,
++        get_fence_status: usize,
++        wait_for_fences: usize,
++        reset_fences: usize,
++        create_fence: usize,
++        queue_submit: usize,
++        queue_submit2: usize,
++        queue_wait_idle: usize,
++        device_wait_idle: usize,
++    }
++
++    impl VkCounts {
++        fn total(self) -> usize {
++            self.create_semaphore
++                + self.acquire_next_image
++                + self.surface_caps
++                + self.create_swapchain
++                + self.destroy_swapchain
++                + self.queue_present
++                + self.get_fence_status
++                + self.wait_for_fences
++                + self.reset_fences
++                + self.create_fence
++                + self.queue_submit
++                + self.queue_submit2
++                + self.queue_wait_idle
++                + self.device_wait_idle
++        }
++    }
++
++    struct VkHookState {
++        real_gipa: vk::PFN_vkGetInstanceProcAddr,
++        real_gdpa: vk::PFN_vkGetDeviceProcAddr,
++        real_create_semaphore: vk::PFN_vkCreateSemaphore,
++        real_get_fence_status: vk::PFN_vkGetFenceStatus,
++        real_wait_for_fences: vk::PFN_vkWaitForFences,
++        real_reset_fences: vk::PFN_vkResetFences,
++        real_create_fence: vk::PFN_vkCreateFence,
++        real_queue_submit: vk::PFN_vkQueueSubmit,
++        real_queue_submit2: vk::PFN_vkQueueSubmit2,
++        real_queue_wait_idle: vk::PFN_vkQueueWaitIdle,
++        real_device_wait_idle: vk::PFN_vkDeviceWaitIdle,
++        real_surface_caps: vk::PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR,
++        real_create_swapchain: vk::PFN_vkCreateSwapchainKHR,
++        real_destroy_swapchain: vk::PFN_vkDestroySwapchainKHR,
++        real_acquire_next_image: vk::PFN_vkAcquireNextImageKHR,
++        real_queue_present: vk::PFN_vkQueuePresentKHR,
++        create_semaphore_results: std::collections::VecDeque<Option<vk::Result>>,
++        get_fence_status_result: Option<vk::Result>,
++        queue_submit2_result: Option<vk::Result>,
++        device_wait_idle_result: Option<vk::Result>,
++        counts: VkCounts,
++    }
++
++    static VK_HOOK_LOCK: crate::core::sync::Mutex<()> = crate::core::sync::Mutex::new(());
++    static VK_HOOK: crate::core::sync::Mutex<Option<VkHookState>> =
++        crate::core::sync::Mutex::new(None);
++
++    unsafe extern "system" fn hook_create_semaphore(
++        device: vk::Device,
++        info: *const vk::SemaphoreCreateInfo<'_>,
++        alloc: *const vk::AllocationCallbacks<'_>,
++        out: *mut vk::Semaphore,
++    ) -> vk::Result {
++        let (real, injected) = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.create_semaphore += 1;
++            let injected = s.create_semaphore_results.pop_front().flatten();
++            (s.real_create_semaphore, injected)
++        };
++        if let Some(err) = injected {
++            return err;
++        }
++        // SAFETY: forwarding the original arguments to the live device function.
++        unsafe { real(device, info, alloc, out) }
++    }
++
++    unsafe extern "system" fn hook_get_fence_status(
++        device: vk::Device,
++        fence: vk::Fence,
++    ) -> vk::Result {
++        let (real, injected) = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.get_fence_status += 1;
++            (s.real_get_fence_status, s.get_fence_status_result)
++        };
++        if let Some(err) = injected {
++            return err;
++        }
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, fence) }
++    }
++
++    unsafe extern "system" fn hook_wait_for_fences(
++        device: vk::Device,
++        count: u32,
++        fences: *const vk::Fence,
++        wait_all: vk::Bool32,
++        timeout: u64,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.wait_for_fences += 1;
++            s.real_wait_for_fences
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, count, fences, wait_all, timeout) }
++    }
++
++    unsafe extern "system" fn hook_reset_fences(
++        device: vk::Device,
++        count: u32,
++        fences: *const vk::Fence,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.reset_fences += 1;
++            s.real_reset_fences
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, count, fences) }
++    }
++
++    unsafe extern "system" fn hook_create_fence(
++        device: vk::Device,
++        info: *const vk::FenceCreateInfo<'_>,
++        alloc: *const vk::AllocationCallbacks<'_>,
++        out: *mut vk::Fence,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.create_fence += 1;
++            s.real_create_fence
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, info, alloc, out) }
++    }
++
++    unsafe extern "system" fn hook_queue_submit(
++        queue: vk::Queue,
++        count: u32,
++        submits: *const vk::SubmitInfo<'_>,
++        fence: vk::Fence,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.queue_submit += 1;
++            s.real_queue_submit
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(queue, count, submits, fence) }
++    }
++
++    unsafe extern "system" fn hook_queue_submit2(
++        queue: vk::Queue,
++        count: u32,
++        submits: *const vk::SubmitInfo2<'_>,
++        fence: vk::Fence,
++    ) -> vk::Result {
++        let (real, injected) = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.queue_submit2 += 1;
++            (s.real_queue_submit2, s.queue_submit2_result)
++        };
++        if let Some(err) = injected {
++            return err;
++        }
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(queue, count, submits, fence) }
++    }
++
++    unsafe extern "system" fn hook_queue_wait_idle(queue: vk::Queue) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.queue_wait_idle += 1;
++            s.real_queue_wait_idle
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(queue) }
++    }
++
++    unsafe extern "system" fn hook_device_wait_idle(device: vk::Device) -> vk::Result {
++        let (real, injected) = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.device_wait_idle += 1;
++            (s.real_device_wait_idle, s.device_wait_idle_result)
++        };
++        if let Some(err) = injected {
++            return err;
++        }
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device) }
++    }
++
++    unsafe extern "system" fn hook_surface_caps(
++        physical: vk::PhysicalDevice,
++        surface: vk::SurfaceKHR,
++        caps: *mut vk::SurfaceCapabilitiesKHR,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.surface_caps += 1;
++            s.real_surface_caps
++        };
++        // SAFETY: forwarding to the live instance function.
++        unsafe { real(physical, surface, caps) }
++    }
++
++    unsafe extern "system" fn hook_create_swapchain(
++        device: vk::Device,
++        info: *const vk::SwapchainCreateInfoKHR<'_>,
++        alloc: *const vk::AllocationCallbacks<'_>,
++        out: *mut vk::SwapchainKHR,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.create_swapchain += 1;
++            s.real_create_swapchain
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, info, alloc, out) }
++    }
++
++    unsafe extern "system" fn hook_destroy_swapchain(
++        device: vk::Device,
++        swapchain: vk::SwapchainKHR,
++        alloc: *const vk::AllocationCallbacks<'_>,
++    ) {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.destroy_swapchain += 1;
++            s.real_destroy_swapchain
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, swapchain, alloc) }
++    }
++
++    unsafe extern "system" fn hook_acquire_next_image(
++        device: vk::Device,
++        swapchain: vk::SwapchainKHR,
++        timeout: u64,
++        semaphore: vk::Semaphore,
++        fence: vk::Fence,
++        index: *mut u32,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.acquire_next_image += 1;
++            s.real_acquire_next_image
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(device, swapchain, timeout, semaphore, fence, index) }
++    }
++
++    unsafe extern "system" fn hook_queue_present(
++        queue: vk::Queue,
++        info: *const vk::PresentInfoKHR<'_>,
++    ) -> vk::Result {
++        let real = {
++            let mut g = VK_HOOK.lock();
++            let s = g.as_mut().expect("active hook");
++            s.counts.queue_present += 1;
++            s.real_queue_present
++        };
++        // SAFETY: forwarding to the live device function.
++        unsafe { real(queue, info) }
++    }
++
++    unsafe extern "system" fn hook_gdpa(
++        device: vk::Device,
++        name: *const std::ffi::c_char,
++    ) -> vk::PFN_vkVoidFunction {
++        // SAFETY: valid C string passed by ash's loader.
++        let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
++        let found: Option<*const ()> = match bytes {
++            b"vkCreateSwapchainKHR" => Some(hook_create_swapchain as *const ()),
++            b"vkDestroySwapchainKHR" => Some(hook_destroy_swapchain as *const ()),
++            b"vkAcquireNextImageKHR" => Some(hook_acquire_next_image as *const ()),
++            b"vkQueuePresentKHR" => Some(hook_queue_present as *const ()),
++            _ => None,
++        };
++        if let Some(ptr) = found {
++            // SAFETY: function pointer matching the named Vulkan command's signature.
++            return Some(unsafe {
++                std::mem::transmute::<*const (), unsafe extern "system" fn()>(ptr)
++            });
++        }
++        let real = VK_HOOK.lock().as_ref().expect("active hook").real_gdpa;
++        // SAFETY: forwarding to the live instance's vkGetDeviceProcAddr.
++        unsafe { real(device, name) }
++    }
++
++    unsafe extern "system" fn hook_gipa(
++        instance: vk::Instance,
++        name: *const std::ffi::c_char,
++    ) -> vk::PFN_vkVoidFunction {
++        // SAFETY: valid C string passed by ash's loader.
++        let bytes = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
++        let found: Option<*const ()> = match bytes {
++            b"vkGetPhysicalDeviceSurfaceCapabilitiesKHR" => Some(hook_surface_caps as *const ()),
++            b"vkGetDeviceProcAddr" => Some(hook_gdpa as *const ()),
++            _ => None,
++        };
++        if let Some(ptr) = found {
++            // SAFETY: function pointer matching the named Vulkan command's signature.
++            return Some(unsafe {
++                std::mem::transmute::<*const (), unsafe extern "system" fn()>(ptr)
++            });
++        }
++        let real = VK_HOOK.lock().as_ref().expect("active hook").real_gipa;
++        // SAFETY: forwarding to the live entry's vkGetInstanceProcAddr.
++        unsafe { real(instance, name) }
++    }
++
++    struct ScopedVkHook<'a> {
++        _lock: MutexGuard<'static, ()>,
++        sc: &'a mut RtSwapchain,
++        orig_vk: ash::Device,
++        orig_surface_api: khr::surface::Instance,
++        orig_swapchain_api: khr::swapchain::Device,
++    }
++
++    impl<'a> ScopedVkHook<'a> {
++        fn install(sc: &'a mut RtSwapchain) -> Self {
++            let lock = VK_HOOK_LOCK.lock();
++            let (entry, _) = sc.device.instance().raw();
++            let raw = sc.device.rt().raw();
++            let state = VkHookState {
++                real_gipa: entry.static_fn().get_instance_proc_addr,
++                real_gdpa: raw.instance.fp_v1_0().get_device_proc_addr,
++                real_create_semaphore: sc.vk.fp_v1_0().create_semaphore,
++                real_get_fence_status: sc.vk.fp_v1_0().get_fence_status,
++                real_wait_for_fences: sc.vk.fp_v1_0().wait_for_fences,
++                real_reset_fences: sc.vk.fp_v1_0().reset_fences,
++                real_create_fence: sc.vk.fp_v1_0().create_fence,
++                real_queue_submit: sc.vk.fp_v1_0().queue_submit,
++                real_queue_submit2: sc.vk.fp_v1_3().queue_submit2,
++                real_queue_wait_idle: sc.vk.fp_v1_0().queue_wait_idle,
++                real_device_wait_idle: sc.vk.fp_v1_0().device_wait_idle,
++                real_surface_caps: sc
++                    .surface_api
++                    .fp()
++                    .get_physical_device_surface_capabilities_khr,
++                real_create_swapchain: sc.swapchain_api.fp().create_swapchain_khr,
++                real_destroy_swapchain: sc.swapchain_api.fp().destroy_swapchain_khr,
++                real_acquire_next_image: sc.swapchain_api.fp().acquire_next_image_khr,
++                real_queue_present: sc.swapchain_api.fp().queue_present_khr,
++                create_semaphore_results: std::collections::VecDeque::new(),
++                get_fence_status_result: None,
++                queue_submit2_result: None,
++                device_wait_idle_result: None,
++                counts: VkCounts::default(),
++            };
++            *VK_HOOK.lock() = Some(state);
++
++            let mut fp10 = sc.vk.fp_v1_0().clone();
++            fp10.create_semaphore = hook_create_semaphore;
++            fp10.get_fence_status = hook_get_fence_status;
++            fp10.wait_for_fences = hook_wait_for_fences;
++            fp10.reset_fences = hook_reset_fences;
++            fp10.create_fence = hook_create_fence;
++            fp10.queue_submit = hook_queue_submit;
++            fp10.queue_wait_idle = hook_queue_wait_idle;
++            fp10.device_wait_idle = hook_device_wait_idle;
++            let mut fp13 = sc.vk.fp_v1_3().clone();
++            fp13.queue_submit2 = hook_queue_submit2;
++            let hooked_vk = ash::Device::from_parts_1_3(
++                sc.vk.handle(),
++                fp10,
++                sc.vk.fp_v1_1().clone(),
++                sc.vk.fp_v1_2().clone(),
++                fp13,
++            );
++
++            let static_fn = ash::StaticFn {
++                get_instance_proc_addr: hook_gipa,
++            };
++            // SAFETY: `hook_gipa` forwards all unhooked commands to the live instance loader.
++            let hooked_entry = unsafe { ash::Entry::from_static_fn(static_fn.clone()) };
++            // SAFETY: live instance handle paired with the hooked loader.
++            let hooked_instance = unsafe { ash::Instance::load(&static_fn, raw.instance.handle()) };
++            let hooked_surface_api = khr::surface::Instance::new(&hooked_entry, raw.instance);
++            let hooked_swapchain_api = khr::swapchain::Device::new(&hooked_instance, &sc.vk);
++
++            let orig_vk = std::mem::replace(&mut sc.vk, hooked_vk);
++            let orig_surface_api = std::mem::replace(&mut sc.surface_api, hooked_surface_api);
++            let orig_swapchain_api = std::mem::replace(&mut sc.swapchain_api, hooked_swapchain_api);
++            Self {
++                _lock: lock,
++                sc,
++                orig_vk,
++                orig_surface_api,
++                orig_swapchain_api,
++            }
++        }
++
++        fn with_state<R>(&self, f: impl FnOnce(&mut VkHookState) -> R) -> R {
++            let mut g = VK_HOOK.lock();
++            f(g.as_mut().expect("active hook"))
++        }
++
++        fn take_counts(&self) -> VkCounts {
++            self.with_state(|s| std::mem::take(&mut s.counts))
++        }
++    }
++
++    impl Drop for ScopedVkHook<'_> {
++        fn drop(&mut self) {
++            self.sc.vk = self.orig_vk.clone();
++            self.sc.surface_api = self.orig_surface_api.clone();
++            self.sc.swapchain_api = self.orig_swapchain_api.clone();
++            *VK_HOOK.lock() = None;
++        }
++    }
++
++    #[test]
++    fn acquire_retries_on_semaphore_oom_and_recovers_on_vulkan() {
++        let (plat, before, size) = (RtPlatform::new(), refusals(), (64, 48));
++        let device = plat.system_default_device().expect("rt device");
++        let Some(surface) = headless_surface(&device) else {
++            return;
++        };
++        // SAFETY: the surface is live, of `device`'s instance, and owned by `sc`.
++        let mut sc = unsafe { RtSwapchain::new(&device, surface) }.expect("swapchain");
++        let f0 = take(&mut sc, size);
++        let cb0 = clear_and_commit(&device, &sc, f0);
++        assert!(sc.present(f0, &cb0));
++        sc.wait_idle("sync before oom test");
++        sc.drain_retired();
++        // Empty both pools so the next acquire must call vkCreateSemaphore for both semaphores.
++        for sem in sc.acquire_pool.drain(..).chain(sc.ready_pool.drain(..)) {
++            // SAFETY: pooled semaphores are idle after wait_idle + drain_retired.
++            unsafe { sc.vk.destroy_semaphore(sem, None) };
++        }
++
++        let hook = ScopedVkHook::install(&mut sc);
++        let host_oom = vk::Result::ERROR_OUT_OF_HOST_MEMORY;
++        let dev_oom = vk::Result::ERROR_OUT_OF_DEVICE_MEMORY;
++        // 6 consecutive OOM retries (> presenter renewal cap of 4):
++        // 1) 1st sem host OOM
++        // 2) 1st sem succeeds (real handle), 2nd sem host OOM -> rolls back 1st sem to acquire_pool
++        // 3..6) 2nd sem device/host OOM while reusing the single rolled-back acquire semaphore
++        hook.with_state(|s| {
++            s.create_semaphore_results.extend([
++                Some(host_oom),
++                None,
++                Some(host_oom),
++                Some(dev_oom),
++                Some(dev_oom),
++                Some(host_oom),
++                Some(dev_oom),
++            ]);
++        });
++
++        assert!(matches!(hook.sc.acquire(size), Acquired::Retry));
++        assert!(hook.sc.acquire_pool.is_empty() && hook.sc.ready_pool.is_empty());
++        assert_eq!(hook.take_counts().acquire_next_image, 0);
++
++        assert!(matches!(hook.sc.acquire(size), Acquired::Retry));
++        assert_eq!(hook.sc.acquire_pool.len(), 1);
++        assert!(hook.sc.ready_pool.is_empty());
++        let rolled_back = hook.sc.acquire_pool[0];
++        let c = hook.take_counts();
++        assert_eq!((c.create_semaphore, c.acquire_next_image), (2, 0));
++
++        for _ in 0..4 {
++            assert!(matches!(hook.sc.acquire(size), Acquired::Retry));
++            assert_eq!(hook.sc.acquire_pool, [rolled_back]);
++            assert!(hook.sc.ready_pool.is_empty() && hook.sc.held.is_none());
++            assert!(!device.is_lost());
++            let c = hook.take_counts();
++            assert_eq!((c.create_semaphore, c.acquire_next_image), (1, 0));
++        }
++
++        // Non-OOM, non-loss error still returns Acquired::Failed after rolling back acquire_sem.
++        hook.with_state(|s| {
++            s.create_semaphore_results
++                .push_back(Some(vk::Result::ERROR_UNKNOWN))
++        });
++        assert!(matches!(hook.sc.acquire(size), Acquired::Failed));
++        assert_eq!(hook.sc.acquire_pool, [rolled_back]);
++        assert!(!device.is_lost());
++        let c = hook.take_counts();
++        assert_eq!((c.create_semaphore, c.acquire_next_image), (1, 0));
++
++        // Once memory is available again, acquire reuses the rolled-back semaphore and recovers.
++        let frame = match hook.sc.acquire(size) {
++            Acquired::Image(f) => f,
++            other => panic!("expected recovery after OOM, got {other:?}"),
++        };
++        let c = hook.take_counts();
++        assert_eq!(c.create_semaphore, 1);
++        assert!(c.acquire_next_image >= 1);
++        assert_eq!(hook.sc.held.expect("held").1, rolled_back);
++
++        let cb1 = clear_and_commit(&device, hook.sc, frame);
++        assert!(hook.sc.present(frame, &cb1));
++        hook.sc.wait_idle("sync before device-loss sem create");
++        hook.sc.drain_retired();
++        for sem in hook
++            .sc
++            .acquire_pool
++            .drain(..)
++            .chain(hook.sc.ready_pool.drain(..))
++        {
++            // SAFETY: pooled semaphores are idle.
++            unsafe { hook.orig_vk.destroy_semaphore(sem, None) };
++        }
++        let _ = hook.take_counts();
++
++        // VK_ERROR_DEVICE_LOST on 2nd semaphore rolls back the 1st, notes loss, and returns Lost.
++        hook.with_state(|s| {
++            s.create_semaphore_results
++                .extend([None, Some(vk::Result::ERROR_DEVICE_LOST)]);
++        });
++        assert!(matches!(hook.sc.acquire(size), Acquired::Lost));
++        assert!(device.is_lost());
++        assert_eq!(hook.sc.acquire_pool.len(), 1);
++        let c = hook.take_counts();
++        assert_eq!((c.create_semaphore, c.acquire_next_image), (2, 0));
++
++        assert!(matches!(hook.sc.acquire(size), Acquired::Lost));
++        assert_eq!(hook.take_counts().total(), 0);
++
++        drop(hook);
++        drop(sc);
++        assert_eq!(refusals(), before);
++    }
++
++    #[test]
++    fn acquire_stops_on_device_loss_in_drain_retired_on_vulkan() {
++        for stale_remake in [false, true] {
++            let (plat, before, size) = (RtPlatform::new(), refusals(), (64, 48));
++            let device = plat.system_default_device().expect("rt device");
++            let Some(surface) = headless_surface(&device) else {
++                return;
++            };
++            // SAFETY: the surface is live, of `device`'s instance, and owned by `sc`.
++            let mut sc = unsafe { RtSwapchain::new(&device, surface) }.expect("swapchain");
++            let f0 = take(&mut sc, size);
++            let cb0 = clear_and_commit(&device, &sc, f0);
++            assert!(sc.present(f0, &cb0));
++            sc.wait_idle("sync before drain_retired loss");
++            sc.drain_retired();
++
++            let raw_before = sc.chain.as_ref().map(|c| c.raw);
++            if stale_remake {
++                let _held = take(&mut sc, size);
++                // SAFETY: valid create info on live device.
++                let dirty_sem = unsafe {
++                    sc.vk
++                        .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
++                }
++                .expect("dirty semaphore");
++                sc.dirty.push((dirty_sem, Dirty::Unsettled));
++                sc.stale = true;
++            }
++            // Insert two real pending fences so drain_retired -> collect -> poll_fences polls them.
++            let f1 =
++                // SAFETY: valid create info on live device.
++                unsafe { sc.vk.create_fence(&vk::FenceCreateInfo::default(), None) }
++                    .expect("fence 1");
++            let f2 =
++                // SAFETY: valid create info on live device.
++                unsafe { sc.vk.create_fence(&vk::FenceCreateInfo::default(), None) }
++                    .expect("fence 2");
++            let pending = &mut sc.fences.get_or_insert_with(Fences::default).pending;
++            pending.push_front((2, f2));
++            pending.push_front((1, f1));
++
++            let hook = ScopedVkHook::install(&mut sc);
++            hook.with_state(|s| s.get_fence_status_result = Some(vk::Result::ERROR_DEVICE_LOST));
++            let ask_size = if stale_remake { (80, 40) } else { size };
++            assert!(matches!(hook.sc.acquire(ask_size), Acquired::Lost));
++            assert!(device.is_lost());
++            let c = hook.take_counts();
++            assert_eq!(
++                c,
++                VkCounts {
++                    get_fence_status: 1,
++                    ..VkCounts::default()
++                },
++                "stale_remake={stale_remake}: {c:?}"
++            );
++            assert_eq!(hook.sc.chain.as_ref().map(|c| c.raw), raw_before);
++            assert!(hook.sc.settling.is_none());
++
++            drop(hook);
++            drop(sc);
++            assert_eq!(refusals(), before);
++        }
++    }
++
++    #[test]
++    fn remake_stops_on_device_loss_in_retire_clean_dirty_on_vulkan() {
++        for with_current in [true, false] {
++            let (plat, before, size) = (RtPlatform::new(), refusals(), (64, 48));
++            let device = plat.system_default_device().expect("rt device");
++            let Some(surface) = headless_surface(&device) else {
++                return;
++            };
++            // SAFETY: the surface is live, of `device`'s instance, and owned by `sc`.
++            let mut sc = unsafe { RtSwapchain::new(&device, surface) }.expect("swapchain");
++            let f0 = take(&mut sc, size);
++            let cb0 = clear_and_commit(&device, &sc, f0);
++            assert!(sc.present(f0, &cb0));
++            sc.wait_idle("sync before retire clean_dirty loss");
++            sc.drain_retired();
++
++            let old_raw = sc.chain.as_ref().map(|c| c.raw);
++            // SAFETY: valid create info on live device.
++            let dirty_sem = unsafe {
++                sc.vk
++                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
++            }
++            .expect("dirty semaphore");
++            if with_current {
++                sc.dirty.push((dirty_sem, Dirty::Unsettled));
++                sc.stale = true;
++            } else {
++                let old = sc.chain.take().expect("current chain");
++                sc.retired.push(old);
++                // Keep `old` uncollected by drain_retired() so remake() would otherwise call
++                // end_retired() right after retire() returns None.
++                sc.presents.complete = 0;
++                sc.dirty.push((dirty_sem, Dirty::Consumed));
++            }
++
++            let hook = ScopedVkHook::install(&mut sc);
++            hook.with_state(|s| {
++                if with_current {
++                    s.queue_submit2_result = Some(vk::Result::ERROR_DEVICE_LOST);
++                }
++                s.device_wait_idle_result = Some(vk::Result::ERROR_DEVICE_LOST);
++            });
++            assert!(matches!(hook.sc.acquire((80, 40)), Acquired::Lost));
++            assert!(device.is_lost());
++            let c = hook.take_counts();
++            assert_eq!(
++                c,
++                VkCounts {
++                    queue_submit2: usize::from(with_current),
++                    device_wait_idle: 1,
++                    ..VkCounts::default()
++                },
++                "with_current={with_current}: {c:?}"
++            );
++            assert!(hook.sc.dirty.is_empty());
++            if with_current {
++                assert_eq!(hook.sc.chain.as_ref().map(|c| c.raw), old_raw);
++                assert!(hook.sc.retired.is_empty());
++            } else {
++                assert!(hook.sc.chain.is_none());
++                assert_eq!(hook.sc.retired.len(), 1);
++            }
++
++            drop(hook);
++            drop(sc);
++            assert_eq!(refusals(), before);
++        }
++    }
++
      /// Once rt's device is lost, by `lose`, which answers the loss it made, a window's swapchain
      /// over a headless surface on the GPU the test holds makes no Vulkan call on it but its end's
      /// destroys (the module doc, "A lost device"): rt names that loss; a frame committed before it
+     /// presents nothing; every draw, at its size or another, answers [`Acquired::Lost`] with no
+     /// take, present or create counted and the swapchain made at the first draw kept, retiring
+     /// none; a command buffer committed after it fails with the device lost, not in flight; and
+-    /// the swapchain's end commits no clear for the image taken and not presented, and waits on
+-    /// nothing. rt refuses nothing on the way, and the loss is logged.
++    /// the swapchain's end commits no settling acquire for the image taken and not presented, and
++    /// waits on nothing. rt refuses nothing on the way, and the loss is logged.
+     fn lost_swapchain(lose: impl FnOnce(&RtDevice, &mut RtSwapchain) -> rt::DeviceLoss) {
+         let platform = RtPlatform::new();
+         let device = (platform.system_default_device()).expect("an rt device on the GPU it holds");
+@@ -1912,8 +2929,8 @@ mod tests {
+             Some(rt::CommandBufferError::DeviceLost { in_flight: false }),
+             "a commit after the loss"
+         );
+-        // The end's retire: the image taken and not presented gets no clear, and no queue is made
+-        // for one.
++        // The end's retire: the image taken and not presented gets no settling acquire, and no
++        // queue is made for one.
+         let chain = swapchain.retire();
+         assert!(chain.is_some() && swapchain.settling.is_none());
+         swapchain.retired.extend(chain);
 diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
 index 475cda9ab9a57cffe7c6e16083c440be6d7c7f20..c02955dbf90fea31a2e4259a364986e46bc69463 100644
 --- a/crates/reims-vgpu/src/graphics/rt_window.rs
