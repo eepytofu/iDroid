@@ -635,6 +635,134 @@ void test_concurrent_rename_during_adpf_selection() {
         "ADPF session count matches ranked threads with no out-of-bounds read");
 }
 
+void test_driver_and_display_reader_classification() {
+  for (const char* comm :
+       {"mali-event-hand", "mali-event-hand\n", "ImageReader-117", "ImageReader-117\n"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kVgpu, comm);
+  }
+  for (const char* comm : {"rvg-event-waits", "rvg-event-waits\n", "rvg-compile-0"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kLibrary, comm);
+  }
+  for (const char* comm :
+       {"ImageReader", "mali-event", "mali-utility-wo", "mali-mem-purge", "mali-cmar-backe"}) {
+    check(FrameHint::classify_comm(comm) == FrameHint::ThreadKind::kHost, comm);
+  }
+
+  // On capped devices (e.g. OnePlus CPH2651), ImageReader-* and mali-event-hand spawn before
+  // m2v-submit, m2v-complete, gpu-service, and display-link. Keeping them in kVgpu prevents early
+  // TIDs from evicting any of the four kFrame threads while still ranking them ahead of kHost when
+  // slots allow, and rvg-event-waits stays excluded in kLibrary.
+  static const std::vector<FrameHint::Thread>* comm_table = nullptr;
+  const std::vector<FrameHint::Thread> entries = {
+      {101, "gpu-host"},
+      {102, "Binder:gpu_1"},
+      {110, "ImageReader-117"},
+      {115, "mali-event-hand"},
+      {120, "rvg-event-waits"},
+      {125, "rvg-compile-0"},
+      {500, "m2v-submit"},
+      {501, "m2v-complete"},
+      {502, "gpu-service"},
+      {503, "display-link"},
+      {600, "reims-vgpu.wind"},
+      {950, "reporter"},
+  };
+  comm_table = &entries;
+  auto comm_seams = [] {
+    auto seams = test_seams();
+    seams.thread_kind = [](int32_t tid) {
+      for (const FrameHint::Thread& entry : *comm_table)
+        if (entry.tid == tid) return FrameHint::classify_comm(entry.comm.c_str());
+      return FrameHint::ThreadKind::kHost;
+    };
+    return seams;
+  };
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 5;
+    fake.refuse_above = 5;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.asked == std::vector<size_t>({10, 5}),
+          "5-cap session excludes rvg-event-waits and rvg-compile-0 first and falls back to five");
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502}),
+          "under cap 5, early-TID ImageReader-117 and mali-event-hand stay behind m2v-submit, m2v-complete, and gpu-service");
+  }
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 6;
+    fake.refuse_above = 6;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.asked == std::vector<size_t>({10, 6}),
+          "6-cap session excludes kLibrary threads first and falls back to six");
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503}),
+          "under cap 6, all four kFrame threads (m2v-submit, m2v-complete, gpu-service, display-link) stay ahead of ImageReader-117 and mali-event-hand");
+  }
+
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 950;
+    fake.cap = 8;
+    fake.refuse_above = 8;
+    for (const FrameHint::Thread& entry : entries) fake.threads.push_back(entry.tid);
+    FrameHint hint(seam_say, comm_seams(), &fake);
+    second(hint);
+    check(fake.made.size() == 2 &&
+              fake.made[1] == std::vector<int32_t>({950, 600, 500, 501, 502, 503, 110, 115}),
+          "with slots past kFrame, ImageReader-117 and mali-event-hand outrank earlier kHost threads while rvg-event-waits remains excluded");
+  }
+
+  // Under the 32-thread cap with 30 sleeping rvg-queue-* daemons, ImageReader-* and
+  // mali-event-hand must not lose slots to sleeping queues on initial fill or when new
+  // foreground lanes arrive.
+  {
+    Fake fake;
+    g = &fake;
+    fake.self = 10;
+    fake.threads = {10, 11};
+    FrameHint hint(seam_say, test_seams(), &fake);
+    auto has_tid = [](const std::vector<int32_t>& tids, int32_t want) {
+      return std::find(tids.begin(), tids.end(), want) != tids.end();
+    };
+    fake.now = 1000000000;
+    hint.report(5000000, 8333333, true, true);
+    std::vector<FrameHint::Thread> snap = {
+        {10, "display-link-rx", 4}, {11, "reims-vgpu.wind", 6}, {12, "m2v-submit", 8},
+        {13, "m2v-complete", 7},    {14, "gpu-service", 5},     {15, "display-link", 3},
+        {16, "rvg-control", 9},     {110, "ImageReader-117", 4}, {115, "mali-event-hand", 5},
+    };
+    for (int32_t tid = 200; tid < 230; ++tid)
+      snap.push_back({tid, "rvg-queue-" + std::to_string(tid - 200), 10});
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.sets == 1 && fake.set_to.back().size() == 32 &&
+              has_tid(fake.set_to.back(), 110) && has_tid(fake.set_to.back(), 115),
+          "ImageReader-117 and mali-event-hand rank ahead of sleeping rvg-queue-* on 32-thread fill");
+    snap.push_back({4201, "rvg-lane-0x1000", 0});
+    snap.push_back({4202, "rvg-lane-0x2000", 0});
+    fake.now += 2000000000;
+    hint.offer_threads(snap);
+    hint.report(5000000, 8333333, true, true);
+    check(fake.sets == 2 && fake.set_to.back().size() == 32 &&
+              has_tid(fake.set_to.back(), 110) && has_tid(fake.set_to.back(), 115) &&
+              has_tid(fake.set_to.back(), 4201) && has_tid(fake.set_to.back(), 4202),
+          "fresh foreground lanes evict sleeping rvg-queue-* before ImageReader-117 and mali-event-hand");
+  }
+}
+
 void test_parse_proc_stat() {
   std::string comm;
   uint64_t ticks = 0;
@@ -662,8 +790,10 @@ void test_parse_proc_stat() {
             FrameHint::classify_vgpu_role("rvg-lane-0x1000") == FrameHint::VgpuRole::kLane &&
             FrameHint::classify_vgpu_role("rvg-queue-0") == FrameHint::VgpuRole::kQueue &&
             FrameHint::classify_vgpu_role("rvg-helper") == FrameHint::VgpuRole::kOther &&
-            FrameHint::classify_vgpu_role("rvg-surfaces-0") == FrameHint::VgpuRole::kOther,
-        "kVgpu sub-roles rank control/ring0, lanes, queues and support workers");
+            FrameHint::classify_vgpu_role("rvg-surfaces-0") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("ImageReader-117") == FrameHint::VgpuRole::kOther &&
+            FrameHint::classify_vgpu_role("mali-event-hand") == FrameHint::VgpuRole::kOther,
+        "kVgpu sub-roles rank control/ring0, lanes, support/driver workers and queues");
 }
 
 void test_active_vgpu_evicts_sleeping_queues_without_idle_churn() {
@@ -855,6 +985,7 @@ int main() {
   test_library_threads_excluded_at_all_counts();
   test_live_tid_retry_on_transient_exit();
   test_concurrent_rename_during_adpf_selection();
+  test_driver_and_display_reader_classification();
   test_parse_proc_stat();
   test_active_vgpu_evicts_sleeping_queues_without_idle_churn();
   test_same_tid_activity_and_tier_precedence();

@@ -3,6 +3,7 @@
 <resources>
     <string name="gpu_required">iOS нужен GPU, который может рисовать для неё, а этот не может. Установленное сохраняется.</string>
     <string name="gpu_unsupported">GPU не может рисовать для iOS: это устройство не поддерживается.</string>
+    <string name="gpu_required_before">В прежних версиях для отрисовки iOS на этом устройстве автоматически использовался процессор. Теперь этот режим можно выбрать внизу страницы. Всё, что уже установлено, сохранится.</string>
     <string name="gpu_required_android">Аппаратный рендеринг требует Android 11 или новее: это устройство не поддерживается.</string>
     <string name="gpu_required_build">В этой сборке приложения нет поддержки GPU.</string>
     <string name="gpu_required_report">Чтобы сообщить о GPU этого устройства, скопируйте детали ниже.</string>

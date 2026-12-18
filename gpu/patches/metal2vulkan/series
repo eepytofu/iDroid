@@ -67,4 +67,7 @@ A-placed-texture-s-write-leaves-the-next-pass-s-vert.patch
 A-pass-moves-the-placed-textures-it-renders-into-in-.patch
 Runtime-disable-AFBC-on-2D-color-OPTIMAL-images-for-.patch
 Runtime-keep-declared-Shared-heap-coherence-on-Mali-.patch
+Runtime-reject-GPU-calibration-that-predates-command.patch
 BGR10_XR-blends-needing-dual-source-fall-back-to-sha.patch
+Runtime-narrow-shared_range-of-buffer-backed-texture.patch
+Runtime-lay-textures-over-host-memory-in-place-via-D.patch

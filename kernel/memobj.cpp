@@ -653,6 +653,73 @@ bool find_local_covering(uint64_t addr, uint64_t len, LocalMap* out) {
   return false;
 }
 
+struct SnapshotBacking {
+  SnapshotBacking() = default;
+  SnapshotBacking(const SnapshotBacking&) = delete;
+  SnapshotBacking& operator=(const SnapshotBacking&) = delete;
+  ~SnapshotBacking() { if (entry_id > 0) port_gone(static_cast<uint64_t>(entry_id)); }
+  int entry_id = 0;
+  uint64_t file_off = 0;
+};
+
+// Protection changes split LocalMaps without changing the immutable bytes. The records
+// never overlap: their total coverage and consistent file offsets prove one snapshot.
+bool find_snapshot_locked(uint64_t addr, uint64_t len, int* id, uint64_t* offset) {
+  const uint64_t end = addr + len;
+  uint64_t covered = 0, file_off = 0;
+  int entry_id = 0;
+  for (int i = 0; i < g_local_used; ++i) {
+    const LocalMap& m = g_local[i];
+    if (m.hi <= addr || m.lo >= end) continue;
+    if (m.entry_id <= 0 || !m.cow_ro || !m.immutable || m.shared) return false;
+    const uint64_t lo = std::max(addr, m.lo), hi = std::min(end, m.hi);
+    const uint64_t off = m.file_off + (lo - m.lo), before = lo - addr;
+    if (off < before) return false;
+    if (!covered) {
+      entry_id = m.entry_id;
+      file_off = off - before;
+    } else if (m.entry_id != entry_id || off - before != file_off) return false;
+    covered += hi - lo;
+    if (covered == len) {
+      *id = entry_id;
+      *offset = file_off;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool find_local_snapshot(uint64_t addr, uint64_t len, SnapshotBacking* out) {
+  int id = 0;
+  uint64_t offset = 0;
+  {
+    LocalGuard lg;
+    // Shared replacement can temporarily remove the final CoW record before
+    // its mmap. Wait for that transition even when the count looks empty.
+    if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
+    if (!find_snapshot_locked(addr, len, &id, &offset)) return false;
+  }
+  // Never wait for the cross-process table while holding the write-fault lock.
+  // The source can change or its ID can be recycled before retain, so validate
+  // the current mapping again while the retained entry is protected from reuse.
+  bool immutable = false;
+  if (!retain(id, &immutable)) return false;
+  SnapshotBacking pin;
+  pin.entry_id = id;
+  if (!immutable) return false;
+  {
+    LocalGuard lg;
+    int current_id = 0;
+    uint64_t current_offset = 0;
+    if (!find_snapshot_locked(addr, len, &current_id, &current_offset) ||
+        current_id != id || current_offset != offset) return false;
+  }
+  out->entry_id = id;
+  out->file_off = offset;
+  pin.entry_id = 0;
+  return true;
+}
+
 // A host VMA can cover multiple adjacent CoW records. Every byte must be logically writable.
 bool writable_cow_range(uint64_t addr, uint64_t end) {
   if (g_cow_count.load(std::memory_order_relaxed) == 0) return false;
@@ -1434,40 +1501,34 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   ensure_table();
 
-  // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
-  LocalMap sm;
-  if (find_local_covering(src, size, &sm) && sm.cow_ro && sm.immutable) {
-    bool imm = false;
-    if (retain(sm.entry_id, &imm) && imm) {
-      int fd = fd_for(sm.entry_id, /*rdonly=*/true);
-      if (fd >= 0) {
-        uint64_t foff = sm.file_off + (src - sm.lo);
-        bool mapped_ok = false;
-        {
-          LocalGuard lg;
-          remove_overlap_locked(dst, dst + size);
-          LocalMap dm{dst, dst + size, sm.entry_id, foff, dst_prot, true, false, true};
-          if (insert_slot_locked(dm)) {
-            vm::note_ro_cache_write(dst, size);
-            void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED,
-                           fd, static_cast<off_t>(foff));
-            if (r != MAP_FAILED) {
-              mapped_ok = true;
-            } else {
-              remove_overlap_locked(dst, dst + size);
-            }
+  // Fast path 1: src is already backed by a clean immutable CoW snapshot.
+  SnapshotBacking sm;
+  if (find_local_snapshot(src, size, &sm)) {
+    int fd = fd_for(sm.entry_id, /*rdonly=*/true);
+    if (fd >= 0) {
+      uint64_t foff = sm.file_off;
+      bool mapped_ok = false;
+      {
+        LocalGuard lg;
+        remove_overlap_locked(dst, dst + size);
+        LocalMap dm{dst, dst + size, sm.entry_id, foff, dst_prot, true, false, true};
+        if (insert_slot_locked(dm)) {
+          vm::note_ro_cache_write(dst, size);
+          void* r = mmap(reinterpret_cast<void*>(dst), size, snap_prot, MAP_PRIVATE | MAP_FIXED,
+                         fd, static_cast<off_t>(foff));
+          if (r != MAP_FAILED) {
+            mapped_ok = true;
+          } else {
+            remove_overlap_locked(dst, dst + size);
           }
         }
-        close(fd);
-        port_gone(static_cast<uint64_t>(sm.entry_id));
-        if (mapped_ok) {
-          bump_maps_gen();
-          ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
-               (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
-          return 0;
-        }
-      } else {
-        port_gone(static_cast<uint64_t>(sm.entry_id));
+      }
+      close(fd);
+      if (mapped_ok) {
+        bump_maps_gen();
+        ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
+             (unsigned long long)src, (unsigned long long)size, (unsigned long long)dst, sm.entry_id);
+        return 0;
       }
     }
   }
@@ -1557,21 +1618,24 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     addr = vm::round_down(offset);
     if (!vm::range_in_guest(addr, len)) return 1;
 
-    // Check LocalMap FIRST (O(1), no /proc/self/maps scan, no throwaway backing file!).
-    // Supports both whole-entry reuse and sub-range views into an existing shared/CoW entry.
-    LocalMap lm;
-    if (find_local_covering(addr, len, &lm)) {
-      uint64_t sub_off = lm.file_off + (addr - lm.lo);
-      if (want_copy && lm.cow_ro && lm.immutable) {
-        int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/1);
+    // Reuse local mappings before a /proc lookup or a new backing file. An immutable
+    // snapshot can span distinct logical protections; shared extraction is unchanged.
+    if (want_copy) {
+      SnapshotBacking lm;
+      if (find_local_snapshot(addr, len, &lm)) {
+        int idx = new_view(lm.entry_id, lm.file_off, len, /*imm_filter=*/1);
         if (idx > 0) {
           *size = len;
           *name = port_for(idx);
           ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d (+%#llx) as %d",
-               (unsigned long long)offset, lm.entry_id, (unsigned long long)sub_off, idx);
+               (unsigned long long)offset, lm.entry_id, (unsigned long long)lm.file_off, idx);
           return 0;
         }
-      } else if (!want_copy && lm.shared && !lm.immutable) {
+      }
+    } else {
+      LocalMap lm;
+      if (find_local_covering(addr, len, &lm) && lm.shared && !lm.immutable) {
+        uint64_t sub_off = lm.file_off + (addr - lm.lo);
         int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/0);
         if (idx > 0) {
           *size = len;
@@ -1732,27 +1796,37 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     } else {
       // Shared extract (VM_SHARE or plain named entry): replace each VMA slice of the owner's
       // range with MAP_SHARED onto fd at its relative offset, preserving per-VMA PROT_EXEC.
-      for (const auto& s : slices) {
-        void* sr = mmap(reinterpret_cast<void*>(s.lo), s.hi - s.lo, s.prot,
-                        MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s.lo - addr));
-        if (sr == MAP_FAILED) {
-          const int err = errno;
-          bump_maps_gen();
-          close(fd);
-          port_gone(static_cast<uint64_t>(idx));
-          return err == EACCES ? 2 : 1;
+      int map_error = 0;
+      {
+        // READ-only CoW records survive prepare_write. Invalidate them before
+        // replacement, and publish the new records under the same lookup lock.
+        // No guest bytes are read or written in this critical section.
+        LocalGuard lg;
+        remove_overlap_locked(addr, addr + len);
+        for (const auto& s : slices) {
+          void* sr = mmap(reinterpret_cast<void*>(s.lo), s.hi - s.lo, s.prot,
+                          MAP_SHARED | MAP_FIXED, fd, static_cast<off_t>(s.lo - addr));
+          if (sr == MAP_FAILED) {
+            map_error = errno;
+            break;
+          }
+          if (s.prot & PROT_EXEC) {
+            __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
+          }
         }
-        if (s.prot & PROT_EXEC) {
-          __builtin___clear_cache(reinterpret_cast<char*>(s.lo), reinterpret_cast<char*>(s.hi));
+        if (!map_error) {
+          for (const auto& s : slices) {
+            insert_slot_locked({s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false});
+          }
         }
+        bump_maps_gen();
+      }
+      if (map_error) {
+        close(fd);
+        port_gone(static_cast<uint64_t>(idx));
+        return map_error == EACCES ? 2 : 1;
       }
       vm::note_ro_cache_write(addr, len);
-      LocalGuard lg;
-      remove_overlap_locked(addr, addr + len);
-      for (const auto& s : slices) {
-        insert_slot_locked({s.lo, s.hi, idx, s.lo - addr, s.prot, false, true, false});
-      }
-      bump_maps_gen();
     }
   }
 

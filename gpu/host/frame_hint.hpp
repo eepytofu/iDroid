@@ -30,17 +30,18 @@
 // on a OnePlus CPH2651) but accept the advertised count (5). After a refusal, try that count if
 // smaller, then halve down to one. Prefer the thread reporting the frame, then the window and
 // core translation/display threads (`reims-vgpu.wind`, `m2v-submit`, `m2v-complete`,
-// `gpu-service`, `display-link`), then frame-critical vGPU control/queue/lane/helper/surface
+// `gpu-service`, `display-link`), then frame-critical vGPU, display-reader, and GPU driver event
 // threads (`rvg-control`, `rvg-refresh`, `rvg-ring0-*`, `rvg-queue-*`, `rvg-lane-*`,
-// `rvg-helper`, `rvg-surfaces-*`),
-// then the host's own threads, then the library's background workers (its shader compile pool and
-// age timers): under a cap of five neither early-TID vGPU threads nor workers displace core frame
+// `rvg-helper`, `rvg-surfaces-*`, `ImageReader-*`, `mali-event-hand`), then the host's own
+// threads, then the library's background workers (its shader compile pool and age timers): under
+// a cap of five or six neither early-TID vGPU/driver threads nor workers displace core frame
 // threads. Within `kVgpu`, sleeping daemon `rvg-queue-*` threads from boot can outnumber the
 // remaining slots of a 32-thread session and carry lower TIDs than late foreground `rvg-lane-*`
 // and `rvg-ring0-*` workers: rank active `kVgpu` threads (by `/proc/self/task/<tid>/stat`
 // `utime + stime` delta, with hysteresis against single-tick rollover) ahead of held and freshly
 // spawned `rvg-control`/`rvg-refresh`/`rvg-ring0-*` and `rvg-lane-*` workers, then held idle
-// `rvg-queue-*`/support members ahead of remaining unheld idle threads so `setThreads` does not
+// `kVgpu` members ahead of remaining unheld idle threads (with shared support, display-reader,
+// and driver-event threads ahead of sleeping `rvg-queue-*` threads) so `setThreads` does not
 // ping-pong when rendering pauses.
 //
 // Never hand over more than 32 ids, however many threads there are: a refusal is recoverable,
@@ -92,13 +93,14 @@ class FrameHint {
 
  public:
   // What a thread is, for the fallback ranking: the window that draws the frame, a core
-  // translation/display thread, a frame-critical vGPU control/queue/lane/surface thread, the
+  // translation/display thread, a frame-critical vGPU/display-reader/driver-event thread, the
   // host's other threads, and the library's background workers.
   enum class ThreadKind { kWindow, kFrame, kVgpu, kHost, kLibrary };
 
-  // Sub-roles within ThreadKind::kVgpu so foreground control/ring0 and decoder lanes outrank
-  // sleeping boot-time per-client queues under the 32-thread session cap.
-  enum class VgpuRole : uint8_t { kControl, kLane, kQueue, kOther };
+  // Sub-roles within ThreadKind::kVgpu so foreground control/ring0, decoder lanes, and shared
+  // support/display-reader/driver-event threads outrank sleeping boot-time per-client queues
+  // under the 32-thread session cap.
+  enum class VgpuRole : uint8_t { kControl, kLane, kOther, kQueue };
 
   struct Thread {
     int32_t tid = 0;
@@ -130,7 +132,8 @@ class FrameHint {
     if (strncmp(comm, "rvg-control", 11) == 0 || strncmp(comm, "rvg-refresh", 11) == 0 ||
         strncmp(comm, "rvg-ring0-", 10) == 0 || matches_worker(comm, "rvg-queue", 9) ||
         matches_worker(comm, "rvg-lane", 8) || matches_worker(comm, "rvg-helper", 10) ||
-        strncmp(comm, "rvg-surfaces-", 13) == 0)
+        strncmp(comm, "rvg-surfaces-", 13) == 0 || strncmp(comm, "ImageReader-", 12) == 0 ||
+        strncmp(comm, "mali-event-hand", 15) == 0)
       return ThreadKind::kVgpu;
     if (strncmp(comm, "reims-vgpu", 10) == 0 || strncmp(comm, "rvg-", 4) == 0)
       return ThreadKind::kLibrary;
@@ -331,8 +334,10 @@ class FrameHint {
 
   // What `tid` is, from one comm read: `reims-vgpu.wind` draws the window; the translator's
   // submit and completion threads and this host's service and display threads carry the frame;
-  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, and surface threads (shortened
-  // on Linux to `rvg-*` inside `thread_times.rs`) form their own tier below core frame threads so
+  // `reims-vgpu.graphics-*` control, refresh, ring0, queue, lane, helper, and surface threads
+  // (shortened on Linux to `rvg-*` inside `thread_times.rs`), the `AImageReader` output listener
+  // (`ImageReader-*`), and the Mali CSF event handler (`mali-event-hand`, spawned internally by
+  // `libGLES_mali.so` during `vkCreateDevice`) form their own tier below core frame threads so
   // early TIDs cannot evict them on capped devices; the rest of the library's `rvg-*` /
   // `reims-vgpu*` threads are background workers.
   static ThreadKind thread_kind(int32_t tid) {
@@ -488,10 +493,11 @@ class FrameHint {
 
   // Rank eligible threads (excluding kLibrary) using the already-captured classification: the
   // thread reporting the frame, the window thread that draws it, the core translation/display
-  // threads, the frame-critical vGPU threads, then the host's other threads. Within kVgpu, rank
-  // recently active workers (with hysteresis), then held foreground control/ring0 and lane
-  // threads, then freshly arrived 0-tick control/ring0 and lane threads, then held idle queues
-  // and support workers, and finally remaining unheld idle threads by role and TID.
+  // threads, the frame-critical vGPU, display-reader, and driver-event threads, then the host's
+  // other threads. Within kVgpu, rank recently active workers (with hysteresis), then held
+  // foreground control/ring0 and lane threads, then freshly arrived 0-tick control/ring0 and
+  // lane threads, then held idle support/display-reader/driver-event and queue workers, and
+  // finally remaining unheld idle threads by role and TID.
   std::vector<int32_t> preferred(const std::vector<ClassifiedThread>& classified) const {
     struct VgpuCandidate {
       int32_t tid;

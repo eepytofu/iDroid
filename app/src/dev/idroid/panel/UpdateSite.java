@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.net.URI;
+import java.net.URISyntaxException;
+
 /**
  * Where GitHub's site says what its API does of the project's releases, and how it is read
  * (UpdateCheck). The API answers 60 requests in an hour to an address, which many share (a
@@ -44,16 +47,34 @@ final class UpdateSite {
      */
     static String tagOf(String location) {
         if (location == null) return null;
-        String at = location.startsWith("/") ? "https://github.com" + location : location;
-        final String prefix = SITE + "/releases/tag/";
-        int from = at.indexOf(prefix);
-        if (from < 0) return null;
-        String tag = at.substring(from + prefix.length());
-        int end = tag.indexOf('?');
-        if (end < 0) end = tag.indexOf('#');
-        if (end >= 0) tag = tag.substring(0, end);
-        while (tag.endsWith("/")) tag = tag.substring(0, tag.length() - 1);
-        return tag.isEmpty() ? null : tag;
+        try {
+            URI uri = new URI(location);
+            if (uri.isAbsolute()) {
+                String authority = uri.getRawAuthority();
+                // Restrict the authority to ASCII before Unicode case folding.
+                if (!"https".equalsIgnoreCase(uri.getScheme())
+                        || authority == null || !authority.matches("[A-Za-z0-9.:]+")
+                        || !("github.com".equalsIgnoreCase(authority)
+                        || "github.com:443".equalsIgnoreCase(authority))) return null;
+            } else if (!location.startsWith("/") || location.startsWith("//")) {
+                // Only an origin-relative path, not a network-path reference.
+                return null;
+            }
+            String prefix = "/" + REPO + "/releases/tag/";
+            String path = uri.getRawPath();
+            if (path == null || !path.startsWith(prefix)) return null;
+            String tag = path.substring(prefix.length());
+            while (tag.endsWith("/")) tag = tag.substring(0, tag.length() - 1);
+            if (tag.isEmpty()) return null;
+            // Do not accept ambiguous path components, including encoded dot segments.
+            String[] parts = uri.getPath().substring(prefix.length()).split("/");
+            if (parts.length == 0) return null;
+            for (String part : parts)
+                if (part.isEmpty() || part.equals(".") || part.equals("..")) return null;
+            return tag;
+        } catch (URISyntaxException e) {
+            return null;
+        }
     }
 
     /** The version a release's tag names, as the API's did: "v0.9" is "0.9". */

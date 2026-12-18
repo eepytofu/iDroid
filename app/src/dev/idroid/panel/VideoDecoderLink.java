@@ -210,19 +210,17 @@ final class VideoDecoderLink implements Closeable {
                 if (!caps.isFormatSupported(format)) continue;
                 int required = tenBit ? CodecCapabilities.COLOR_FormatYUVP010 :
                         CodecCapabilities.COLOR_FormatYUV420Flexible;
-                boolean readable = false;
-                for (int color : caps.colorFormats)
+                boolean readable = false, semiPlanar = false;
+                for (int color : caps.colorFormats) {
                     if (color == required) readable = true;
+                    if (color == CodecCapabilities.COLOR_FormatYUV420SemiPlanar) semiPlanar = true;
+                }
                 if (!readable) continue;
                 if (Build.VERSION.SDK_INT >= 30 && caps.isFeatureSupported(CodecCapabilities.FEATURE_LowLatency))
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                if (!tenBit) {
-                    for (int color : caps.colorFormats) {
-                        if (color == CodecCapabilities.COLOR_FormatYUV420SemiPlanar) {
-                            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, color);
-                            break;
-                        }
-                    }
+                if (!tenBit && semiPlanar && format.containsKey(MediaFormat.KEY_WIDTH)) {
+                    format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420SemiPlanar);
+                    if (!caps.isFormatSupported(format)) format.setInteger(MediaFormat.KEY_COLOR_FORMAT, required);
                 }
                 return info.getName();
             }
@@ -232,14 +230,46 @@ final class VideoDecoderLink implements Closeable {
 
     static MediaCodec decoder(MediaFormat format, String mime, boolean tenBit) throws IOException {
         String name = select(format, mime, tenBit);
+        // AVC can crop its last 16-line macroblock row. Probe the coded height
+        // only if the visible size was refused, then still require an exact crop.
+        if (name == null && MediaFormat.MIMETYPE_VIDEO_AVC.equals(mime)) {
+            int height = format.getInteger(MediaFormat.KEY_HEIGHT);
+            int codedHeight = (height + 15) & ~15;
+            if (height != codedHeight) {
+                format.setInteger(MediaFormat.KEY_HEIGHT, codedHeight);
+                name = select(format, mime, tenBit);
+            }
+        }
         if (name != null) return MediaCodec.createByCodecName(name);
         if (tenBit) Log.w(TAG, "No hardware HEVC decoder with advertised P010 output");
         throw new IOException("No compatible hardware decoder");
     }
 
+    private static boolean isSemiPlanar(MediaFormat format) {
+        return format.containsKey(MediaFormat.KEY_COLOR_FORMAT)
+                && format.getInteger(MediaFormat.KEY_COLOR_FORMAT) == CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
+    }
+
+    private static boolean reclaimed(RuntimeException e) {
+        return e instanceof MediaCodec.CodecException && ((MediaCodec.CodecException) e)
+                .getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED;
+    }
+
+    static boolean startDecoder(MediaCodec codec, MediaFormat format) {
+        try {
+            return startWithFormat(codec, format);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            if (!isSemiPlanar(format) || reclaimed(e)) throw e;
+            Log.w(TAG, "Retrying decoder with flexible YUV output", e);
+            codec.reset();
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible);
+            return startWithFormat(codec, format);
+        }
+    }
+
     // The guest knows the presentation times. A player can wait for each
     // picture before it submits the next sample, even with B frames.
-    static boolean startDecoder(MediaCodec codec, MediaFormat format) {
+    private static boolean startWithFormat(MediaCodec codec, MediaFormat format) {
         if (Build.VERSION.SDK_INT >= 31
                 && MediaFormat.MIMETYPE_VIDEO_AVC.equals(format.getString(MediaFormat.KEY_MIME))) {
             String param = null;
@@ -265,8 +295,7 @@ final class VideoDecoderLink implements Closeable {
                     codec.start();
                     return true;
                 } catch (IllegalArgumentException | IllegalStateException e) {
-                    if (e instanceof MediaCodec.CodecException && ((MediaCodec.CodecException) e)
-                            .getErrorCode() == MediaCodec.CodecException.ERROR_RECLAIMED) throw e;
+                    if (isSemiPlanar(format) || reclaimed(e)) throw e;
                     Log.w(TAG, "AVC decode order unavailable, retrying the default configuration", e);
                     codec.reset();
                 }
@@ -309,8 +338,7 @@ final class VideoDecoderLink implements Closeable {
             codec = decoder(format, mime, stream.tenBit);
             try {
                 decodeOrder = startDecoder(codec, format);
-                semiPlanar = !stream.tenBit && format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
-                        == CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
+                semiPlanar = !stream.tenBit && isSemiPlanar(format);
                 if (!stream.tenBit) packer = new CameraYuv(stream.width, stream.height, 0);
                 pixels = new byte[stream.width * stream.height * 3 / (stream.tenBit ? 1 : 2)];
                 Log.i(TAG, name + " decoder=" + codec.getName());
@@ -374,10 +402,8 @@ final class VideoDecoderLink implements Closeable {
                 MediaFormat format = codec.getOutputFormat();
                 fullRange = format.containsKey(MediaFormat.KEY_COLOR_RANGE)
                         && format.getInteger(MediaFormat.KEY_COLOR_RANGE) == MediaFormat.COLOR_RANGE_FULL;
-                if (!stream.tenBit && format.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
-                    semiPlanar = format.getInteger(MediaFormat.KEY_COLOR_FORMAT)
-                            == CodecCapabilities.COLOR_FormatYUV420SemiPlanar;
-                }
+                if (!stream.tenBit && format.containsKey(MediaFormat.KEY_COLOR_FORMAT))
+                    semiPlanar = isSemiPlanar(format);
                 return true;
             }
             if (index < 0) return index != MediaCodec.INFO_TRY_AGAIN_LATER;

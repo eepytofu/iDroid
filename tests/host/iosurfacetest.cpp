@@ -2135,6 +2135,26 @@ int main() {
               spawn_ok = WIFEXITED(st2) && WEXITSTATUS(st2) == 0;
             }
 
+            // Simulate execve(), which calls reset_after_fork() without before_fork()/after_fork().
+            fflush(stdout);
+            fflush(stderr);
+            pid_t exec_child = ::fork();
+            if (exec_child == 0) {
+              alarm(15);
+              iosurface::reset_after_fork();
+              iosurface::finish_fork_cleanup();
+              bool cok = vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              iosurface::reset();
+              cok = cok && vm::g_release_calls.load(std::memory_order_relaxed) == rel_before;
+              _exit(cok ? 0 : 1);
+            }
+            int st3 = 0;
+            bool exec_ok = false;
+            if (exec_child > 0) {
+              while (waitpid(exec_child, &st3, 0) < 0 && errno == EINTR) {}
+              exec_ok = WIFEXITED(st3) && WEXITSTATUS(st3) == 0;
+            }
+
             const bool parent_still_pinned =
                 vm::g_release_calls.load(std::memory_order_relaxed) == rel_before &&
                 !fa.done.load(std::memory_order_acquire);
@@ -2151,7 +2171,7 @@ int main() {
             const bool kv_cleaned = access(fifo_path, F_OK) != 0 && errno == ENOENT;
             const bool quiesce_released = shm::g_quiesce_active.load(std::memory_order_relaxed) == 0;
             check(entered_kv && trap5_rc == 0 && trap4_rc == kNotFound && detach_deferred && plain_ok &&
-                      spawn_ok && parent_still_pinned && unblocked && fa.rc == 0 && parent_released &&
+                      spawn_ok && exec_ok && parent_still_pinned && unblocked && fa.rc == 0 && parent_released &&
                       gone_after && kv_cleaned && quiesce_released,
                   "fork child defers orphaned mapping release until finish_fork_cleanup and skips it on reset");
           }

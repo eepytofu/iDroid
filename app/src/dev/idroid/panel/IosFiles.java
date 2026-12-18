@@ -8,29 +8,20 @@ import android.database.Cursor;
 import android.database.MatrixCursor;
 import android.graphics.Point;
 import android.net.Uri;
-import android.os.Build;
 import android.os.CancellationSignal;
 import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
 import android.provider.DocumentsContract.Document;
 import android.provider.DocumentsContract.Root;
 import android.provider.DocumentsProvider;
-import android.system.ErrnoException;
-import android.system.Os;
-import android.system.OsConstants;
-import android.system.StructStat;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Locale;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * iOS's files in Android's: the folders of the root that hold what the iPhone's user keeps,
@@ -57,56 +48,6 @@ public final class IosFiles extends DocumentsProvider {
 
     private static final String FILES = "files", MOBILE = "mobile";
     // Root ids: DEVICE.KIND, as "phone.files"; document ids: ROOT:PATH, as "phone.files:Notes/a.txt".
-    private static final String LOCAL_STORAGE = "group.com.apple.FileProvider.LocalStorage";
-    private static final String METADATA = ".com.apple.mobile_container_manager.metadata.plist";
-    private static final class MetaStat {
-        final long dev;
-        final long ino;
-        final long size;
-        final long mtimeSec;
-        final long mtimeNsec;
-        final long ctimeSec;
-        final long ctimeNsec;
-
-        MetaStat(long dev, long ino, long size,
-                long mtimeSec, long mtimeNsec, long ctimeSec, long ctimeNsec) {
-            this.dev = dev;
-            this.ino = ino;
-            this.size = size;
-            this.mtimeSec = mtimeSec;
-            this.mtimeNsec = mtimeNsec;
-            this.ctimeSec = ctimeSec;
-            this.ctimeNsec = ctimeNsec;
-        }
-
-        boolean matches(MetaStat other) {
-            return other != null
-                    && dev == other.dev
-                    && ino == other.ino
-                    && size == other.size
-                    && mtimeSec == other.mtimeSec
-                    && mtimeNsec == other.mtimeNsec
-                    && ctimeSec == other.ctimeSec
-                    && ctimeNsec == other.ctimeNsec;
-        }
-    }
-
-    private static final class CachedStorage {
-        final File storage;
-        final File meta;
-        final MetaStat metaStat;
-
-        CachedStorage(File storage, File meta, MetaStat metaStat) {
-            this.storage = storage;
-            this.meta = meta;
-            this.metaStat = metaStat;
-        }
-    }
-
-    // Cached per (device, mobileDir) so SendToAndroid's 3 s poll does not rescan AppGroup
-    // and re-read metadata plists while the resolved folder and its metadata stay intact.
-    private static final ConcurrentHashMap<String, CachedStorage> LOCAL_STORAGE_CACHE = new ConcurrentHashMap<>();
-    static final AtomicInteger localStorageScans = new AtomicInteger();
     private static final Device[] IOS_DEVICES = iosDevices();
 
     private static Device[] iosDevices() {
@@ -139,105 +80,7 @@ public final class IosFiles extends DocumentsProvider {
     }
 
     static File localStorage(Context c, Device d) {
-        if (d == null) return null;
-        return localStorage(mobile(c, d), d);
-    }
-
-    static File localStorage(File mobileDir, Device d) {
-        if (mobileDir == null || d == null) return null;
-        String key = d.name() + "\0" + mobileDir.getPath();
-        File appGroups = new File(mobileDir, "Containers/Shared/AppGroup");
-        CachedStorage cached = LOCAL_STORAGE_CACHE.get(key);
-        if (cached != null) {
-            if (cached.storage.isDirectory() && cached.metaStat.matches(statMeta(cached.meta))) {
-                String basePrefix = validAppGroupsPrefix(mobileDir, appGroups);
-                if (staysInside(basePrefix, cached.storage) && staysInside(basePrefix, cached.meta))
-                    return cached.storage;
-            }
-            LOCAL_STORAGE_CACHE.remove(key, cached);
-        }
-        CachedStorage found = scanLocalStorage(mobileDir, appGroups);
-        if (found != null) {
-            LOCAL_STORAGE_CACHE.put(key, found);
-            return found.storage;
-        }
-        return null;
-    }
-
-    private static String canonicalPrefix(File dir) {
-        try {
-            String p = dir.getCanonicalPath();
-            return p.endsWith(File.separator) ? p : p + File.separator;
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
-    private static String validAppGroupsPrefix(File mobileDir, File appGroups) {
-        String mobilePrefix = canonicalPrefix(mobileDir);
-        if (mobilePrefix == null) return null;
-        try {
-            String groupsCanon = appGroups.getCanonicalPath();
-            if (!groupsCanon.startsWith(mobilePrefix)) return null;
-            return groupsCanon.endsWith(File.separator) ? groupsCanon : groupsCanon + File.separator;
-        } catch (IOException e) {
-            return null;
-        }
-    }
-
-    private static boolean staysInside(String basePrefix, File target) {
-        if (basePrefix == null) return false;
-        try {
-            return target.getCanonicalPath().startsWith(basePrefix);
-        } catch (IOException e) {
-            return false;
-        }
-    }
-
-    private static MetaStat statMeta(File meta) {
-        try {
-            StructStat st = Os.stat(meta.getPath());
-            if (st == null || !OsConstants.S_ISREG(st.st_mode)) return null;
-            // Include dev/ino and ctime so replacing or overwriting the plist with the same
-            // length and preserved mtime still invalidates the cached container.
-            if (Build.VERSION.SDK_INT >= 27 && st.st_mtim != null && st.st_ctim != null) {
-                return new MetaStat(st.st_dev, st.st_ino, st.st_size,
-                        st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
-                        st.st_ctim.tv_sec, st.st_ctim.tv_nsec);
-            }
-            return new MetaStat(st.st_dev, st.st_ino, st.st_size,
-                    st.st_mtime, 0, st.st_ctime, 0);
-        } catch (ErrnoException e) {
-            return null;
-        }
-    }
-
-    private static CachedStorage scanLocalStorage(File mobileDir, File appGroups) {
-        localStorageScans.incrementAndGet();
-        if (!appGroups.isDirectory()) return null;
-        String basePrefix = validAppGroupsPrefix(mobileDir, appGroups);
-        if (basePrefix == null) return null;
-        File[] groups = appGroups.listFiles();
-        if (groups == null) return null;
-        for (File g : groups) {
-            File storage = new File(g, "File Provider Storage");
-            if (!storage.isDirectory() || !staysInside(basePrefix, storage)) continue;
-            // The container manager's metadata names the group; a binary plist keeps the string whole.
-            File meta = new File(g, METADATA);
-            MetaStat metaStat = statMeta(meta);
-            if (metaStat == null || metaStat.size <= 0 || metaStat.size > 65536
-                    || !staysInside(basePrefix, meta)) continue;
-            byte[] bytes = new byte[(int) metaStat.size];
-            int n = 0;
-            try (FileInputStream in = new FileInputStream(meta)) {
-                for (int r; n < bytes.length && (r = in.read(bytes, n, bytes.length - n)) > 0; ) n += r;
-            } catch (IOException e) {
-                continue;
-            }
-            if (new String(bytes, 0, n, StandardCharsets.ISO_8859_1).contains(LOCAL_STORAGE))
-                return new CachedStorage(storage, meta, metaStat);
-        }
-        return null;
+        return d == null ? null : IosFileTree.localStorage(mobile(c, d));
     }
 
     private static String rootId(Device d, String kind) {

@@ -97,6 +97,8 @@ bool audit_session_has_port(int32_t asid);
 uint32_t io_object_port(uint32_t node);
 // Ends the kernel object of this task that `name` stands for (a thread, a semaphore).
 void kobject_destroy(uint32_t name);
+// The same for the thread port of kobject_key `key`, whatever names it has now.
+void kobject_destroy_key(uint64_t key);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
 // Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
