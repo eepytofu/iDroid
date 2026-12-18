@@ -27,10 +27,10 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  5 files changed, 203 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 36547c5a7ca61128ab5e771b78d011ffcd5f2a8b..77ce34a56899cd0fdb899099ea3f48b328a48d5c 100644
+index 7b64e1cb9c037674444030fa92d8f45f079daa68..0f08ee8266d01306553bc4cc979cae9289347d02 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
-@@ -8345,6 +8345,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
+@@ -8351,6 +8351,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
  | `VK_EXT_robustness2` | device, where listed | null descriptors, and image reads out of range answered by the device |
  | `VK_KHR_calibrated_timestamps` | device, the first listed whose query holds both time domains | GPU times on the host clock: the device reads its own clock (`VK_TIME_DOMAIN_DEVICE_KHR`) and the host's (`floor::TIME_DOMAINS`) together; a device whose query qualifies neither extension places them by its completions (Chosen by a query) |
  | `VK_EXT_calibrated_timestamps` | device, the first listed whose query holds both time domains | the same, where the KHR, which was promoted from it with the same commands and structures, does not qualify |
