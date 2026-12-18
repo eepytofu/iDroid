@@ -50,3 +50,4 @@ bundle-lower-iOS-GL-functions-before-creating-a-rend.patch
 bundle-expand-direct-OpenGL-ES-triangle-fans-into-in.patch
 bundle-preserve-OpenGL-ES-clip-and-window-depth-on-i.patch
 reims-vgpu-c-use-jemalloc-on-Android.patch
+Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch

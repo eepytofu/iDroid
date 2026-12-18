@@ -167,7 +167,7 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 411af94ae2e45b54e3b0ff3f10a74238e3220ec1..d9da5d4d87345b27a6b44c69cc516a399a4d01fd 100644
+index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..51dc0a6b8d24bef24f66e5a642b1e835bf44647a 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -987,6 +987,93 @@ impl Target {
@@ -314,7 +314,7 @@ index 305f7e1f1a5d843504e38344e0e4f318b89bd131..dd5940e2e822c07ba64791fefb4a5925
          Reach::Commands => (
              vk::PipelineStageFlags2::ALL_COMMANDS,
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3e67f92bd 100644
+index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..19fafcbcf9238e0bcf7997add6706f5e38f35716 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -18,13 +18,12 @@
@@ -348,7 +348,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
  };
  use crate::pipeline::{FieldValue, PUSH_STAGES, address_word};
  use crate::record::{Reach, memory_barrier};
-@@ -1455,15 +1454,18 @@ fn begin(
+@@ -1452,15 +1451,18 @@ fn begin(
              } else {
                  t.attachment.home
              };
@@ -373,7 +373,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
      }
      // Each marked plane's stand-in (`crate::pass::StandIn`) moves from undefined: to the transfer
      // destination layout where the pass loads the plane into it, else to the attachment layout
-@@ -1476,12 +1478,9 @@ fn begin(
+@@ -1473,12 +1475,9 @@ fn begin(
          };
          s.barrier(vk::ImageLayout::UNDEFINED, to)
      }));
@@ -389,7 +389,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
      // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
      if planes_in {
          // SAFETY: `command` is the current segment's, recording outside any rendering.
-@@ -1540,10 +1539,9 @@ fn begin(
+@@ -1537,10 +1536,9 @@ fn begin(
              .dst_access_mask(earlier[0].dst_access_mask)
      }));
      let device = &core.device;
@@ -403,7 +403,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
          // SAFETY: the command buffer records outside any render pass and keeps each attachment's
          // texture until it retires; each attachment is in its home layout between commands,
          // which the barrier moves to the layout the pass names, or leaves it in as it moves the
-@@ -1552,7 +1550,7 @@ fn begin(
+@@ -1549,7 +1547,7 @@ fn begin(
              device.cmd_pipeline_barrier2(
                  command,
                  &vk::DependencyInfo::default()
@@ -412,7 +412,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
                      .image_memory_barriers(&away),
              );
          }
-@@ -6884,17 +6882,30 @@ impl RenderCommandEncoder {
+@@ -6922,17 +6920,30 @@ impl RenderCommandEncoder {
              building.count(Metric::RenderingsNotBegun);
          }
          let core = &*self.core;
@@ -447,7 +447,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
              .chain(
                  moved
                      .iter()
-@@ -6902,11 +6913,14 @@ impl RenderCommandEncoder {
+@@ -6940,11 +6951,14 @@ impl RenderCommandEncoder {
              )
              .collect();
          if self.pass.resolving {
@@ -467,7 +467,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
          }
          // Each stand-in the pass stores from moves to the transfer source layout, for its copy
          // into the plane: a barrier of the general layout alone under unified image layouts.
-@@ -6936,26 +6950,29 @@ impl RenderCommandEncoder {
+@@ -6974,26 +6988,29 @@ impl RenderCommandEncoder {
                  building.count(Metric::Resolves);
              }
          }
@@ -502,10 +502,10 @@ index 6af935a868ecc742114cc70a1633419d985be806..6931e42a60ff4084a0ae2dca852409d3
          // A resolve into a resolve image copies its render area into the buffer's bytes, at the
          // texture's pitch, after the barrier that moved the image home; the barrier that orders
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index d1fe2954430b00147ea15a90d750447b58d29eca..441b3a4893a1306417c2984284c9f642872884c9 100644
+index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..98c9b7f4e930d600005b9369b3e6b53e97078c8a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -759,6 +759,8 @@ labels! {
+@@ -761,6 +761,8 @@ labels! {
      NarrowClamps = "narrow_clamps",
      NarrowConversions = "narrow_conversions",
      NarrowFloats = "narrow_floats",
@@ -515,7 +515,7 @@ index d1fe2954430b00147ea15a90d750447b58d29eca..441b3a4893a1306417c2984284c9f642
      NoAttachment = "no_attachment",
      OneQueueMade = "one_queue_made",
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 24c6b84159f26300591a9dec95cc453ea5ff2990..e2e43ab17bf5ff413fc85bcae895de344b89739d 100644
+index b4ccfe5ecef940cb9b058a958501b40d9faa9b58..3b6baf87cf3c65c0e2a8aae6108b9fe73e616a31 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
 @@ -199,6 +199,8 @@ struct Record {
@@ -527,7 +527,7 @@ index 24c6b84159f26300591a9dec95cc453ea5ff2990..e2e43ab17bf5ff413fc85bcae895de34
      /// Of those, each recorded device's on its submit thread ([`submit_thread_barriers`]).
      submit_barriers: HashMap<vk::Device, u64>,
      /// Each recorded device's image barriers that move an image out of its home layout or back
-@@ -430,6 +432,18 @@ fn foreign_acquire(barrier: &vk::ImageMemoryBarrier2<'_>) -> bool {
+@@ -432,6 +434,18 @@ fn foreign_acquire(barrier: &vk::ImageMemoryBarrier2<'_>) -> bool {
          && barrier.old_layout == vk::ImageLayout::GENERAL
  }
  
@@ -546,7 +546,7 @@ index 24c6b84159f26300591a9dec95cc453ea5ff2990..e2e43ab17bf5ff413fc85bcae895de34
  /// The `vkCmdPipelineBarrier2` calls recorded for `device` so far.
  pub(crate) fn barriers(device: vk::Device) -> u64 {
      record().barriers.get(&device).copied().unwrap_or(0)
-@@ -1150,15 +1164,17 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
+@@ -1152,15 +1166,17 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
      info: *const vk::DependencyInfo<'_>,
  ) {
      let (device, driver) = driver_of(command_buffer);
@@ -567,7 +567,7 @@ index 24c6b84159f26300591a9dec95cc453ea5ff2990..e2e43ab17bf5ff413fc85bcae895de34
              slice(
                  info.p_image_memory_barriers,
                  info.image_memory_barrier_count,
-@@ -1169,12 +1185,25 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
+@@ -1171,12 +1187,25 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
              ),
          )
      };
