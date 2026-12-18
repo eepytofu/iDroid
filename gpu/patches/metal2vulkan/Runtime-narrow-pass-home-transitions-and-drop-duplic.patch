@@ -10,7 +10,9 @@ ATTACHMENT_OPTIMAL emitted two consecutive ALL_COMMANDS -> ALL_COMMANDS
 global barriers per pass boundary, blocking vertex/fragment overlap.
 
 Scope away transitions in begin() by AttachmentRole (COLOR_ATTACHMENT_OUTPUT
-for color targets and color resolve destinations, EARLY/LATE_FRAGMENT_TESTS
+for color targets and color resolve destinations, plus FRAGMENT_SHADER with
+INPUT_ATTACHMENT_READ when color targets move into GENERAL and SHADER_READ
+as well for ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, EARLY/LATE_FRAGMENT_TESTS
 plus COLOR_ATTACHMENT_OUTPUT for resolving depth/stencil targets and
 depth/stencil resolve destinations, covering render-pass load/store ops too),
 omitting cache flush from UNDEFINED, and keep Reach::Fragments narrow unless
@@ -24,15 +26,15 @@ passes, mark clean_after_full_barrier to drop a duplicate global barrier.
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
- crates/metal2vulkan-runtime/src/command.rs    |  43 ++-
- crates/metal2vulkan-runtime/src/pass.rs       |  87 ++++++
+ crates/metal2vulkan-runtime/src/command.rs    |  43 +-
+ crates/metal2vulkan-runtime/src/pass.rs       | 103 +++++
  crates/metal2vulkan-runtime/src/record.rs     |  31 +-
- .../src/render_encoder.rs                     |  95 +++---
+ .../src/render_encoder.rs                     |  95 +++--
  .../metal2vulkan-runtime/src/tests/labels.rs  |   2 +
- .../metal2vulkan-runtime/src/tests/layouts.rs |  35 ++-
- crates/metal2vulkan-runtime/src/tests/pass.rs |  74 +++++
- .../src/tests/vertex_waits.rs                 | 286 +++++++++++++++++-
- 8 files changed, 579 insertions(+), 74 deletions(-)
+ .../metal2vulkan-runtime/src/tests/layouts.rs |  35 +-
+ crates/metal2vulkan-runtime/src/tests/pass.rs | 101 +++++
+ .../src/tests/vertex_waits.rs                 | 398 +++++++++++++++++-
+ 8 files changed, 734 insertions(+), 74 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
 index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36427cc56b 100644
@@ -167,10 +169,10 @@ index 0adc5fe45b6efebca741185a345a80e90f3188c8..3f5f24c600d9f368a3b37d41784cbd36
      }
  
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..51dc0a6b8d24bef24f66e5a642b1e835bf44647a 100644
+index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..05dde28315ef60081b4a6dee0359343abeff2673 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -987,6 +987,93 @@ impl Target {
+@@ -987,6 +987,109 @@ impl Target {
      }
  }
  
@@ -229,6 +231,9 @@ index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..51dc0a6b8d24bef24f66e5a642b1e835
 +}
 +
 +/// Aspect-scoped `away` transition at pass `begin()`: `UNDEFINED` omits cache flush (`NONE`).
++/// Color attachments entering `GENERAL` or `ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT` also make prior
++/// writes and the layout transition visible to `FRAGMENT_SHADER` input-attachment (and feedback
++/// loop shader) reads.
 +pub(crate) fn away_barrier(
 +    a: &Attachment,
 +    old: vk::ImageLayout,
@@ -239,7 +244,20 @@ index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..51dc0a6b8d24bef24f66e5a642b1e835
 +        true => vk::AccessFlags2::NONE,
 +        false => vk::AccessFlags2::MEMORY_WRITE,
 +    };
-+    let (ds, da, _) = attachment_scope(a.aspects, role);
++    let (mut ds, mut da, _) = attachment_scope(a.aspects, role);
++    if a.aspects == vk::ImageAspectFlags::COLOR {
++        match new {
++            vk::ImageLayout::GENERAL => {
++                ds |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
++                da |= vk::AccessFlags2::INPUT_ATTACHMENT_READ;
++            }
++            vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT => {
++                ds |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
++                da |= vk::AccessFlags2::INPUT_ATTACHMENT_READ | vk::AccessFlags2::SHADER_READ;
++            }
++            _ => {}
++        }
++    }
 +    layout_barrier(a.image, range(a), old, new)
 +        .src_access_mask(sa)
 +        .dst_stage_mask(ds)
@@ -594,10 +612,10 @@ index b4ccfe5ecef940cb9b058a958501b40d9faa9b58..3b6baf87cf3c65c0e2a8aae6108b9fe7
          *record.feedback_moves.entry(device).or_default() += feedback;
      }
 diff --git a/crates/metal2vulkan-runtime/src/tests/pass.rs b/crates/metal2vulkan-runtime/src/tests/pass.rs
-index feb169aa54f699032964eb1b2da425e7d8aca065..9689f7961b75abc617efd6f63cd2bf06ea51d9eb 100644
+index feb169aa54f699032964eb1b2da425e7d8aca065..c632e7319f8cac718ce1be6a1557868f185af10e 100644
 --- a/crates/metal2vulkan-runtime/src/tests/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/pass.rs
-@@ -196,6 +196,80 @@ fn a_clear_color_is_a_float_or_a_saturated_integer() {
+@@ -196,6 +196,107 @@ fn a_clear_color_is_a_float_or_a_saturated_integer() {
      assert!(none(PixelFormat::RGBA16Float, FormatEmulation::Bfloat));
  }
  
@@ -673,13 +691,40 @@ index feb169aa54f699032964eb1b2da425e7d8aca065..9689f7961b75abc617efd6f63cd2bf06
 +        assert!((b.dst_stage_mask & (S::VERTEX_SHADER | S::ALL_COMMANDS)).is_empty());
 +        assert_eq!([sc(f)[0], sc(f)[2]], [all, all]);
 +    }
++    let fss = S::FRAGMENT_SHADER.as_raw();
++    let iar = A::INPUT_ATTACHMENT_READ.as_raw();
++    let sr = A::SHADER_READ.as_raw();
++    a.aspects = F::COLOR;
++    for role in [R::Target, R::ResolvingTarget, R::ResolveDst] {
++        for (old, sa) in [(L::UNDEFINED, none), (ro, mw)] {
++            // Color attachments into COLOR_ATTACHMENT_OPTIMAL stay narrow without FRAGMENT_SHADER.
++            let cao = away_barrier(&a, old, L::COLOR_ATTACHMENT_OPTIMAL, role);
++            assert_eq!(sc(cao), [all, sa, cs, cr | cw]);
++            assert!((cao.dst_stage_mask & S::FRAGMENT_SHADER).is_empty());
++            // GENERAL (own_inputs subpassLoad) needs FRAGMENT_SHADER + INPUT_ATTACHMENT_READ.
++            let gen = away_barrier(&a, old, L::GENERAL, role);
++            assert_eq!(sc(gen), [all, sa, cs | fss, cr | cw | iar]);
++            assert!((gen.dst_access_mask & A::SHADER_READ).is_empty());
++            // ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT also covers sampled SHADER_READ in fragments.
++            let fb = away_barrier(&a, old, L::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT, role);
++            assert_eq!(sc(fb), [all, sa, cs | fss, cr | cw | iar | sr]);
++        }
++    }
++    // Depth/stencil targets do not widen to FRAGMENT_SHADER even for GENERAL or feedback layouts.
++    for aspects in [F::DEPTH, F::STENCIL, dsf] {
++        a.aspects = aspects;
++        for new in [L::GENERAL, L::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT] {
++            let b = away_barrier(&a, ro, new, R::Target);
++            assert_eq!(sc(b), [all, mw, ds, drw]);
++        }
++    }
 +}
 +
  #[cfg(any(m2v_gpu, m2v_cpu_icd))]
  mod on_device {
      use crate::tests::blit::on_device::settled;
 diff --git a/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs b/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
-index a37bd556959d29f0e24cc2e4f58049a3caa99a36..4f050eacb897fd2a87c9ef9a316cb4b280b5db41 100644
+index a37bd556959d29f0e24cc2e4f58049a3caa99a36..d89edd4da6c34189bd6c81045ae7b7995c5ea171 100644
 --- a/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/vertex_waits.rs
 @@ -31,10 +31,9 @@ use metal2vulkan_devtools::fixtures_dir;
@@ -724,7 +769,7 @@ index a37bd556959d29f0e24cc2e4f58049a3caa99a36..4f050eacb897fd2a87c9ef9a316cb4b2
              "{name}: barriers for the reads of `alone` and `shared`"
          );
          drop((alone, shared, over, targets, command_buffer, queue));
-@@ -410,3 +404,271 @@ fn every_device_orders_a_resolve_s_copy_into_a_buffer_before_a_vertex_function()
+@@ -410,3 +404,383 @@ fn every_device_orders_a_resolve_s_copy_into_a_buffer_before_a_vertex_function()
          }
      });
  }
@@ -992,6 +1037,118 @@ index a37bd556959d29f0e24cc2e4f58049a3caa99a36..4f050eacb897fd2a87c9ef9a316cb4b2
 +                let idx = idx.unwrap();
 +                assert_eq!((rec[idx].mem.len(), rec[idx].mem[0][2]), (1, all));
 +                assert!(rec[idx + 1].mem.is_empty());
++            }
++            if no_loop {
++                // Drawable with SHADER_READ | RENDER_TARGET + INPUT_ATTACHMENT moves from
++                // SHADER_READ_ONLY_OPTIMAL to GENERAL on own_inputs passes; with opens == true
++                // (empty memory barriers), away_barrier must include FRAGMENT_SHADER and
++                // INPUT_ATTACHMENT_READ.
++                use ash::vk;
++                let raw = device.raw();
++                let u = vk::ImageUsageFlags::COLOR_ATTACHMENT
++                    | vk::ImageUsageFlags::INPUT_ATTACHMENT
++                    | vk::ImageUsageFlags::SAMPLED
++                    | vk::ImageUsageFlags::TRANSFER_SRC
++                    | vk::ImageUsageFlags::TRANSFER_DST;
++                let info = vk::SwapchainCreateInfoKHR::default()
++                    .min_image_count(1)
++                    .image_format(vk::Format::R8G8B8A8_UNORM)
++                    .image_color_space(vk::ColorSpaceKHR::SRGB_NONLINEAR)
++                    .image_extent(vk::Extent2D {
++                        width: SIDE,
++                        height: SIDE,
++                    })
++                    .image_array_layers(1)
++                    .image_usage(u)
++                    .image_sharing_mode(vk::SharingMode::EXCLUSIVE);
++                let img_info = vk::ImageCreateInfo::default()
++                    .image_type(vk::ImageType::TYPE_2D)
++                    .format(info.image_format)
++                    .extent(vk::Extent3D {
++                        width: SIDE,
++                        height: SIDE,
++                        depth: 1,
++                    })
++                    .mip_levels(1)
++                    .array_layers(1)
++                    .samples(vk::SampleCountFlags::TYPE_1)
++                    .tiling(vk::ImageTiling::OPTIMAL)
++                    .usage(u)
++                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
++                    .initial_layout(vk::ImageLayout::UNDEFINED);
++                let (img, mem) = unsafe {
++                    let img = raw.device.create_image(&img_info, None).unwrap();
++                    let req = raw.device.get_image_memory_requirements(img);
++                    let props = raw
++                        .instance
++                        .get_physical_device_memory_properties(raw.physical_device);
++                    let idx = (0..props.memory_type_count)
++                        .find(|i| req.memory_type_bits & (1 << i) != 0)
++                        .unwrap();
++                    let ai = vk::MemoryAllocateInfo::default()
++                        .allocation_size(req.size)
++                        .memory_type_index(idx);
++                    let mem = raw.device.allocate_memory(&ai, None).unwrap();
++                    raw.device.bind_image_memory(img, mem, 0).unwrap();
++                    (img, mem)
++                };
++                let mut td = TextureDescriptor::new(TextureType::Type2D, fmt, SIDE, SIDE);
++                (td.usage, td.storage_mode) = (sr | rt, StorageMode::Private);
++                let drw =
++                    unsafe { device.new_drawable_texture(&td, Some(4102), img, &info) }.unwrap();
++                assert!(!drw.renders_at_home() && drw.takes_input());
++                unsafe { drw.drawable_acquired() }.unwrap();
++                run_cb(&|cb| {
++                    let mut p = pass(&drw, None);
++                    p.color_attachments[0].clear_color = ClearColor::new(0.0, 0.0, 1.0, 1.0);
++                    cb.render_command_encoder(&p).unwrap().end_encoding();
++                    clr(cb, &c0, LoadAction::Clear, [0.0, 1.0, 0.0]);
++                });
++                let rec = run_cb(&|cb| {
++                    let mut p = pass(&drw, None);
++                    p.color_attachments[0].load_action = LoadAction::Load;
++                    draw(cb, p, &frag_st, &|e| {
++                        ft(e);
++                        e.set_scissor_rect(crate::ScissorRect {
++                            x: 0,
++                            y: 0,
++                            width: u64::from(SIDE / 2),
++                            height: u64::from(SIDE),
++                        });
++                    });
++                });
++                let ca = rec[0].img.iter().find(|i| i.0 == img).unwrap();
++                let want_s = col_s | S::FRAGMENT_SHADER.as_raw();
++                let want_a = (A::COLOR_ATTACHMENT_READ
++                    | A::COLOR_ATTACHMENT_WRITE
++                    | A::INPUT_ATTACHMENT_READ)
++                    .as_raw();
++                assert!(rec[0].mem.is_empty());
++                assert_eq!(
++                    (ca.1, ca.2[1], ca.2[2], ca.2[3]),
++                    (
++                        L::SHADER_READ_ONLY_OPTIMAL.as_raw(),
++                        A::MEMORY_WRITE.as_raw(),
++                        want_s,
++                        want_a,
++                    )
++                );
++                run_cb(&|cb| {
++                    let (mut b, z) = (cb.blit_command_encoder().unwrap(), TexturePlace::default());
++                    ok(b.copy_from_texture(&drw, z, [SIDE, SIDE, 1], &c2, z));
++                    b.end_encoding();
++                });
++                let px = read(&c2, 4);
++                let half = (SIDE / 2) as usize;
++                let mut want_row = [0u8, 255, 0, 255].repeat(half);
++                want_row.extend_from_slice(&[0u8, 0, 255, 255].repeat(SIDE as usize - half));
++                assert_eq!(px, want_row.repeat(SIDE as usize));
++                drop(drw);
++                settled(&device);
++                unsafe {
++                    raw.device.destroy_image(img, None);
++                    raw.device.free_memory(mem, None);
++                }
 +            }
 +        });
 +    }
