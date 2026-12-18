@@ -4,38 +4,41 @@ Date: Fri, 18 Dec 2026 07:18:01 +0000
 Subject: [PATCH] Runtime: defer own_inputs, drop unflagged barriers
 
 Enable lazy own_inputs deferral for every render_pass_inputs GPU (removing
-the adreno_two_subpasses vendor gate on can_defer_own_inputs while keeping
+the adreno_two_subpasses gate on can_defer_own_inputs while keeping
 adreno_two_subpasses scoped to Qualcomm's two-subpass FlexRender workaround).
 Call loop_ends and reset cached Set 3 inputs when ensure_own_inputs upgrades
-an active no_inputs pass so mixed-capability devices (feedback_loop and
-render_pass_inputs) transition cleanly after feedback_moves.
+an active no_inputs pass on mixed-capability devices.
 
-With pure non-fetching passes deferred to no_inputs (pass.ordered == false),
-flag all pipelines built for an ordered own_inputs subpass with
-VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
-and remove in_place_unflagged mid-subpass BY_REGION barriers while keeping
-in_place_first_pending intact for load-to-first-read ordering.
+Because pure non-fetching single-sample colour passes defer to no_inputs,
+flag all single-sample colour pipelines built for an ordered own_inputs
+subpass so mixed single-sample passes avoid mid-subpass BY_REGION barriers
+while keeping in_place_first_pending intact. Multisampled passes (including
+resolving passes) cannot defer own_inputs, so non-reading multisampled
+pipelines keep reads_inputs gating and in_place_unflagged preserves the
+BY_REGION barrier before later in-place reads.
 
-Update affected runtime tests for render_pass_inputs and add
+Update affected runtime tests, assert Set(NONE) before rendering End on
+direct feedback-to-own_inputs upgrade in Case 8, and cover non-fetching
+and mixed 4x MSAA resolve passes in
 non_qualcomm_raster_order_defers_own_inputs_and_orders_all_own_inputs_pipelines.
 
 Upstream-Status: Pending
 Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/pass.rs       |   8 +-
- crates/metal2vulkan-runtime/src/render.rs     |  21 +-
- .../src/render_encoder.rs                     |  72 +++----
- .../metal2vulkan-runtime/src/render_pass.rs   |  22 +-
- crates/metal2vulkan-runtime/src/tests/draw.rs |  77 ++++---
- .../src/tests/in_place_reads.rs               |  65 ++++--
+ crates/metal2vulkan-runtime/src/render.rs     |  32 +-
+ .../src/render_encoder.rs                     |  60 ++--
+ .../metal2vulkan-runtime/src/render_pass.rs   |  24 +-
+ crates/metal2vulkan-runtime/src/tests/draw.rs |  77 +++--
+ .../src/tests/in_place_reads.rs               |  65 ++--
  .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
  .../src/tests/pass_counts.rs                  |  22 +-
  .../src/tests/pipeline_libraries.rs           |  18 +-
- .../src/tests/render_pass.rs                  | 189 ++++++++++++++++--
- 10 files changed, 340 insertions(+), 155 deletions(-)
+ .../src/tests/render_pass.rs                  | 277 +++++++++++++++++-
+ 10 files changed, 448 insertions(+), 136 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index 411af94ae2e45b54e3b0ff3f10a74238e3220ec1..7828b379119567cc555751be269d77375dc7b018 100644
+index 567b2ddadd956d6cd0e1aab7e174b0331b91d34e..b2b30e07ad4654089305105a279c336d9f57c846 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
 @@ -493,10 +493,10 @@ pub struct RenderPassDescriptor {
@@ -54,10 +57,31 @@ index 411af94ae2e45b54e3b0ff3f10a74238e3220ec1..7828b379119567cc555751be269d7737
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 161f3a5443778af5df35e6ae741e94bfe7245fe3..c0f6db8b7b44852f6d1064056723e60be2380f1a 100644
+index 161f3a5443778af5df35e6ae741e94bfe7245fe3..342c7e2e3962b0eedee84ecb97de94b271f08457 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3637,19 +3637,14 @@ impl RenderCompiled {
+@@ -3469,6 +3469,20 @@ impl RenderCompiled {
+         }
+     }
+ 
++    /// Whether `own_inputs` pipelines of this content take the rasterization-order blend flag.
++    /// Single-sample colour passes defer `own_inputs` when unused, so flagging them avoids
++    /// mid-subpass barriers in mixed passes; multisampled passes cannot defer, so non-reading
++    /// multisampled pipelines omit the flag.
++    pub(crate) fn orders_in_own_inputs(&self) -> bool {
++        self.draws.inputs
++            || (self.fixed.samples == vk::SampleCountFlags::TYPE_1
++                && self
++                    .fixed
++                    .colors
++                    .iter()
++                    .any(|&f| f != vk::Format::UNDEFINED))
++    }
++
+     /// The pipeline layout of a `VkPipeline` of the form (`inputs`).
+     fn layout(&self, inputs: bool) -> vk::PipelineLayout {
+         let (_, reads_inputs) = self.form(inputs);
+@@ -3637,19 +3651,11 @@ impl RenderCompiled {
          let (pass, reads_inputs) = self.form(inputs);
          info = match pass {
              Some(pass) => {
@@ -74,19 +98,16 @@ index 161f3a5443778af5df35e6ae741e94bfe7245fe3..c0f6db8b7b44852f6d1064056723e60b
 -                // reads of its own pipeline's fragments, so a pipeline that reads none gains
 -                // nothing by it.
 -                if pass.ordered && reads_inputs {
-+                // Every pipeline built for an ordered `own_inputs` subpass takes the
-+                // rasterization-order blend flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`,
++                // Single-sample colour pipelines and input-reading multisampled pipelines take the
++                // blend flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`,
 +                // `VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`,
-+                // `VUID-VkGraphicsPipelineCreateInfo-flags-06482`). Pure non-fetching passes defer
-+                // to `no_inputs` (`pass.ordered == false`), so flagging all `own_inputs` pipelines
-+                // keeps non-fetching draws ordered before later in-place reads in mixed passes
-+                // without mid-subpass barriers.
-+                if pass.ordered {
++                // `VUID-VkGraphicsPipelineCreateInfo-flags-06482`); non-reading MSAA omits it.
++                if pass.ordered && self.orders_in_own_inputs() {
                      blend = blend.flags(
                          vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
                      );
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796e152c9de 100644
+index 4b78950d8c49965f4a37be56d55d7f9a2d3b01b8..6f84626f431502f12a764d630f36201a6a4d1f64 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -961,9 +961,8 @@ pub struct RenderCommandEncoder {
@@ -101,26 +122,20 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
      can_upgrade_own_inputs: bool,
      /// The vertex function's argument tables, then the fragment function's, then a mesh state's
      /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
-@@ -1089,10 +1088,6 @@ pub struct RenderCommandEncoder {
+@@ -1089,9 +1088,9 @@ pub struct RenderCommandEncoder {
      /// every begin or `interrupt()` restart) so the load-to-first-read barrier is never skipped
      /// after an ordinary draw or mid-pass restart.
      in_place_first_pending: bool,
 -    /// Draws since the pass's last in-pass barrier whose pipeline reads no input attachment, so
 -    /// that it has no rasterization-order flag (`crate::render`): with the feature, it is their
 -    /// writes alone that a later draw's read in place needs the barrier for.
--    in_place_unflagged: bool,
-     /// The last draw recorded in the current rendering instance was a piece, an instance or a
-     /// triangle, of a framebuffer-fetch draw split into them (`separate_fetches`), with no other
-     /// draw since: the next such draw orders its reads after it by the in-pass barrier, as each
-@@ -1226,7 +1221,6 @@ impl CommandBuffer {
-                     in_place: InPlace::default(),
-                     pixel_owed: false,
-                     in_place_first_pending: true,
--                    in_place_unflagged: false,
-                     fetch_split_tail: false,
-                     fetch_tail: false,
-                     drew_here: false,
-@@ -1340,11 +1334,10 @@ fn begin(
++    /// Draws since the pass's last in-pass barrier whose pipeline omitted the rasterization-order
++    /// blend flag (`RenderCompiled::orders_in_own_inputs`), such as non-reading multisampled draws:
++    /// with the feature, their writes still need a by-region barrier before a later in-place read.
+     in_place_unflagged: bool,
+     /// Scissor cells an ordinary draw may have written since the last split restart.
+     /// Until the first split, every cell requires a restart.
+@@ -1337,11 +1336,10 @@ fn begin(
          }
      }
      // When using render pass input attachments, the pass renders through render pass objects
@@ -136,7 +151,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
      if core.render_pass_inputs && !can_upgrade_own_inputs {
          pass.objects = Some(crate::render_pass::begun(core, &pass)?);
      }
-@@ -3250,17 +3243,14 @@ impl RenderCommandEncoder {
+@@ -3247,10 +3245,10 @@ impl RenderCommandEncoder {
      ///
      /// Err: as [`pixel_ordered`](Self::pixel_ordered).
      fn in_place_ordered(&mut self) -> Result<(), Error> {
@@ -145,58 +160,36 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
 -        // after draws whose pipeline carries no rasterization-order flag (a fragment function
 -        // that reads no input attachment): their writes need a by-region barrier first.
 +        // Even after an ordinary draw or a restart, make the load visible to the first input read.
-+        // Rasterization order covers later reads in this subpass, including after non-fetching
-+        // draws because every pipeline in an ordered `own_inputs` subpass takes the blend flag.
++        // Rasterization order covers later reads in this subpass, except after draws whose
++        // pipeline omitted the rasterization-order blend flag (non-reading multisampled draws):
++        // their writes still need a by-region barrier first.
          self.pixel_owed = self.in_place_first_pending
              // Qualcomm's two-subpass path also needs the by-region barrier between reads.
--            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
--            || (self.in_place_unflagged && self.core.raster_order);
-+            || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses));
-         self.pixel_ordered(vk::AccessFlags2::INPUT_ATTACHMENT_READ)?;
-         self.in_place_first_pending = false;
--        self.in_place_unflagged = false;
-         self.building().count(Metric::AttachmentInPlaceReads);
-         Ok(())
-     }
-@@ -3447,12 +3437,7 @@ impl RenderCommandEncoder {
-     /// Ends the rendering, records one global memory barrier and begins the rendering again: the
-     /// encoder's draws so far are ordered before its later ones.
-     fn ordered(&mut self) -> Result<(), Error> {
--        (
--            self.drew,
--            self.owed,
--            self.pixel_owed,
--            self.in_place_unflagged,
--        ) = (false, false, false, false);
-+        (self.drew, self.owed, self.pixel_owed) = (false, false, false);
-         self.interrupt(false, |building, _| {
-             let command = building.ordered_command()?;
-             building.barrier(command, Reach::Commands, Metric::OtherBarriers);
-@@ -3519,12 +3504,7 @@ impl RenderCommandEncoder {
-         self.declared.held |= held;
-         self.moved.extend(moves.into_iter().map(|m| m.moved));
-         self.push_filled = false;
--        (
--            self.drew,
--            self.owed,
--            self.pixel_owed,
--            self.in_place_unflagged,
--        ) = (false, false, false, false);
-+        (self.drew, self.owed, self.pixel_owed) = (false, false, false);
-         self.interrupt(false, |building, core| {
-             let command = building.ordered_command()?;
-             let memory = [memory_barrier(Reach::Commands)];
-@@ -5100,9 +5080,6 @@ impl RenderCommandEncoder {
+             || (self.pixel_owed && (!self.core.raster_order || self.core.adreno_two_subpasses))
+@@ -4939,6 +4937,7 @@ impl RenderCommandEncoder {
+         let strides = draws.strides;
+         let planes = draws.planes;
+         let inputs = draws.inputs && own_inputs;
++        let ordered_in_own_inputs = compiled.orders_in_own_inputs();
+         let in_place_colors = !draws.in_place_colors.is_empty();
+         let building = (self.building.as_deref())
+             .expect("an encoder holds its command buffer's recording until it ends");
+@@ -5135,9 +5134,11 @@ impl RenderCommandEncoder {
              building.unseen.memory();
          }
          (self.drew, self.pass_drew, self.drew_here) = (true, true, true);
 -        // A pipeline that reads no input attachment takes no rasterization-order flag
 -        // (`crate::render`); a later read of what it wrote pays the in-pass barrier.
 -        self.in_place_unflagged |= own_inputs && !inputs;
-         self.fetch_tail = separate_fetches;
++        // Non-reading multisampled pipelines omit the rasterization-order flag (`crate::render`);
++        // a later read of what they wrote still pays the in-pass barrier.
++        self.in_place_unflagged |= own_inputs
++            && (!ordered_in_own_inputs
++                || (commands && self.pass.samples != vk::SampleCountFlags::TYPE_1));
+         self.fetch_tail = separate_fetches && !split_piece;
          let (bind, first) =
              building.bind_graphics(&self.core, pipeline, (strides, self.core.feedback_loop));
-@@ -6608,11 +6585,10 @@ impl RenderCommandEncoder {
+@@ -6646,11 +6647,10 @@ impl RenderCommandEncoder {
          self.push_filled = false;
      }
  
@@ -212,7 +205,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
      fn ensure_own_inputs(&mut self, want: bool) -> Result<(), Error> {
          if !self.can_upgrade_own_inputs || !want {
              return Ok(());
-@@ -6636,7 +6612,7 @@ impl RenderCommandEncoder {
+@@ -6674,7 +6674,7 @@ impl RenderCommandEncoder {
              self.can_upgrade_own_inputs = false;
              return Ok(());
          }
@@ -221,7 +214,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
          // ending the current rendering, while failure can still leave it intact.
          own.resume(&self.core)?;
          self.execute_deferred(false);
-@@ -6653,9 +6629,12 @@ impl RenderCommandEncoder {
+@@ -6691,9 +6691,12 @@ impl RenderCommandEncoder {
              // pool until it retires.
              unsafe { self.results.pause(building, &core.device, self.command) };
          }
@@ -236,7 +229,7 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
          if let Some(trace) = building.pass_trace() {
              trace.interrupt();
          }
-@@ -6666,16 +6645,16 @@ impl RenderCommandEncoder {
+@@ -6704,8 +6707,8 @@ impl RenderCommandEncoder {
          self.pass.objects = Some(own);
          self.can_upgrade_own_inputs = false;
          // SAFETY: the command buffer records outside any rendering and keeps each attachment's
@@ -247,40 +240,33 @@ index 6af935a868ecc742114cc70a1633419d985be806..3e4e274897d27ec68ab4b3b8f502c796
          unsafe { self.pass.begin(&core.device, self.command, true) };
          self.drew = false;
          self.owed = false;
-         self.pixel_owed = false;
-         self.wrote = false;
+@@ -6714,6 +6717,7 @@ impl RenderCommandEncoder {
          self.in_place_first_pending = true;
--        self.in_place_unflagged = false;
-         (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
+         self.in_place_unflagged = false;
+         (self.drew_here, self.fetch_hazards, self.fetch_tail) = (false, FETCH_RESTART, false);
 +        self.inputs = None;
          self.inputs_bound = false;
          self.dirty = ALL;
          self.topology = None;
-@@ -6763,7 +6742,6 @@ impl RenderCommandEncoder {
-         unsafe { self.pass.begin(&core.device, self.command, true) };
-         self.wrote = false;
-         self.in_place_first_pending = true;
--        self.in_place_unflagged = false;
-         (self.drew_here, self.fetch_split_tail, self.fetch_tail) = (false, false, false);
-         recorded
-     }
 diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
-index 6195b2ef15bbd4c7a42375420da5f9a8d9cfc22f..95c5a903c5a6336655791c49ea76127193687b82 100644
+index 209076ed67414fc20172aecdcb80de6ca22e16a3..03eb4ff7cd33359d005af3180e590b6470e1f29e 100644
 --- a/crates/metal2vulkan-runtime/src/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/render_pass.rs
-@@ -434,9 +434,8 @@ pub(crate) struct Object {
+@@ -434,9 +434,10 @@ pub(crate) struct Object {
      core: Arc<Core>,
      pass: vk::RenderPass,
      /// The subpass orders colour input attachment reads within a draw
 -    /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): a pipeline
 -    /// made against it that reads input attachments takes the blend flag that orders its reads
 -    /// (`RenderCompiled::create`), and one that reads none takes none.
-+    /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): every
-+    /// pipeline made against it takes the matching colour-blend flag (`RenderCompiled::create`).
++    /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): single-sample
++    /// colour pipelines and input-reading multisampled pipelines made against it take the matching
++    /// colour-blend flag (`RenderCompiled::orders_in_own_inputs`), while non-reading multisampled
++    /// pipelines omit it.
      pub(crate) ordered: bool,
      subpass: u32,
      granularity: vk::Extent2D,
-@@ -1020,16 +1019,17 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
+@@ -1035,16 +1036,17 @@ fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
      }
  }
  
@@ -601,7 +587,7 @@ index c1f7968e452a637f88ab642e051e098083641522..b3be9b7673a06cc3dc1dc40693698122
                  }
                  let mut bytes = vec![0; (WIDE * WIDE * 4) as usize];
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index d1fe2954430b00147ea15a90d750447b58d29eca..6861ee81644506ba4244489aa2e38a3cf2fe033c 100644
+index c087387bcd11a8e3a75ceb30568ee0bc20d0a8e2..80d7284f990cf18083b5608ee607bd30f038b769 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
 @@ -359,6 +359,7 @@ labels! {
@@ -721,7 +707,7 @@ index c0d74d88fcd6eefc4e64ed62b59c9749176c233e..583eaf89e4203bc8742e809cec1ef856
              let form: Vec<_> = (passes.iter())
                  .filter(|call| call.inputs == inputs)
 diff --git a/crates/metal2vulkan-runtime/src/tests/render_pass.rs b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
-index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff57effb66 100644
+index 86315c5ff476a52021743e06c68da76d23b53173..9ca81e9e19164694b05ff06798f97faab71d5cde 100644
 --- a/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/render_pass.rs
 @@ -736,9 +736,10 @@ mod on_device {
@@ -814,16 +800,24 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
                  );
              }
              assert!(
-@@ -1050,6 +1052,167 @@ mod on_device {
+@@ -1050,6 +1052,255 @@ mod on_device {
                  texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
                  "{name}: memoryless scratch mixed pass pixels (BLUE + GREEN)"
              );
 +
 +            // Case 8: on mixed-capability devices (`feedback_loop && render_pass_inputs`), a
-+            // deferred pass that first triggers `feedback_moves` in `no_inputs` (non-own-pixel
-+            // read) upgrades cleanly to `own_inputs` on a later own-pixel read, ending the
-+            // feedback loop before `vkCmdEndRenderPass` and writing Set 3 with the feedback layout.
++            // direct feedback-read to own-pixel-read upgrade ends the active feedback loop
++            // (`Set(NONE)` before `End`) and rewrites Set 3 with the feedback layout.
 +            if looped && uses_own {
++                use crate::command::LoopEvent;
++                let (none, colour) = (
++                    ash::vk::ImageAspectFlags::NONE.as_raw(),
++                    ash::vk::ImageAspectFlags::COLOR.as_raw(),
++                );
++                let drew = |b| LoopEvent::Draw {
++                    decided: b,
++                    named: b,
++                };
 +                let cb = queue.command_buffer().expect("cb");
 +                let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
 +                draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
@@ -831,21 +825,27 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
 +                draw(enc.set_fragment_texture(Some(&color), 0));
 +                draw(enc.set_render_pipeline_state(&first_state));
 +                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
-+                assert!(
-+                    !enc.is_own_inputs(),
-+                    "{name}: non-own-pixel feedback read stays in no_inputs"
-+                );
-+                draw(enc.set_render_pipeline_state(&plain_state));
-+                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                assert!(!enc.is_own_inputs(), "{name}: feedback stays in no_inputs");
 +                draw(enc.memory_barrier());
 +                draw(enc.set_render_pipeline_state(&own_state));
 +                draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-+                assert!(
-+                    enc.is_own_inputs(),
-+                    "{name}: own-pixel read upgrades feedback-moved pass to own_inputs"
-+                );
++                assert!(enc.is_own_inputs(), "{name}: own-pixel upgrades own_inputs");
 +                enc.end_encoding();
++                let events = crate::tests::draw::on_device::loop_events(&cb);
 +                run(name, &cb);
++                assert_eq!(
++                    events,
++                    [
++                        LoopEvent::End,
++                        LoopEvent::Set(colour),
++                        drew(true),
++                        LoopEvent::Set(none),
++                        LoopEvent::End,
++                        drew(false),
++                        LoopEvent::End,
++                    ],
++                    "{name}: upgrade resets active feedback loop before ending rendering"
++                );
 +                assert_eq!(
 +                    read(&color, 4),
 +                    texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
@@ -857,23 +857,35 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
 +
 +    /// On non-Qualcomm `!feedback_loop && raster_order` devices (such as Mali-G925 and lavapipe
 +    /// without feedback-loop extensions):
-+    /// - non-fetching passes without `prefer_own_inputs` defer `own_inputs` to `no_inputs`,
-+    /// - non-fetching pipelines built for `own_inputs` carry
-+    ///   `RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT` (while their `no_inputs` form does not),
-+    /// - mixed non-fetching and fetching draws in an `own_inputs` pass emit only the single
-+    ///   load-to-first-read barrier and 0 mid-subpass barriers between non-fetching and fetching
-+    ///   draws.
++    /// - single-sample plain passes defer `own_inputs` to `no_inputs`,
++    /// - single-sample colour pipelines for `own_inputs` take the raster-order blend flag (1
++    ///   load-to-first-read barrier in mixed passes, 0 mid-subpass barriers),
++    /// - non-fetching 4x MSAA resolve pipelines omit the blend flag, and mixed 4x MSAA passes
++    ///   keep the `in_place_unflagged` barrier before a later in-place read.
 +    #[test]
 +    fn non_qualcomm_raster_order_defers_own_inputs_and_orders_all_own_inputs_pipelines() {
 +        use crate::device::lock;
 +        use crate::floor::ATTACHMENT_READ_EXTENSIONS;
 +        use crate::tests::command::on_device::each_device_with;
 +        use crate::tests::draw::on_device::{floats, readable};
-+        use crate::DeviceOptions;
++        use crate::{DeviceOptions, LoadAction, RenderPassDescriptor, StoreAction};
 +
-+        let Some(library) = examples() else { return };
-+        let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-+        let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
++        let Some(ex) = examples() else { return };
++        let Some(msf) = library(&metal2vulkan_devtools::engine_dir().join("msf_fetch_ms.ll"))
++        else {
++            return;
++        };
++        let plain = descriptor(&ex, "colored_fragment", PixelFormat::RGBA8Unorm);
++        let own = descriptor(&ex, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
++        let mut plain_msaa = plain.clone();
++        plain_msaa.raster_sample_count = 4;
++        let mut fetch_msaa = plain_msaa.clone();
++        fetch_msaa.fragment = Some(crate::StageSource::Function(
++            crate::FunctionDescriptor::new(
++                msf.function("msf_fetch_discard")
++                    .expect("msf_fetch_discard"),
++            ),
++        ));
 +        let options = || DeviceOptions {
 +            without: ATTACHMENT_READ_EXTENSIONS,
 +            ..DeviceOptions::default()
@@ -885,10 +897,7 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
 +                let core = device.core();
 +                assert!(!core.feedback_loop, "{name}: feedback loop disabled");
 +                #[cfg(m2v_cpu_icd)]
-+                assert!(
-+                    !core.adreno_two_subpasses && core.raster_order,
-+                    "{name}: raster_order"
-+                );
++                assert!(!core.adreno_two_subpasses && core.raster_order, "{name}");
 +                if core.adreno_two_subpasses || !core.raster_order {
 +                    return;
 +                }
@@ -903,10 +912,12 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
 +                }
 +                let plain_state = state(name, &device, &plain);
 +                let own_state = state(name, &device, &own);
++                let plain_msaa_state = state(name, &device, &plain_msaa);
++                let fetch_msaa_state = state(name, &device, &fetch_msaa);
 +                let mut buffers = Buffers::new(&device);
 +                let whole = [-1.0f32, -1.0, 3.0, -1.0, -1.0, 3.0];
-+                let positions = buffers.of(&device, &floats(&[whole; 2].concat()));
-+                let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0]]
++                let positions = buffers.of(&device, &floats(&[whole; 3].concat()));
++                let colors: Vec<f32> = [BLUE, [0.0, 1.0, 0.0, 0.0], GREEN]
 +                    .iter()
 +                    .flat_map(|c| [*c; 3].concat())
 +                    .collect();
@@ -914,41 +925,58 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
 +                let queue = device.new_command_queue(4).expect("a queue");
 +                let counters = device.counters();
 +                let draw = |r: Result<(), Error>| r.unwrap_or_else(|e| panic!("{name}: {e}"));
++                let open = |cb: &CommandBuffer, d: &RenderPassDescriptor| {
++                    let mut enc = cb.render_command_encoder(d).expect("enc");
++                    draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
++                    draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                    enc
++                };
++                let tri = |enc: &mut crate::RenderCommandEncoder,
++                           s: &crate::RenderPipelineState,
++                           first: u32| {
++                    draw(enc.set_render_pipeline_state(s));
++                    draw(enc.draw_primitives(PrimitiveType::Triangle, first, 3, 1, 0));
++                };
++                let check_calls = |s: &crate::RenderPipelineState, flag: bool, bare: bool| {
++                    let calls = lock(&s.inner.compiled.passes).clone();
++                    assert!(calls.iter().any(|c| c.inputs && !c.linked), "{calls:?}");
++                    if bare {
++                        assert!(calls.iter().any(|c| !c.inputs && !c.linked), "{calls:?}");
++                    }
++                    for call in &calls {
++                        assert_eq!(call.ordered, call.inputs, "{name}: {call:?}");
++                        assert_eq!(
++                            call.ordered_blend,
++                            flag && call.inputs && !call.linked,
++                            "{name}: {call:?}"
++                        );
++                    }
++                };
 +
-+                // (a) Defer own_inputs when !prefer_own_inputs on a non-Qualcomm device.
++                // (a) Single-sample plain pass defers own_inputs.
 +                let before = counters.metrics();
 +                let cb = queue.command_buffer().expect("cb");
-+                let mut enc = cb.render_command_encoder(&pass(&color, None)).expect("enc");
-+                draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
-+                draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
-+                draw(enc.set_render_pipeline_state(&plain_state));
-+                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                let mut enc = open(&cb, &pass(&color, None));
++                tri(&mut enc, &plain_state, 0);
 +                assert!(!enc.is_own_inputs(), "{name}: defers own_inputs");
 +                enc.end_encoding();
 +                run(name, &cb);
 +                let after = counters.metrics();
 +                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 0);
-+                assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: plain pixels");
++                assert_eq!(read(&color, 4), texels(|_, _| BLUE), "{name}: plain");
 +
-+                // (b) Mixed own_inputs pass emits only the 1 load-to-first-read barrier.
++                // (b) Single-sample mixed own_inputs pass emits only the load-to-first-read barrier.
 +                let before = counters.metrics();
 +                let cb = queue.command_buffer().expect("cb");
 +                let mut desc = pass(&color, None);
 +                desc.prefer_own_inputs = true;
-+                let mut enc = cb.render_command_encoder(&desc).expect("enc");
-+                assert!(
-+                    enc.is_own_inputs(),
-+                    "{name}: prefer_own_inputs opens own_inputs"
-+                );
-+                draw(enc.set_vertex_buffer(Some(&positions), 0, 0));
-+                draw(enc.set_vertex_buffer(Some(&colors), 0, 1));
++                let mut enc = open(&cb, &desc);
++                assert!(enc.is_own_inputs(), "{name}: prefer_own_inputs");
 +                draw(enc.set_fragment_texture(Some(&color), 0));
 +                for _ in 0..3 {
-+                    draw(enc.set_render_pipeline_state(&plain_state));
-+                    draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                    tri(&mut enc, &plain_state, 0);
 +                    draw(enc.memory_barrier());
-+                    draw(enc.set_render_pipeline_state(&own_state));
-+                    draw(enc.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++                    tri(&mut enc, &own_state, 3);
 +                    draw(enc.memory_barrier());
 +                }
 +                enc.end_encoding();
@@ -963,21 +991,67 @@ index 86315c5ff476a52021743e06c68da76d23b53173..fbf32f5c5a52ac601112b531dc049bff
 +                assert_eq!(
 +                    read(&color, 4),
 +                    texels(|_, _| [0.0, 1.0, 1.0, 1.0]),
-+                    "{name}: mixed own_inputs pixels"
++                    "{name}: mixed single-sample"
 +                );
++                check_calls(&plain_state, true, true);
 +
-+                // (c) Non-fetching pipelines built for own_inputs carry the raster-order blend flag.
-+                let calls = lock(&plain_state.inner.compiled.passes).clone();
-+                assert!(calls.iter().any(|c| c.inputs && !c.linked), "{calls:?}");
-+                assert!(calls.iter().any(|c| !c.inputs && !c.linked), "{calls:?}");
-+                for call in &calls {
-+                    assert_eq!(call.ordered, call.inputs, "{name}: {call:?}");
-+                    assert_eq!(
-+                        call.ordered_blend,
-+                        call.inputs && !call.linked,
-+                        "{name}: {call:?}"
-+                    );
-+                }
++                // (c) Non-fetching 4x MSAA resolve pass keeps own_inputs without the blend flag.
++                let mut td = crate::TextureDescriptor::new(
++                    crate::TextureType::Type2DMultisample,
++                    PixelFormat::RGBA8Unorm,
++                    SIDE,
++                    SIDE,
++                );
++                td.sample_count = 4;
++                td.usage = TextureUsage::RENDER_TARGET;
++                td.storage_mode = crate::StorageMode::Memoryless;
++                let msaa = device.new_texture_for_views(&td).expect("msaa");
++                let resolved = target(
++                    &device,
++                    PixelFormat::RGBA8Unorm,
++                    TextureUsage::RENDER_TARGET,
++                );
++                let mut msaa_pass = RenderPassDescriptor::default();
++                let c0 = &mut msaa_pass.color_attachments[0];
++                c0.texture = Some(msaa);
++                c0.load_action = LoadAction::Clear;
++                c0.store_action = StoreAction::MultisampleResolve;
++                c0.resolve_texture = Some(resolved.clone());
++
++                let cb = queue.command_buffer().expect("cb");
++                let mut enc = open(&cb, &msaa_pass);
++                assert!(enc.is_own_inputs() && enc.stores_deferred(), "{name}: MSAA");
++                tri(&mut enc, &plain_msaa_state, 0);
++                enc.end_encoding();
++                run(name, &cb);
++                assert_eq!(read(&resolved, 4), texels(|_, _| BLUE), "{name}: MSAA");
++                check_calls(&plain_msaa_state, false, false);
++
++                // (d) Mixed 4x MSAA pass pays a barrier after an unflagged draw before a fetch,
++                // and none between consecutive flagged MSAA fetches.
++                let before = counters.metrics();
++                let cb = queue.command_buffer().expect("cb");
++                let mut enc = open(&cb, &msaa_pass);
++                tri(&mut enc, &plain_msaa_state, 0);
++                tri(&mut enc, &fetch_msaa_state, 0);
++                tri(&mut enc, &plain_msaa_state, 6);
++                tri(&mut enc, &fetch_msaa_state, 0);
++                draw(enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
++                enc.end_encoding();
++                run(name, &cb);
++                let after = counters.metrics();
++                assert_eq!(after.rendering_interrupts - before.rendering_interrupts, 0);
++                assert_eq!(
++                    after.attachment_in_place_reads - before.attachment_in_place_reads,
++                    3
++                );
++                assert_eq!(after.in_pass_barriers - before.in_pass_barriers, 2);
++                assert_eq!(
++                    read(&resolved, 4),
++                    texels(|_, _| [1.0, 1.0, 0.0, 1.0]),
++                    "{name}: mixed 4x MSAA"
++                );
++                check_calls(&fetch_msaa_state, true, false);
 +            },
 +        );
 +    }

@@ -374,7 +374,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-      actions: write   # to start the Issues workflow's look at what the release fixed
+      actions: write   # to start the Issues workflow's look at what the release fixed, and the site's build
     steps:
       - uses: actions/download-artifact@v8
         with:
@@ -398,6 +398,9 @@ jobs:
             gh workflow run issues.yml --ref "${{ github.event.repository.default_branch }}" -f release_tag="$TAG" \
               || echo "::warning::could not start the Issues workflow for $TAG"
           fi
+          # idroid.run's download page and release notes (site.yml), now that the APK is there.
+          gh workflow run site.yml --ref "${{ github.event.repository.default_branch }}" \
+            || echo "::warning::could not start the Site workflow for $TAG"
 
   # A build of main as the beta: the APK first, then the name that says its version, so the
   # app never offers a version whose APK is not there yet. Its notes, in English and Chinese

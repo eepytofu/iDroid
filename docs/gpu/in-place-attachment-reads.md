@@ -69,18 +69,24 @@ each other:
 
 ### Reads after pipelines without the rasterization-order flag
 
-The subpass keeps its rasterization-order flag, but a pipeline takes the matching
-colour-blend flag only when its fragment function reads an input attachment. A pipeline
-that reads none needs no primitive ordering of its own; flagging it can serialize a fine
-mesh unnecessarily. The flag gating is already in the pinned `metal2vulkan` source.
+The subpass keeps its rasterization-order flag. On `render_pass_inputs` devices, single-sample
+inline colour passes without visibility queries or an explicit `prefer_own_inputs` hint defer
+`own_inputs` to `no_inputs` until a draw reads a colour attachment in place. Multisampled or
+resolving passes (such as Mercury's 4x MSAA wallpaper), depth-only passes, visibility-buffer
+passes, and explicit `prefer_own_inputs` passes stay in `own_inputs`. In an ordered
+`own_inputs` subpass, single-sample colour pipelines take
+`RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` so mixed single-sample passes need no
+mid-subpass barriers on non-Qualcomm `raster_order` devices, whereas non-reading multisampled
+pipelines omit the flag to avoid serializing fine geometry.
 
-In a mixed pass, a later flagged pipeline must still read the writes of earlier pipelines
-without the flag. `RenderCommandEncoder::in_place_unflagged` records an own-inputs draw
-whose pipeline reads no input attachment since the last ordering barrier. The next
-in-place read pays a `BY_REGION` `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier
+When an unflagged multisampled pipeline draws inside an ordered `own_inputs` subpass,
+`RenderCommandEncoder::in_place_unflagged` records it so the next in-place read pays a
+`BY_REGION` `COLOR_ATTACHMENT_WRITE → INPUT_ATTACHMENT_READ` barrier
 even with `raster_order`. The barrier clears that state; a rendering restart resets it
 and restores `in_place_first_pending` so its load-to-first-read barrier is preserved.
-Consecutive reads whose preceding draws all have the flag need no additional barrier.
+Consecutive reads whose preceding draws all have the flag need no additional barrier on
+non-Qualcomm `raster_order` devices; Qualcomm's `adreno_two_subpasses` path retains its
+existing per-read `BY_REGION` ordering barrier workaround.
 A pass that reads no attachment, such as Mercury's wallpaper mesh, gains no barrier.
 
 This is the remaining ordering fix from [PR #1613](https://github.com/tiann/iDroid/pull/1613),
@@ -88,9 +94,9 @@ by Marne Kismann. That PR reports stale reads on an Adreno 830 with two colours 
 pixels after blending draws without the flag, while the same workload at 300 × 300 passed.
 Its regression test, `every_device_reads_in_place_what_the_blended_draws_before_wrote`,
 runs 40 rounds of three blending draws followed by one reading draw across 20 passes.
-Every `R32Float` texel must be 160; on native-blend own-inputs devices the port also checks
-one in-pass barrier per round. Passing on a feedback-loop device does not exercise this
-ordering path.
+Every `R32Float` texel must be 160; on native-blend own-inputs devices it checks one
+in-pass barrier per pass with raster order on non-Qualcomm devices, or per round
+otherwise. Passing on a feedback-loop device does not exercise this ordering path.
 
 ## Deep Dive: Adreno 840 FlexRender Driver Bug (Cause #4)
 
@@ -226,12 +232,17 @@ and already stay on GMEM on Adreno 840 (verified 0 errors in standalone testing)
   GPU time per frame.
 - **`DontCare → CLEAR`**: On tiled GPUs, `LOAD_OP_CLEAR` is an on-chip tile clear with no
   external memory read; on direct-mode paths UBWC fast-clear keeps the cost low.
-- **`VK_EXT_rasterization_order_attachment_access`**: Only active on own-inputs subpasses
-  and pipelines whose fragment functions read an input attachment, ordering overlapping
-  fragments as required for Metal semantics. Pipelines that read none omit the flag.
+- **`VK_EXT_rasterization_order_attachment_access`**: Active on own-inputs subpasses,
+  single-sample colour pipelines in an ordered `own_inputs` pass (single-sample inline colour
+  passes without visibility queries or an explicit `prefer_own_inputs` hint defer to
+  `no_inputs`, while multisampled/resolving, depth-only, visibility-buffer, and explicit
+  `prefer_own_inputs` passes stay in `own_inputs`), and multisampled pipelines whose fragment
+  functions read an input attachment. Non-reading multisampled pipelines omit the flag.
 - **In-pass barriers**: `in_place_first_pending` preserves the load-to-first-read barrier
-  per rendering instance. With raster order, `in_place_unflagged` also requires one before
-  the first read after draws without the flag; reading-only stretches add none.
+  per rendering instance. With raster order on non-Qualcomm devices, single-sample mixed
+  passes need no mid-subpass barriers, while `in_place_unflagged` still requires a `BY_REGION`
+  barrier before a read after unflagged multisampled draws. Qualcomm's `adreno_two_subpasses`
+  path retains its existing `BY_REGION` ordering barrier workaround between in-place reads.
 
 ### Optional Future Bandwidth Optimization: `TRANSIENT_ATTACHMENT`
 

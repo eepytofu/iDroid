@@ -13,6 +13,7 @@ body:
         - Most stuck first boots are answered already: read the [known issues](https://github.com/tiann/iDroid/blob/main/KNOWN-ISSUES.md) first.
         - Search [every issue, closed ones too](https://github.com/tiann/iDroid/issues?q=is%3Aissue). For the same problem, add your logs to the issue that is there.
         - Questions, requests for a device and ideas go to [Discussions](https://github.com/tiann/iDroid/discussions).
+        - Every issue is read, and a mention does not move it ahead: @-mention the maintainer only for a disagreement, a decision or coordination.
 
   - type: checkboxes
     id: checks
