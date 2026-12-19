@@ -661,7 +661,7 @@ index a140f044a0fd5ef9f012984f0aa055b5bb90a3f3..ca2af538bc6a47dc61cf82b3278288f7
          state.heaps.insert((block, offset), Arc::downgrade(&id));
          id
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 23f491a6310d9a239946d45d1e18028503d12356..c540b110330d419f310953f33a38b99fe1c89f85 100644
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..ef514fb68f1c3fe359d35ee04c99058f4ad7b51b 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
 @@ -329,8 +329,8 @@ struct Shadowed {
@@ -683,7 +683,7 @@ index 23f491a6310d9a239946d45d1e18028503d12356..c540b110330d419f310953f33a38b99f
          if buffer.is_shared() {
              building.wrote_host();
          }
-@@ -3392,9 +3393,6 @@ impl RenderCommandEncoder {
+@@ -3395,9 +3396,6 @@ impl RenderCommandEncoder {
          for shadowed in &mut self.shadowed {
              shadowed.held.written();
          }
@@ -693,7 +693,7 @@ index 23f491a6310d9a239946d45d1e18028503d12356..c540b110330d419f310953f33a38b99f
      }
  
      /// Where a copy back the encoder's work took before or inside its rendering left the pass's
-@@ -3584,8 +3582,31 @@ impl RenderCommandEncoder {
+@@ -3587,8 +3585,31 @@ impl RenderCommandEncoder {
                          .expect("an attachment a draw reads is one of its pass's");
                      let a = &target.attachment;
                      let same = texture.shadow_format() == Some(a.format);
@@ -727,7 +727,7 @@ index 23f491a6310d9a239946d45d1e18028503d12356..c540b110330d419f310953f33a38b99f
                      let trackable = texture.shadow_trackable() && !resolved;
                      let held = if trackable {
                          let building = (self.building.as_deref()).expect(
-@@ -3900,7 +3921,8 @@ impl RenderCommandEncoder {
+@@ -3903,7 +3924,8 @@ impl RenderCommandEncoder {
          building.declare_heap(&block);
          let unmoved = alias::unmoved(building.device.core(), heap);
          let uses = alias::uses(unmoved.iter().map(|place| (Some(place), Access::Read)));
@@ -737,7 +737,7 @@ index 23f491a6310d9a239946d45d1e18028503d12356..c540b110330d419f310953f33a38b99f
              // A read moves nothing in place, so the rendering goes on.
              building.aliases(&uses, true)?;
          }
-@@ -3909,6 +3931,9 @@ impl RenderCommandEncoder {
+@@ -3912,6 +3934,9 @@ impl RenderCommandEncoder {
              self.declared.held |= (self.pass.held())
                  .any(|attachment| TextureObject::object(attachment).heap_block() == Some(heap));
          }
@@ -747,7 +747,7 @@ index 23f491a6310d9a239946d45d1e18028503d12356..c540b110330d419f310953f33a38b99f
          Ok(())
      }
  
-@@ -5106,11 +5131,30 @@ impl RenderCommandEncoder {
+@@ -5109,11 +5134,30 @@ impl RenderCommandEncoder {
              {
                  building.shadow_invalidate_all();
              } else if let Some(state) = &self.pipeline {
