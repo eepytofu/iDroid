@@ -102,6 +102,12 @@ after an app restart, as do development boots. The display protocol and Vulkan d
 selection are unchanged.
 Remove both lines and restart the GPU host to return to the relay. No app data reset is needed.
 
+Each app launch of a GPU host uses a fresh abstract socket. The host's readiness line
+and ikernel's `--gpu` argument carry the same name. A setup check also gets its own
+socket. A host left running by a development boot can keep its address without
+blocking the next app boot. This isolates the GPU command channel. The app still
+presents one guest at a time.
+
 Where the package carries bundled Mesa drivers (`scripts/build-gpu.sh driver`: Turnip for the
 Adreno 6xx and 7xx and PanVK for ARM Mali's kbase, with libadrenotools' hooks and
 `libidroid_vulkan.so`, which `build-apk.sh` packs as native libraries), Settings offers
@@ -126,9 +132,11 @@ built into it); `PANVK=FILE` takes a `libvulkan_panfrost.so` with `PANVK_NOTICES
 `PANVK=none` leaves PanVK out (Turnip and the shim only), for hosts without PanVK's Linux
 toolchain ([docs/gpu/mali-panvk.md](../docs/gpu/mali-panvk.md)).
 
-Where the host does not start (no GPU the library takes, a package built without
-`build/gpu`), the device is not supported: the setup guide stops at its GPU step, and a
-system installed by an earlier version is not booted but opens the guide there. Drawn on the
+If the host fails to start, the guide checks the GPU again without a display.
+A successful check lets the user retry the boot. If every driver attempt reports
+missing capabilities the guide reports an unsupported GPU. A timeout, socket error
+or other inconclusive check offers a retry. Missing GPU binaries have their own message.
+Without a working GPU, the guide stops at this step unless CPU rendering is chosen. Drawn on the
 CPU iOS is slow, and where a device got that without asking, it read as a bug of iDroid's.
 The GPU step offers CPU rendering to who asks for it, behind a dialog that says what to
 expect and can be confirmed only after a few seconds; Settings turns it off again. With it

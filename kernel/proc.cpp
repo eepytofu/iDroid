@@ -8,6 +8,7 @@
 #include "bsd_aio.h"
 #include "fileport.h"
 #include "gpu.h"
+#include "home_cores.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "panel_clients.h"
@@ -52,6 +53,7 @@
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
+#include "sysv_sem.h"
 #include "threads.h"
 #include "vm.h"
 
@@ -98,8 +100,13 @@ pid_t fork_guest() {
   sandbox::before_fork();
   probes_before_fork();
   vm::share_before_fork();  // last: nothing fork_guest holds is taken under its lock
-  pid_t child = ::fork();
-  const int saved_errno = errno;
+  pid_t child;
+  int saved_errno;
+  {
+    auto placement = home_cores::before_clone();
+    child = ::fork();
+    saved_errno = errno;
+  }
   vm::share_after_fork();
   probes_after_fork();
   sandbox::after_fork(child == 0);
@@ -195,6 +202,7 @@ struct Proc {
   uint64_t coalition_id[2];       // resource (0) and jetsam (1) coalition ids (inherited)
   uint64_t start_abstime;         // mach_absolute_time when this process started
   int32_t task_role;              // task_role_t, TASK_UNSPECIFIED (0) until set
+  TaskSuppressionPolicy task_suppression;  // TASK_SUPPRESSION_POLICY (macOS)
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
   struct rusage children_ru;      // RUSAGE_CHILDREN: the guest children its wait4 collected (kept
@@ -366,13 +374,17 @@ void release_slot(Proc& p) {
 }
 
 void finish_cleanup(int slot, int task, int32_t pid) {
+  // A reaping parent must see SEM_UNDO even if task destruction is deferred.
+  sysv_sem::release(pid);
   if (g_self != 0) {
+    int32_t lost_initial = 0;
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
     {
       shm::Hold h(g->lock);
       Proc& initial = g->procs[0];
       if (!initial.exited && self().parent_slot == 0 && ::getppid() != initial.host_pid) {
         initial.exited = true;  // reparented after an unreported host death
+        lost_initial = initial.pid;
         w.add_watchers(initial);
         w.bump();
       }
@@ -381,6 +393,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
         return;
       }
     }
+    if (lost_initial) sysv_sem::release(lost_initial);
     w.send();
   }
   // Serialize the handoff with in-flight cleanup and with other survivors.
@@ -517,7 +530,8 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 18): the --system-env
+
+// The strings added to a program's environment, into `out` (room for 19): the --system-env
 // ones, the --guest-env ones unless --only names other programs (some daemons do not survive
 // a changed environment), and the panel's, which every program gets. Returns how many.
 int guest_env(const char* gpath, const char** out) {
@@ -549,6 +563,15 @@ int guest_env(const char* gpath, const char** out) {
     if (path::resolve("/usr/libexec/idroid-map-snapshot.dylib", true, host) == 0 && access(host, R_OK) == 0)
       out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-map-snapshot.dylib";
   }
+  // The JDK's ZGC on macOS takes 47-bit addresses as given and puts its heap at 4 TiB and up
+  // (from 4 to 8 TiB at the least). Guest addresses end below that (vm::guest_hi; Android's
+  // 39-bit hosts have nothing there either), so a JVM asked for ZGC cannot start ("Failed to
+  // reserve enough address space for Java heap": Ani). _JAVA_OPTIONS, which the JVM reads
+  // after an app's own options, turns ZGC off: the JVM picks G1 instead. A JVM older than
+  // ZGC (JDK 8) refuses an option it does not know unless told to ignore those. Appended, so
+  // a _JAVA_OPTIONS of the program's own comes first and is the one used.
+  if (vm::guest_hi() < (uint64_t{1} << 43))
+    out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
   // Leave explicit developer overrides alone, including those used for tracing.
   if (identity::phone() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)
@@ -1024,6 +1047,9 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     shm::Hold h(g->lock);
     self().dyld = {dyld.all_image_info_addr, dyld.all_image_info_size, false};
     if (notify_exec) {
+      // XNU resets requested suppression policy on exec while keeping task_role inherited
+      // (osfmk/kern/task.c, osfmk/kern/task_policy.c).
+      self().task_suppression = {};
       self().execs++;
       w.add_watchers(self());
       w.bump();
@@ -1350,6 +1376,19 @@ static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
     fatal("cannot load dyld: errno %d", e);
   }
   publish_dyld(dyld, notify_exec);
+  if (home_cores::until && home_cores::needs_watcher(
+          !strcmp(resolved, "/System/Library/CoreServices/SpringBoard.app/SpringBoard"))) {
+    auto* placement = new home_cores::Placement;
+    pthread_t thread;
+    if (int err = create_host_thread(&thread, nullptr, home_cores::watch, placement)) {
+      logf("home-cores: cannot start the watcher (error %d)", err);
+      delete placement;
+    } else {
+      home_cores::owner = placement;
+      pthread_detach(thread);
+      ILOG(kFrames, "home-cores: watching for the first swap after a touch");
+    }
+  }
 
   // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
   while (true) {
@@ -1394,6 +1433,8 @@ static std::atomic<int> g_ending{0};
 static uint32_t g_proc_type = 0;
 
 bool spawned_as_app() { return g_proc_type == 0x100 || g_proc_type == 0x200; }
+
+bool ending() { return g_ending.load(std::memory_order_acquire) != 0; }
 
 void stay_if_ending() {
   const int by = g_ending.load(std::memory_order_acquire);
@@ -1477,6 +1518,7 @@ void on_exit(int status) {
     static thread_local Pending pending[kMaxProcs];
     int count = 0;
     bool detached;
+    int32_t lost_initial = 0;
     Wakes handoff;
     {
       shm::Hold h(g->lock);
@@ -1488,8 +1530,9 @@ void on_exit(int status) {
         task = take_task(initial);
         for (auto& survivor : g->procs)
           if (survivor.used && !survivor.exited) shm::wake_all(&survivor.child_events);
-      } else if (p.parent_slot == 0 && ::getppid() != initial.host_pid) {
+      } else if (!initial.exited && p.parent_slot == 0 && ::getppid() != initial.host_pid) {
         initial.exited = true;
+        lost_initial = initial.pid;
       }
       detached = initial.exited;
       if (detached) {
@@ -1531,6 +1574,7 @@ void on_exit(int status) {
         handoff.bump();
       }
     }
+    if (lost_initial) sysv_sem::release(lost_initial);
     for (int k = 0; k < count; ++k)
       finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
     if (task >= 0) ipc::task_destroy(task, self().pid);
@@ -1539,6 +1583,8 @@ void on_exit(int status) {
   // Fileport and other teardown callbacks can take process-local locks.
   // Finish them before parking siblings that may still own those locks.
   shm::quiesce_others();
+  // A sibling blocked in semop must not consume an adjustment as we exit.
+  if (g) sysv_sem::release(self_pid());
   if (g && g_self != 0) {
     Wakes w;
     {
@@ -2396,7 +2442,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   char** argv = copy_strings(a[3]);
   const char* spawn_path = canonical;
-  const char* added[18];
+  const char* added[20];
   const int nadded = guest_env(spawn_path, added);
   char** envp = copy_strings(a[4], added, nadded);
   if (!spawn_container[0] && envp) {
@@ -2585,6 +2631,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
   } else {
+    stay_if_ending();
+    threads::kill_others();
+    trap::reset_sync_after_fork();
+    gpu::reset_after_fork();
     // Collapse any per-thread __pthread_chdir into the process cwd before PSFA_CHDIR runs.
     path::fork_child();
     set_cwd(path::process_cwd());
@@ -2683,6 +2733,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (flags & 0x08) {  // POSIX_SPAWN_SETSIGMASK: apply signal mask
     guest_signals_set_mask(current_thread(), sigmask);
   }
+  if (setexec) kevent::reset_after_exec();  // retire old queues after file actions
   if (spawn_proc_type) g_proc_type = spawn_proc_type;
   trap::necp_reset(trap::NecpReset::Exec);
   exec_image_impl(gpath, gpath, argv, envp, setexec);
@@ -2787,7 +2838,6 @@ static void prepare_exec_replace() {
   // Other threads of the old image end with it (exec keeps only the calling thread).
   stay_if_ending();
   threads::kill_others();
-  threads::reset_after_fork();
   kevent::reset_after_exec();
   gpu::reset_after_fork();
   iosurface::reset_after_fork();
@@ -2807,7 +2857,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
-  const char* added[18];
+  const char* added[20];
   const int nadded = guest_env(canonical, added);
   char** envp = copy_strings(a[2], added, nadded);
   prepare_exec_replace();
@@ -2817,7 +2867,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
 void exec_replace(const char* gpath_in, const char* const* argv) {
   char hpath[path::kMax], canonical[path::kMax];
   if (path::resolve(gpath_in, true, hpath, canonical) != 0) snprintf(canonical, sizeof canonical, "%s", gpath_in);
-  const char* env[20];
+  const char* env[22];
   int n = 0;
   env[n++] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
   n += guest_env(canonical, env + n);
@@ -2835,6 +2885,26 @@ static thread_local Cred t_cred;
 static bool assumed() { return t_assumed_by && t_assumed_by == self().pid; }
 
 Cred& cred() { return assumed() ? t_cred : self().cred; }
+
+int set_groups(const uint32_t* gids, uint32_t n) {
+  uint32_t kept[16];
+  uint32_t k = 0;
+  for (uint32_t i = 0; i < n && i < 16; ++i) {
+    bool dup = false;
+    for (uint32_t j = 0; j < k; ++j) dup |= kept[j] == gids[i];
+    if (!dup) kept[k++] = gids[i];
+  }
+  shm::Hold h(g->lock);
+  Cred& cr = cred();
+  if (cr.euid != 0) return d::EPERM_;
+  const uint32_t seq = cr.groups_seq;
+  __atomic_store_n(&cr.groups_seq, seq + 1, __ATOMIC_RELAXED);
+  __atomic_thread_fence(__ATOMIC_RELEASE);
+  for (uint32_t i = 0; i < 16; ++i) __atomic_store_n(&cr.groups[i], i < k ? kept[i] : 0u, __ATOMIC_RELAXED);
+  __atomic_store_n(&cr.ngroups, k, __ATOMIC_RELAXED);
+  __atomic_store_n(&cr.groups_seq, seq + 2, __ATOMIC_RELEASE);
+  return 0;
+}
 
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result) {
   // Serialize the decision and commit with other setters and fork's credential snapshot.
@@ -3413,12 +3483,19 @@ bool take_child_exited() {
 }
 
 namespace {
+struct WaitReport {
+  uint64_t address;
+  bool autoreap;
+  bool terminal = false;
+};
+
 // wait4 and SIGCHLD autoreap share selection and ownership. A wildcard host
 // wait could consume a failed spawn's status before its caller sees the error.
 // Keep the lock across each nonblocking wait so a recycled PID cannot match.
 // ru, when given, gets the reaped child's resource usage (wait4's rusage).
 trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
-                     struct rusage* ru = nullptr) {
+                     struct rusage* ru = nullptr, WaitReport* report = nullptr,
+                     int events = WEXITED, int32_t group = -1) {
   // A silent host death (e.g. SIGTERM) can leave both the observer and
   // a wildcard waiter asleep. Keep active waits shorter than the idle scan.
   constexpr int64_t kPollNs = 50000000;
@@ -3437,6 +3514,7 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
         if (!p.used || p.auto_collect || p.ppid != self().pid) continue;
+        if (group >= 0 && p.pgid != group) continue;
         if (selector > 0 && p.pid != selector) continue;
         if (selector == 0 && p.pgid != self().pgid) continue;
         if (selector < -1 && p.pgid != -static_cast<int64_t>(selector)) continue;
@@ -3444,12 +3522,16 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
           live = true;
           continue;
         }
-        if (g_self != 0 && !p.exited) {
+        if (report && !events) {
+          live = true;  // WNOHANG alone still checks for a matching child.
+          continue;
+        }
+        if (report || (g_self != 0 && !p.exited)) {
           // Save the final status before a consuming syscall. Even if the
           // caller dies immediately after waitpid, pid 1 can distinguish a
           // consumed zombie from a running orphan and finish retirement.
           siginfo_t info{};
-          int flags = WEXITED | WNOWAIT | WNOHANG;
+          int flags = events | WNOWAIT | WNOHANG;
           if (options & WUNTRACED) flags |= WSTOPPED;
           int r;
           do r = waitid(P_PID, p.host_pid, &info, flags);
@@ -3463,6 +3545,44 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
             exiting |= p.exit_reported;
             if (selector > 0) wait_host = p.host_pid;
             continue;
+          }
+          if (report) {
+            report->terminal = info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED;
+            if (!report->terminal || !report->autoreap) {
+              DarwinSigInfo result{};
+              result.pid = p.pid;
+              result.uid = p.cred.ruid;
+              result.signo = 20;  // SIGCHLD
+              result.code = info.si_code;
+              result.status = info.si_code == CLD_EXITED ? info.si_status : linux_signal_to_darwin(info.si_status);
+              if (info.si_code == CLD_EXITED && p.exit_reported) {
+                if (WIFSIGNALED(p.status)) {
+                  result.code = CLD_KILLED;
+                  result.status = WTERMSIG(p.status);
+                } else {
+                  // on_exit keeps the guest bits that Linux waitid truncates.
+                  result.status = static_cast<uint32_t>(p.status) >> 8;
+                }
+              }
+              // A failed copyout must leave the notification waitable.
+              if (!trap::copy_out(report->address, &result, sizeof result)) return trap::Sys::fail(d::EFAULT_);
+              if (options & WNOWAIT) return trap::Sys::ok(p.pid);
+            }
+            // Consume a stop/continue with the same event filter. A wait4
+            // here could reap an intervening exit even without WEXITED.
+            if (info.si_code == CLD_STOPPED || info.si_code == CLD_TRAPPED || info.si_code == CLD_CONTINUED) {
+              siginfo_t change{};
+              int event = info.si_code == CLD_CONTINUED ? WCONTINUED : WSTOPPED;
+              if (waitid(P_PID, p.host_pid, &change, event | WNOHANG) < 0) {
+                if (errno == ECHILD) continue;
+                return trap::Sys::fail(d::err(errno));
+              }
+              if (!change.si_pid) {
+                live = true;
+                continue;
+              }
+              return trap::Sys::ok(p.pid);
+            }
           }
           if (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED) {
             if (info.si_code != CLD_EXITED)
@@ -3522,17 +3642,17 @@ trap::Sys wait_child(int32_t selector, int options, int& st, ThreadHost* thread,
     }
     if (!live) return trap::Sys::fail(d::ECHILD_);
     if (options & WNOHANG) return trap::Sys::ok(0);
-    if (guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+    if (thread_ending() || guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
     if (wait_host) {
       // A published, specific child can be waited for directly. Do not
       // consume its status here. A competing waiter may win, so recheck
       // the guest PID and collect only under the process lock above.
       siginfo_t info{};
-      int flags = WEXITED | WNOWAIT;
+      int flags = events | WNOWAIT;
       if (options & WUNTRACED) flags |= WSTOPPED;
       threads::BlockingGuard bg;
       if (waitid(P_PID, static_cast<id_t>(wait_host), &info, flags) < 0) {
-        if (errno == EINTR && guest_signal_has_pending(thread)) return trap::Sys::fail(d::EINTR_);
+        if (errno == EINTR && (thread_ending() || guest_signal_has_pending(thread))) return trap::Sys::fail(d::EINTR_);
         if (errno != EINTR && errno != ECHILD) return trap::Sys::fail(d::err(errno));
       }
       continue;
@@ -3579,6 +3699,36 @@ void add_children_usage(const struct rusage& ru) {
 void children_usage(struct rusage* out) {
   shm::Hold h(g->lock);
   *out = self().children_ru;
+}
+
+// waitid(idtype, id, infop, options). The guest bsd/sys/wait.h numbers
+// differ from Linux. WNOWAIT observes the same child without retiring it.
+trap::Sys wait_id(trap::Ctx& c, const uint64_t* a) {
+  const int type = a[0], id = a[1], flags = a[3];
+  constexpr int kAll = 0, kPid = 1, kPgid = 2;
+  if (type < kAll || type > kPgid || (type == kPid && id <= 0) || (type == kPgid && id < 0) ||
+      (flags & ~0x3d) || !flags)
+    return trap::Sys::fail(d::EINVAL_);
+  // wait4 uses -1 for any child. Keep an explicit group of 1 distinct.
+  const int selector = type == kPid ? id : -1;
+  const int group = type == kPgid ? id : -1;
+  int events = 0, options = flags & 1 ? WNOHANG : 0;
+  if (flags & 4) events |= WEXITED;
+  if (flags & 8) { events |= WSTOPPED; options |= WUNTRACED; }
+  if (flags & 16) events |= WCONTINUED;
+  if (flags & 32) options |= WNOWAIT;
+  const bool autoreap = guest_sigchld_autoreap();
+  if (autoreap) reap_auto_reaped_children();
+  for (;;) {
+    int st = 0;
+    struct rusage ru{};
+    WaitReport report{a[2], autoreap};
+    auto result = wait_child(selector, options, st, c.th, &ru, &report, events, group);
+    if (result.err || !result.v0) return result;
+    if (autoreap && report.terminal) continue;
+    if (report.terminal && !(options & WNOWAIT)) add_children_usage(ru);
+    return trap::Sys::ok();
+  }
 }
 
 // wait4(pid, status*, options, rusage*)
@@ -3875,6 +4025,22 @@ bool set_task_role_of_pid(int32_t pid, int32_t role) {
   Proc* p = by_pid(pid);
   if (!p || p->exited) return false;
   p->task_role = role;
+  return true;
+}
+
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  *out = p->task_suppression;
+  return true;
+}
+
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p || p->exited) return false;
+  p->task_suppression = policy;
   return true;
 }
 

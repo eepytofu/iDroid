@@ -18,17 +18,27 @@
 // No guest signal-entry wrapper is needed by these native host threads.
 namespace idroid {
 bool thread_ending() { return false; }
-ThreadHost* current_thread() { return nullptr; }
+static thread_local ThreadHost* test_thread;
+ThreadHost* current_thread() { return test_thread; }
 namespace threads {
 void kevent_request(bool) {}
 void workloop_request(uint64_t, int32_t) {}
 }
 namespace trap {
+bool copy_out(uint64_t dst, const void* src, size_t n) {
+  if (!dst) return false;
+  memcpy(reinterpret_cast<void*>(dst), src, n);
+  return true;
+}
 void necp_duplicated(int, int, bool, bool) {}
 void net_fd_closed(int) {}
 bool necp_has_route_watch() { return false; }
 void necp_route_tick() {}
 void necp_route_event() {}
+bool copy_in(void* dst, uint64_t src, size_t n) {
+  memcpy(dst, reinterpret_cast<const void*>(src), n);
+  return true;
+}
 bool icmp_poll_err_is_readable(int) { return false; }
 }
 bool test_autoreap;
@@ -528,6 +538,58 @@ void exit_with_fileport() {
   _exit(31);
 }
 
+// During detached teardown, a survivor can run finish_cleanup after the
+// owner publishes exit_ready but before it parks its sibling threads.
+void detached_undo_waiter() {
+  namespace sem = idroid::sysv_sem;
+  pid_t host = ::fork();
+  check(host >= 0, "fork for detached semaphore cleanup");
+  if (!host) {
+    alarm(5);
+    shm::init(); p::init_first(100); ipc::init(100); sem::init();
+    auto set = sem::get(0, 1, 0600);
+    int16_t lock[][3] = {{0, 1, 0}, {0, -1, 010000 /*SEM_UNDO*/}};
+    check(!set.err && !sem::operate(set.v0, reinterpret_cast<uint64_t>(lock), 2).err,
+          "hold lock with undo before detached cleanup");
+    Child survivor = reserve_child(false);
+    int gate[2];
+    check(!pipe(gate), "detached cleanup gate");
+    survivor.host = ::fork();
+    check(survivor.host >= 0, "fork detached survivor");
+    if (!survivor.host) {
+      alarm(5);
+      p::g_self = survivor.slot;
+      ipc::become_task(survivor.task);
+      byte(gate[0], false);
+      sem::release(100);  // finish_cleanup for the exiting owner
+      byte(gate[0], false);
+      int16_t take[3] = {0, -1, 04000 /*IPC_NOWAIT*/};
+      _exit(sem::operate(set.v0, reinterpret_cast<uint64_t>(take), 1).err ? 1 : 0);
+    }
+    idroid::ThreadHost th{};
+    int err = 0;
+    std::thread waiter([&] {
+      idroid::test_thread = &th;
+      int16_t take[3] = {0, -1, 0};
+      err = sem::operate(set.v0, reinterpret_cast<uint64_t>(take), 1).err;
+    });
+    while (!__atomic_load_n(&th.location_wait, __ATOMIC_ACQUIRE)) sched_yield();
+    p::g_ending.store(gettid());
+    byte(gate[1], true);
+    waiter.join();
+    byte(gate[1], true);
+    int status;
+    check(waitpid(survivor.host, &status, 0) == survivor.host && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "survivor can take the restored permit");
+    check(err == d::EINTR_, "exiting sibling cannot consume restored semaphore");
+    _exit(0);
+  }
+  int st;
+  check(waitpid(host, &st, 0) == host && WIFEXITED(st) && WEXITSTATUS(st) == 0,
+        "detached undo stops its sibling waiter");
+  puts("ok detached cleanup protects SEM_UNDO from a blocked sibling");
+}
+
 // Run in a separate arena so the initial process really can exit first.
 enum class Interrupted { Neither, Parent, Child };
 
@@ -717,6 +779,12 @@ void initial_killed_watcher() {
   if (!initial) {
     shm::init(); p::init_first(100); ipc::init(100);
     const pid_t initial_host = getpid();
+    namespace sem = idroid::sysv_sem;
+    sem::init();
+    auto set = sem::get(0, 1, 0600);
+    int16_t ops[][3] = {{0, 1, 0}, {0, -1, 010000 /*SEM_UNDO*/}};
+    check(!set.err && !sem::operate(set.v0, reinterpret_cast<uint64_t>(ops), 2).err,
+          "initial process holds a semaphore with SEM_UNDO");
     Child survivor = reserve_child(false);
     Child watcher = reserve_child(false);
     int ready[2], seen[2];
@@ -757,6 +825,9 @@ void initial_killed_watcher() {
       byte(grand.go, true); close(grand.go);
       host_ended(grand);
       p::poll_children();  // its cleanup finds the initial process gone
+      int16_t take[3] = {0, -1, 04000 /*IPC_NOWAIT*/};
+      check(!sem::operate(set.v0, reinterpret_cast<uint64_t>(take), 1).err,
+            "survivor sees the killed initial process's undo adjustment");
       bool gone;
       {
         shm::Hold h(p::g->lock);
@@ -1345,6 +1416,7 @@ int main(int argc, char** argv) {
     initial_exit(Interrupted::Parent);
     initial_exit(Interrupted::Child);
     initial_killed_watcher();
+    detached_undo_waiter();
     guest_abort();
     silent_termination();
     for (int i = 0; i < 8; ++i) killed_after_exit_report();

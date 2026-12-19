@@ -41,10 +41,12 @@ class Languages(unittest.TestCase):
         self.assertEqual(site.zh_attributes(src, "zh"), '<a href="https://a/zh/">x</a>')
 
     def test_chinese_links_only_to_chinese_pages(self):
-        src = '<a href="/devices/#gpu">a</a><a href="/releases/0.6/">b</a><a href="https://idroid.run/">c</a>'
+        src = ('<a href="/devices/#gpu">a</a><a href="/releases/0.6/">b</a><a href="https://idroid.run/">c</a>'
+               '<a href="/devices/?tab=gpu#gpu">d</a>')
         out = site.zh_links(src, {"/", "/devices/"})
         self.assertEqual(out, '<a href="/zh/devices/#gpu">a</a><a href="/releases/0.6/">b</a>'
-                              '<a href="https://idroid.run/">c</a>')
+                              '<a href="https://idroid.run/">c</a>'
+                              '<a href="/zh/devices/?tab=gpu#gpu">d</a>')
 
 
 class Output(unittest.TestCase):

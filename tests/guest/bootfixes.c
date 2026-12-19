@@ -66,6 +66,22 @@ asm(".text\n"
     "  ldp x18, x30, [sp], #32\n"
     "  ret\n");
 
+// The Objective-C runtime also reads thread data outside libSystem.
+extern void* scratch_pool_push(uintptr_t);
+extern void objc_autoreleasePoolPop(void*);
+asm(".text\n"
+    ".p2align 2\n"
+    "_scratch_pool_push:\n"
+    "  stp x18, x30, [sp, #-32]!\n"
+    "  str x0, [sp, #16]\n"
+    "  mov x18, x0\n"
+    "  bl _objc_autoreleasePoolPush\n"
+    "  ldr x9, [sp, #16]\n"
+    "  cmp x9, x18\n"
+    "  csel x0, x0, xzr, eq\n"
+    "  ldp x18, x30, [sp], #32\n"
+    "  ret\n");
+
 static void* pidpath_worker(void* arg) {
   int* fail = (int*)arg;
   for (int i = 0; i < 64; ++i) {
@@ -598,6 +614,16 @@ int main(int argc, char** argv) {
     int ok = r == 0 && p && !((uintptr_t)p & 15);
     free(p);
     printf("posix_memalign with scratch x18: %s\n", ok ? "ok" : "FAIL");
+    bad += !ok;
+  }
+
+  {
+    void* outer = scratch_pool_push(0x1a7c);
+    void* inner = outer ? scratch_pool_push(0x1a7c) : NULL;
+    int ok = outer && inner && outer != inner;
+    if (inner) objc_autoreleasePoolPop(inner);
+    if (outer) objc_autoreleasePoolPop(outer);
+    printf("nested autorelease pools with scratch x18: %s\n", ok ? "ok" : "FAIL");
     bad += !ok;
   }
 

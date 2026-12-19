@@ -62,6 +62,9 @@ func syncWifiService(root string, enable bool) error {
 		return fmt.Errorf("read %s: %w", scPrefsRelPath, err)
 	}
 	curSet, _ := doc["CurrentSet"].(string)
+	if !strings.HasPrefix(curSet, "/Sets/") {
+		return nil
+	}
 	setID := strings.TrimPrefix(curSet, "/Sets/")
 	if setID == "" {
 		return nil

@@ -180,7 +180,11 @@ func openSparseImage(f io.ReaderAt, fileSize int64) (*sparseImage, error) {
 		if at >= fileSize {
 			return nil, errors.New("sparse image shorter than its bands")
 		}
-		s.where[id-1] = at
+		band := id - 1
+		if _, duplicate := s.where[band]; duplicate {
+			return nil, fmt.Errorf("sparse image repeats band %d", band)
+		}
+		s.where[band] = at
 	}
 	return s, nil
 }

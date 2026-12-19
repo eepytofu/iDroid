@@ -8,6 +8,7 @@
 // SIGSEGV (SEGV_ACCERR).
 //   scripts/test-host.sh
 #include <pthread.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -264,10 +265,32 @@ static void test_mono_trampoline_stress() {
         "multithreaded Mono allocate/deallocate/fixed-remap stress has zero overlaps");
 }
 
+// A host SIGSEGV on an allocated guest page is a protection failure whatever its code
+// (Android 4.19's speculative faults say SEGV_MAPERR); a free page, an address outside the
+// guest, or a signal sent by kill or sigqueue is not.
+static void test_fault_classification() {
+  uint64_t base = vm::allocate(2 * vm::kPage, vm::kAllocHint);
+  check(base != 0, "allocate 2-page range for fault classification");
+  if (!base) return;
+  vm::mark(base + vm::kPage, vm::kPage, false);
+  check(vm::fault_is_protection(SEGV_ACCERR, base) && vm::fault_is_protection(SEGV_MAPERR, base),
+        "an allocated page's fault is a protection failure, ACCERR or MAPERR");
+  check(!vm::fault_is_protection(SEGV_ACCERR, base + vm::kPage) &&
+            !vm::fault_is_protection(SEGV_MAPERR, base + vm::kPage),
+        "a free page's fault is not");
+  check(!vm::fault_is_protection(SEGV_ACCERR, 8), "an address outside the guest is not");
+  check(!vm::fault_is_protection(SI_USER, base) && !vm::fault_is_protection(SI_TKILL, base) &&
+            !vm::fault_is_protection(SI_QUEUE, base),
+        "a signal sent by kill or sigqueue is not");
+  vm::mark(base, vm::kPage, false);
+  check(!vm::fault_is_protection(SEGV_ACCERR, base), "nor a page once released");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   vm::reserve_all();
   test_claim_if_free_unit();
+  test_fault_classification();
   test_deterministic_fixed_claim_toctou();
   test_concurrent_fixed_exclusivity();
   test_mono_trampoline_stress();

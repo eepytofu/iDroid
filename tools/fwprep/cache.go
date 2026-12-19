@@ -33,7 +33,8 @@ import (
 //     (regular: value_add + offset | high8 << 56; auth: value_add + offset, no signature);
 //   - rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in executable mappings (Linux keeps
 //     TPIDRRO_EL0 at zero; ikernel keeps the guest's thread pointer in x18, which Apple's
-//     ABI leaves to the platform);
+//     ABI leaves to the platform). Keep the original instruction sites for ikernel,
+//     which can read the current thread's TSD even when the caller uses x18;
 //   - rewrites the address-authentication instructions to their plain forms, and LDAPR to
 //     LDAR for a host without RCpc (rewriteCode);
 //   - and makes the code patches below.
@@ -676,14 +677,15 @@ func rewriteStubs(b []byte, m mapping) int {
 
 // rewriteCode rewrites the instruction sections of the images whose Mach-O header lies in
 // the executable mapping m (an image's __TEXT, header first, is in one mapping), and for
-// a host without PAuth the stubs of a mapping without any.
-func rewriteCode(b []byte, m mapping, o Options) int {
+// a host without PAuth the stubs of a mapping without any. Collect TPIDRRO_EL0 reads
+// on the same pass, before rewriteTpidrro makes them indistinguishable from ordinary moves.
+func rewriteCode(b []byte, m mapping, o Options, tsd *[]uint64) int {
 	n, images := 0, 0
 	end := m.foff + m.size
 	for h := m.foff; h+32 <= end; h += 0x1000 {
 		if le.Uint32(b[h:]) == machMagic64 && le.Uint32(b[h+4:]) == cpuTypeArm64 {
 			images++
-			n += rewriteImage(b, m, h, o)
+			n += rewriteImage(b, m, h, o, tsd)
 		}
 	}
 	if images == 0 && o.NoPauth {
@@ -694,7 +696,7 @@ func rewriteCode(b []byte, m mapping, o Options) int {
 
 // rewriteImage rewrites the instruction sections, as far as they lie in m, of the image whose
 // Mach-O header is at h in the file.
-func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
+func rewriteImage(b []byte, m mapping, h uint64, o Options, tsd *[]uint64) int {
 	n, end := 0, m.foff+m.size
 	ncmds, cmdsEnd := le.Uint32(b[h+16:]), h+32+uint64(le.Uint32(b[h+20:]))
 	if cmdsEnd > end {
@@ -718,15 +720,22 @@ func rewriteImage(b []byte, m mapping, h uint64, o Options) int {
 		if c[1] != lcSegment64 || size < 72 {
 			continue
 		}
+		seg, sizeVM := le.Uint64(b[lc+24:]), le.Uint64(b[lc+32:])
+		executable := le.Uint32(b[lc+60:])&4 != 0
 		nsects := uint64(le.Uint32(b[lc+64:]))
 		for s := lc + 72; s+80 <= lc+size && nsects > 0; s, nsects = s+80, nsects-1 {
 			addr, ssize, flags := le.Uint64(b[s+32:]), le.Uint64(b[s+40:]), le.Uint32(b[s+64:])
-			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || addr+ssize > m.addr+m.size {
+			if flags&(sectInstrPure|sectInstrSome) == 0 || addr < m.addr || ssize > m.size || addr-m.addr > m.size-ssize {
 				continue
 			}
+			record := tsd != nil && executable && flags&sectInstrPure != 0 && addr&3 == 0 &&
+				addr >= seg && ssize <= sizeVM && addr-seg <= sizeVM-ssize
 			from := m.foff + addr - m.addr
 			for off := from; off+4 <= from+ssize; off += 4 {
 				w := le.Uint32(b[off:])
+				if record && w&mrsTpidrroMask == mrsTpidrro && w&31 != 31 {
+					*tsd = append(*tsd, (addr+off-from)<<5|uint64(w&31))
+				}
 				p := plainPauth(w)
 				if p == 0 && o.NoPauth && w&xpacdMask == xpaci {
 					p = insnNop
@@ -1259,6 +1268,24 @@ func prepareCache(dir string, o Options, progress func(done, total int)) error {
 	return saveRestoreFiles(dir)
 }
 
+// One index per executable mapping, including those with no reads. Workers may
+// finish a subcache before the main file, so bind it to its own file's UUID.
+// kernel/loader.cpp reads the little-endian count, UUID, mapping address and
+// sorted (unslid PC << 5 | destination register) entries.
+func writeTSDIndex(dir string, uuid []byte, addr uint64, sites []uint64) error {
+	slices.Sort(sites)
+	sites = slices.Compact(sites)
+	buf := make([]byte, 32, 32+8*len(sites))
+	copy(buf, "TSD1")
+	le.PutUint32(buf[4:], uint32(len(sites)))
+	copy(buf[8:24], uuid)
+	le.PutUint64(buf[24:], addr)
+	for _, site := range sites {
+		buf = le.AppendUint64(buf, site)
+	}
+	return writeFileAtomic(filepath.Join(dir, fmt.Sprintf("idroid-tsd-%x", addr)), buf)
+}
+
 // The standalone cache command knows the UUID before any worker starts. During
 // install a subcache may be unpacked before the main file, so leave the small
 // UUID-dependent patch list for patchCache once all files are present.
@@ -1285,8 +1312,12 @@ func prepareCacheFile(path string, o Options, patch bool) error {
 		}
 		for _, m := range plain {
 			if m.initp&4 != 0 {
+				var sites []uint64
+				rewriteCode(b, m, o, &sites)
+				if err := writeTSDIndex(filepath.Dir(path), b[0x58:0x68], m.addr, sites); err != nil {
+					return err
+				}
 				rewriteTpidrro(b, m)
-				rewriteCode(b, m, o)
 			}
 		}
 		if patch {
@@ -1470,7 +1501,7 @@ func refreshSoftPacga(root string, cores func() []coreCode) error {
 			for _, m := range plain {
 				for _, a := range at {
 					if m.initp&4 != 0 && a >= m.addr && a+32 <= m.addr+m.size {
-						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true})
+						rewriteImage(b, m, m.foff+a-m.addr, Options{SoftPacga: true}, nil)
 					}
 				}
 			}

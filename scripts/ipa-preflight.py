@@ -172,6 +172,14 @@ def payload(archive):
 def extract(archive, members, root, out):
     # Start in a fresh directory. Install leaf links last, so even a
     # case-insensitive host never follows one while creating regular files.
+    if not os.path.isdir(out):
+        try:
+            os.stat(out)
+        except FileNotFoundError:
+            fail("output directory does not exist: " + out)
+        except OSError as error:
+            fail("cannot read the output directory: " + (error.strerror or str(error)))
+        fail("output path is not a directory: " + out)
     os.mkdir(os.path.join(out, "Payload"))
     links = []
     for name, info in members.items():
@@ -224,13 +232,19 @@ def preflight(archive, out=None):
     print(f"preflight: {bundle} {version} [arm64] minos={minimum} cryptid=0", file=sys.stderr)
 
 
+USAGE = "usage: ipa-preflight.py IPA [--extract DIR]"
+
 if __name__ == "__main__":
+    args = sys.argv[1:]
+    out = None
+    if len(args) == 3 and args[1] == "--extract":
+        out = args[2]
+    elif len(args) != 1:
+        print(USAGE, file=sys.stderr)
+        sys.exit(1)
     try:
-        with zipfile.ZipFile(sys.argv[1]) as archive:
-            if len(sys.argv) == 4 and sys.argv[2] == "--extract":
-                preflight(archive, sys.argv[3])
-            else:
-                preflight(archive)
+        with zipfile.ZipFile(args[0]) as archive:
+            preflight(archive, out)
     except (OSError, ValueError, EOFError, RuntimeError, zipfile.BadZipFile,
             plistlib.InvalidFileException, xml.parsers.expat.ExpatError, struct.error, zlib.error, OverflowError) as error:
         fail(f"cannot read IPA: {error}")

@@ -11,8 +11,8 @@ whole cost. The Mali-G720 MC8 (MT6899, driver `0xc401000`) is one of these: it h
 Core Animation's own precompiled pipelines stay off (`CA_DISABLE_PRECOMPILED_PIPELINES=1` in
 `scripts/boot-gpu.sh`) because one of them needs the attachment feedback loop this GPU lacks.
 
-The caches fix this until they are wiped. `Gpu.invalidateStaleCache` deletes
-`files/gpu/.cache/reims-vgpu-rt` (and `.cache/mesa`) whenever `GpuCacheKey.content` changes. On
+The caches fix this until they are wiped. `Gpu.invalidateStaleCache` resets the translator
+store in `files/gpu/.cache/reims-vgpu-rt` and `.cache/mesa` when `GpuCacheKey.content` changes. On
 one phone, the store had rebuilt 892 render records 4.5 hours after a wipe at an app update.
 For all that time, every screen opened for the first time hitched again.
 
@@ -26,10 +26,13 @@ Two changes address this:
    and makes them all again in the background after a wipe, before the screens that use them
    open.
 
-The wipe itself stays. The store retires its own files when metal2vulkan's
-`SEMANTICS_VERSION` changes, and the driver keys its cache by the full create info. But the wipe
-is the only guard against a patch that changes a lowering and forgets the version bump. With
-replay, a wipe costs a background minute instead of hours of hitches.
+Resetting the translator store protects against a lowering change that missed a
+`SEMANTICS_VERSION` bump. On the same Android build an APK update can keep the driver's
+top-level `pipelines-<64 hex digits>` files. The driver keys pipelines by the full create
+info. metal2vulkan checks the blob and the driver's 32-byte cache header (including its
+UUID) before using it. This can save a driver compile even on the first upgrade from a
+version that recorded no creates. A system update or missing cache identity still clears
+the whole directory. Both paths request replay.
 
 ## What is kept, and where
 

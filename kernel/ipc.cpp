@@ -2994,6 +2994,9 @@ uint64_t eventlink_wait(uint32_t name, uint64_t* count, bool signal, int64_t tim
       } else if (p->el_assoc_gen != gen) {
         return done(37);  // disassociated while waiting
       }
+      // The termination signal can interrupt an indefinite wait. Release
+      // an associate-on-wait claim before returning to call_leave().
+      if (thread_ending()) return done(37);  // KERN_TERMINATED
       if (p->kobj_data > *count) {
         *count = p->kobj_data;
         return done(0);

@@ -142,6 +142,23 @@ def panel_port():
     return int(os.environ.get("IDROID_PANEL_PORT", "27042"))
 
 
+def argument(argv, i):
+    """The argument the command at `i` needs, or the usage text."""
+    if i + 1 >= len(argv):
+        sys.exit(__doc__)
+    return argv[i + 1]
+
+
+def numbers(argv, i, count):
+    """The `count` numbers the command at `i` needs, or the usage text."""
+    if i + count >= len(argv):
+        sys.exit(__doc__)
+    try:
+        return [float(v) for v in argv[i + 1:i + 1 + count]]
+    except ValueError:
+        sys.exit(__doc__)
+
+
 def listen(path, seconds):
     """Writes what the speaker plays in the next `seconds` to a WAV file (silence where
     nothing plays, as the link sends samples only while there is sound)."""
@@ -217,22 +234,23 @@ def main(argv):
     while i < len(argv):
         cmd = argv[i]
         if cmd == "shot":
+            path = argument(argv, i)
             try:
                 w, h, seq, px = frames.settled(1.5 if acted else 0.3)
             except EOFError as e:
                 sys.exit(e)
-            write_png(argv[i + 1], w, h, px)
-            print(f"{argv[i + 1]}: frame {seq}, {w}x{h} ({frames.count} received), panel {'on' if frames.on else 'off'}")
+            write_png(path, w, h, px)
+            print(f"{path}: frame {seq}, {w}x{h} ({frames.count} received), panel {'on' if frames.on else 'off'}")
             i += 2
         elif cmd == "tap":
-            x, y = float(argv[i + 1]), float(argv[i + 2])
+            x, y = numbers(argv, i, 2)
             touch(s, 0, x, y)
             time.sleep(0.08)
             touch(s, 2, x, y)
             acted = True
             i += 3
         elif cmd == "swipe":
-            x1, y1, x2, y2 = (float(v) for v in argv[i + 1:i + 5])
+            x1, y1, x2, y2 = numbers(argv, i, 4)
             i += 5
             dur = 0.3
             if i < len(argv) and argv[i].replace(".", "").isdigit():
@@ -261,21 +279,25 @@ def main(argv):
             acted = True
             i += 1
         elif cmd == "key":
-            usage = {"power": 0x30, "volup": 0xE9, "voldown": 0xEA, "home": 0x40}[argv[i + 1]]
+            name = argument(argv, i)
+            if name not in ("power", "volup", "voldown", "home"):
+                sys.exit(__doc__)
+            usage = {"power": 0x30, "volup": 0xE9, "voldown": 0xEA, "home": 0x40}[name]
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 1, 0))
             time.sleep(0.08)
             s.sendall(struct.pack("<5I", KEY, 0x0C, usage, 0, 0))
             acted = True
             i += 2
         elif cmd == "crown":  # a watch's Digital Crown, turned: so far in all, in small steps
-            total, steps = float(argv[i + 1]), 20
+            total, = numbers(argv, i, 1)
+            steps = 20
             for _ in range(steps):
                 s.sendall(struct.pack("<If3I", WHEEL, total / steps, 0, 0, 0))
                 time.sleep(0.02)
             acted = True
             i += 2
         elif cmd == "watch":
-            out = argv[i + 1]
+            out = argument(argv, i)
             i += 2
             dur = 10.0
             if i < len(argv) and argv[i].replace(".", "").isdigit():
@@ -294,7 +316,7 @@ def main(argv):
                 frames.keep = []
             i += 1
         elif cmd == "save":  # save DIR [every]: every Nth frame kept since `rec`
-            out = argv[i + 1]
+            out = argument(argv, i)
             i += 2
             every = 1
             if i < len(argv) and argv[i].isdigit():
@@ -306,7 +328,7 @@ def main(argv):
                 write_png(f"{out}/frame-{seq:05d}.png", w, h, px)
             print(f"{out}: {len(kept)} frames, {len(kept[::every])} saved")
         elif cmd == "sleep":
-            time.sleep(float(argv[i + 1]))
+            time.sleep(numbers(argv, i, 1)[0])
             i += 2
         else:
             sys.exit(__doc__)

@@ -87,6 +87,13 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Whether addr's guest page is free, without the lock: for a signal handler (a fault), which
+// may have interrupted its holder. A page being mapped or released meanwhile reads either way.
+bool page_free_unlocked(uint64_t addr);
+// Whether a host SIGSEGV of si_code at addr is a protection failure (XNU's SIGBUS): a fault the
+// kernel raised (si_code above 0, ACCERR or MAPERR alike) on an allocated guest page. For a
+// signal handler, as page_free_unlocked.
+bool fault_is_protection(int si_code, uint64_t addr);
 // Atomically checks that page-aligned [addr, addr+round_up(len)) is free in the guest
 // range and marks it used under the allocator lock; false if invalid or any page is used.
 bool claim_if_free(uint64_t addr, uint64_t len);

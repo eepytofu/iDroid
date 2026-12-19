@@ -1530,6 +1530,48 @@ void test_no_hal_no_guest_session() {
         "without a HAL, no session of iOS's threads is asked for");
 }
 
+// Under the 32-thread ADPF cap, keep the compositor and at most one SpringBoard main thread so
+// Dynamic Island and multitasking chrome are not evicted by later extensions, while still leaving
+// 30 slots for the most recently named apps.
+void test_guest_prioritizes_springboard_without_starving_apps() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  fake.guests[499] = "WindowServer";
+  fake.guests[500] = "SpringBoard\n";  // /proc/<tid>/comm format with trailing newline
+  fake.guests[501] = "SpringBoard";    // duplicate name: only newest gets shell priority
+  for (int32_t tid = 502; tid < 540; ++tid) fake.guests[tid] = "app";
+  FrameHint hint(seam_say, test_seams(), &fake);
+  hint.add_guest(499, true);
+  hint.add_guest(500);
+  hint.add_guest(501);
+  for (int32_t tid = 502; tid < 540; ++tid) hint.add_guest(tid);
+  hint.report(5000000, 8000000);
+  check(fake.made.size() == 2 && fake.made[1].size() == 32, "guest session stays capped at 32");
+  const auto& chosen = fake.made[1];
+  check(std::binary_search(chosen.begin(), chosen.end(), 499), "compositor stays in capped session");
+  check(std::binary_search(chosen.begin(), chosen.end(), 501), "newest SpringBoard stays in capped session");
+  check(!std::binary_search(chosen.begin(), chosen.end(), 500),
+        "older duplicate SpringBoard does not consume a second priority slot");
+  check(std::binary_search(chosen.begin(), chosen.end(), 510) &&
+            std::binary_search(chosen.begin(), chosen.end(), 539) &&
+            !std::binary_search(chosen.begin(), chosen.end(), 509),
+        "all 30 remaining slots go to the most recently named apps");
+
+  // Past the 128-guest roster limit, only the newest SpringBoard is protected from eviction.
+  for (int32_t tid = 540; tid < 660; ++tid) {
+    fake.guests[tid] = "app";
+    hint.add_guest(tid);
+  }
+  hint.report(5000000, 8000000);
+  check(fake.made.size() >= 2, "session updates after roster churn");
+  const auto& after = fake.made.back();
+  check(std::binary_search(after.begin(), after.end(), 499),
+        "compositor stays protected past 128-guest roster limit");
+  check(std::binary_search(after.begin(), after.end(), 501),
+        "newest SpringBoard stays protected past 128-guest roster limit");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -1559,6 +1601,7 @@ int main() {
   test_guest_capped_session_follows();
   test_guest_no_retry_while_threads_stand();
   test_guest_compositor_stays();
+  test_guest_prioritizes_springboard_without_starving_apps();
   test_no_hal_no_guest_session();
   test_driver_and_display_reader_classification();
   test_parse_proc_stat();

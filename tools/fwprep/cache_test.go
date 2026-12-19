@@ -134,16 +134,96 @@ func words(b []byte, offs ...uint64) []uint32 {
 	return out
 }
 
+func TestTSDIndex(t *testing.T) {
+	const uuid = "0123456789abcdef"
+	const pc = 0x180001000
+	for _, tc := range []struct {
+		name string
+		lib  string
+		want int
+	}{
+		{"reads", "/usr/lib/libexample.dylib", 2},
+		{"ordinary moves", "/usr/lib/libobjc.A.dylib", 0},
+		{"self-checked", "/usr/lib/system/libcorecrypto.dylib", 0},
+		{"non-executable", "/usr/lib/libexample.dylib", 0},
+		{"short segment", "/usr/lib/libexample.dylib", 0},
+		{"overflow", "/usr/lib/libexample.dylib", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, m := pauthImage(tc.lib)
+			copy(b, "dyld_v1  arm64e")
+			copy(b[0x58:], uuid)
+			le.PutUint32(b[0x10:], 0x200)
+			le.PutUint32(b[0x14:], 1)
+			le.PutUint64(b[0x200:], m.addr)
+			le.PutUint64(b[0x208:], m.size)
+			le.PutUint64(b[0x210:], m.foff)
+			le.PutUint32(b[0x21c:], m.initp)
+			seg := b[m.foff+32:]
+			le.PutUint64(seg[24:], m.addr)
+			le.PutUint64(seg[32:], m.size)
+			le.PutUint32(seg[60:], m.initp)
+			le.PutUint64(seg[72+40:], 16)
+			le.PutUint32(seg[152+64:], sectInstrSome) // mixed code and data
+			le.PutUint32(b[m.foff+0x2000:], mrsTpidrro|9)
+			op := uint32(mrsTpidrro)
+			switch tc.name {
+			case "ordinary moves":
+				op = movFromX18
+			case "non-executable":
+				le.PutUint32(seg[60:], 1)
+			case "short segment":
+				le.PutUint64(seg[32:], 0x1004)
+			case "overflow":
+				le.PutUint64(seg[72+40:], ^uint64(0))
+			}
+			off := m.foff + 0x1000
+			for i, w := range []uint32{op | 8, movFromX18 | 8, op | 18, op | 31} {
+				le.PutUint32(b[off+uint64(4*i):], w)
+			}
+			dir := t.TempDir()
+			path := filepath.Join(dir, "dyld_shared_cache_arm64e.01")
+			if err := os.WriteFile(path, b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := prepareCacheFile(path, Options{}, false); err != nil {
+				t.Fatal(err)
+			}
+			idx, err := os.ReadFile(filepath.Join(dir, "idroid-tsd-180000000"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(idx) != 32+tc.want*8 || string(idx[:4]) != "TSD1" || int(le.Uint32(idx[4:])) != tc.want ||
+				string(idx[8:24]) != uuid || le.Uint64(idx[24:]) != m.addr {
+				t.Fatalf("unexpected TSD index %x", idx)
+			}
+			if tc.want > 0 {
+				if le.Uint64(idx[32:]) != pc<<5|8 || le.Uint64(idx[40:]) != (pc+8)<<5|18 {
+					t.Fatalf("wrong TSD sites %x", idx[32:])
+				}
+				got, err := os.ReadFile(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				moves := words(got, off, off+4, off+8)
+				if !slices.Equal(moves, []uint32{movFromX18 | 8, movFromX18 | 8, movFromX18 | 18}) {
+					t.Fatalf("unexpected prepared moves %#x", moves)
+				}
+			}
+		})
+	}
+}
+
 func TestRewritePauthSections(t *testing.T) {
 	b, m := pauthImage("/usr/lib/libobjc.A.dylib")
-	if n := rewriteCode(b, m, Options{}); n != 2 {
+	if n := rewriteCode(b, m, Options{}, nil); n != 2 {
 		t.Fatalf("rewrote %d, want 2", n)
 	}
 	got := words(b, m.foff+0x1000, m.foff+0x1004, m.foff+0x2000)
 	if want := []uint32{insnRet, insnNop, 0xDAC101A9}; !slices.Equal(got, want) {
 		t.Errorf("got %#08x, want %#08x", got, want)
 	}
-	if n := rewriteCode(b, m, Options{}); n != 0 {
+	if n := rewriteCode(b, m, Options{}, nil); n != 0 {
 		t.Errorf("second pass rewrote %d", n)
 	}
 }
@@ -178,11 +258,11 @@ func TestRewriteStubs(t *testing.T) {
 	}
 	stubs := slices.Clone(want)
 	want[3] = stubBranch
-	check(rewriteCode(b, m, Options{}), 0) // a host with PAuth: as it is
-	check(rewriteCode(b, m, Options{Ldar: true}), 0)
+	check(rewriteCode(b, m, Options{}, nil), 0) // a host with PAuth: as it is
+	check(rewriteCode(b, m, Options{Ldar: true}, nil), 0)
 	want = stubs
-	check(rewriteCode(b, m, Options{NoPauth: true}), 1)
-	check(rewriteCode(b, m, Options{NoPauth: true}), 0)
+	check(rewriteCode(b, m, Options{NoPauth: true}, nil), 1)
+	check(rewriteCode(b, m, Options{NoPauth: true}, nil), 0)
 }
 
 // XPACI becomes a NOP only with Options.NoPauth; XPACLRI is a hint and stays.
@@ -191,7 +271,7 @@ func TestRewriteCodeXpaci(t *testing.T) {
 		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
 		binary.LittleEndian.PutUint32(b[m.foff+0x1000:], 0xDAC143F1) // xpaci x17
 		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xD50320FF) // xpaclri
-		rewriteCode(b, m, o)
+		rewriteCode(b, m, o, nil)
 		want := []uint32{0xDAC143F1, 0xD50320FF}
 		if o.NoPauth {
 			want[0] = insnNop
@@ -226,8 +306,8 @@ func TestRewriteMethodLookup(t *testing.T) {
 		for i, w := range code {
 			binary.LittleEndian.PutUint32(b[m.foff+0x1000+uint64(i)*4:], w)
 		}
-		n := rewriteCode(b, m, o)
-		if again := rewriteCode(b, m, o); again != 0 {
+		n := rewriteCode(b, m, o, nil)
+		if again := rewriteCode(b, m, o, nil); again != 0 {
 			t.Errorf("second pass rewrote %d", again)
 		}
 		var got []uint32
@@ -264,7 +344,7 @@ func TestRewriteStubsNotInImages(t *testing.T) {
 	b, m := pauthImage("/usr/lib/libobjc.A.dylib")
 	binary.LittleEndian.PutUint32(b[m.foff+0x2000:], stubLoad)
 	binary.LittleEndian.PutUint32(b[m.foff+0x2004:], stubBranch)
-	if n := rewriteCode(b, m, Options{NoPauth: true}); n != 2 {
+	if n := rewriteCode(b, m, Options{NoPauth: true}, nil); n != 2 {
 		t.Fatalf("rewrote %d, want 2", n)
 	}
 	if got := words(b, m.foff+0x2000, m.foff+0x2004); !slices.Equal(got, []uint32{stubLoad, stubBranch}) {
@@ -296,7 +376,7 @@ func TestRewriteCodeLdar(t *testing.T) {
 	for _, o := range []Options{{}, {Ldar: true}} {
 		b, m := pauthImage("/usr/lib/libobjc.A.dylib")
 		binary.LittleEndian.PutUint32(b[m.foff+0x1004:], 0xF8BFC020) // ldapr x0, [x1]
-		rewriteCode(b, m, o)
+		rewriteCode(b, m, o, nil)
 		want := uint32(0xF8BFC020)
 		if o.Ldar {
 			want = 0xC8DFFC20
@@ -309,7 +389,7 @@ func TestRewriteCodeLdar(t *testing.T) {
 
 func TestRewritePauthKeepsCorecrypto(t *testing.T) {
 	b, m := pauthImage("/usr/lib/system/libcorecrypto.dylib")
-	if n := rewriteCode(b, m, Options{Ldar: true}); n != 0 {
+	if n := rewriteCode(b, m, Options{Ldar: true}, nil); n != 0 {
 		t.Errorf("rewrote %d in corecrypto, whose FIPS self-test hashes its code", n)
 	}
 }
@@ -869,7 +949,7 @@ func TestRewriteCodeSoftPacga(t *testing.T) {
 			if o.SoftPacga {
 				want = c.udf
 			}
-			rewriteCode(b, m, o)
+			rewriteCode(b, m, o, nil)
 			if got := binary.LittleEndian.Uint32(b[off:]); got != want {
 				t.Errorf("%+v: %#08x became %#08x, want %#08x", o, c.insn, got, want)
 			}

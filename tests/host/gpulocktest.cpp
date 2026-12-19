@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -32,6 +33,7 @@
 #include "../../kernel/vm.h"
 
 namespace idroid {
+bool thread_ending() { return false; }
 char g_exe_path[1024] = "gpulocktest";
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
@@ -168,12 +170,15 @@ struct MockHost {
           r.magic = 0x56444749;  // IGDV
           r.wire_version = 3;
           r.region_size = 4ull << 20;
-          r.device_info_size = 0x460;
+          r.device_info_size = 0x598;  // covers architecture_name[64] at 0x558..0x598
           payload.assign(sizeof r + r.device_info_size, 0);
           memcpy(payload.data(), &r, sizeof r);
-          uint32_t version = 3, rows = 64;
+          const char* arch = "vulkan_5143_44050a31_deadbeef";
+          uint32_t version = 3, arch_len = static_cast<uint32_t>(strlen(arch)), rows = 64;
           memcpy(payload.data() + sizeof r, &version, sizeof version);
+          memcpy(payload.data() + sizeof r + 8, &arch_len, sizeof arch_len);
           memcpy(payload.data() + sizeof r + 0x454, &rows, sizeof rows);
+          memcpy(payload.data() + sizeof r + 0x558, arch, arch_len);
           rp.struct_out_size = static_cast<uint32_t>(payload.size());
           break;
         }
@@ -218,6 +223,9 @@ int main() {
   host.thread = std::thread([&] { host.serve(); });
 
   check(gpu::use_host(host.name.c_str()), "use_host adopts the mock device");
+  uint32_t vendor_id = 0, device_id = 0;
+  check(gpu::pci_ids(&vendor_id, &device_id) && vendor_id == 0x5143u && device_id == 0x44050a31u,
+        "pci_ids parses vendor and device from architecture_name");
   check(gpu::open(gpu::kBundleClient) == 0, "open of the accelerator client");
 
   int32_t call_result = 0;
@@ -261,6 +269,40 @@ int main() {
   for (auto& worker : host.workers) worker.join();
   close(host.listen_fd);
   close(host.region_fd);
+  // Check malformed architecture names leave pci_ids() false without failing use_record().
+  auto check_bad_arch = [&](const char* arch, const char* label) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      const char* tmp = getenv("TMPDIR");
+      if (!tmp || !tmp[0]) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+      char path[256];
+      snprintf(path, sizeof path, "%s/gpulock-rec-XXXXXX", tmp);
+      int fd = mkstemp(path);
+      if (fd < 0) _exit(2);
+      Record r{};
+      r.magic = 0x56444749;
+      r.wire_version = 3;
+      r.region_size = 4ull << 20;
+      r.device_info_size = 0x598;
+      std::vector<uint8_t> rec(sizeof r + r.device_info_size, 0);
+      memcpy(rec.data(), &r, sizeof r);
+      uint32_t version = 3, arch_len = static_cast<uint32_t>(strlen(arch));
+      memcpy(rec.data() + sizeof r, &version, sizeof version);
+      memcpy(rec.data() + sizeof r + 8, &arch_len, sizeof arch_len);
+      memcpy(rec.data() + sizeof r + 0x558, arch, arch_len);
+      ssize_t wn = write(fd, rec.data(), rec.size());
+      close(fd);
+      bool ok = wn == static_cast<ssize_t>(rec.size()) && gpu::use_record(path);
+      unlink(path);
+      uint32_t v = 1, d = 1;
+      bool has_ids = gpu::pci_ids(&v, &d);
+      _exit(ok && !has_ids ? 0 : 1);
+    }
+    int status = 0;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0, label);
+  };
+  check_bad_arch("metal_apple", "malformed non-vulkan architecture_name yields no pci_ids");
+  check_bad_arch("vulkan_0_1234", "zero vendor in architecture_name yields no pci_ids");
   printf("gpulocktest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;
 }

@@ -2230,15 +2230,19 @@ int main() {
         fatal("orphan gc: %s make_entry failed", what);
       return p;
     };
-    auto stat_entry = [&](uint64_t eid, struct stat* st) -> bool {
+    // The triggering allocation can reuse both the path and the inode
+    // number on ext4. Watch the original file across collection instead.
+    auto open_entry = [](uint64_t eid) {
       char p[path::kMax + 64];
       snprintf(p, sizeof p, "%s/mem-%llu", path::shm_dir(), static_cast<unsigned long long>(eid));
-      return stat(p, st) == 0;
+      int fd = open(p, O_RDONLY | O_CLOEXEC);
+      if (fd < 0) fatal("orphan gc: open backing: %s", strerror(errno));
+      return fd;
     };
-    auto entry_gone = [&](uint64_t eid, const struct stat& before) -> bool {
+    auto entry_gone = [](int fd) {
       struct stat st {};
-      return !stat_entry(eid, &st) ? errno == ENOENT
-                                   : (st.st_dev != before.st_dev || st.st_ino != before.st_ino);
+      if (fstat(fd, &st)) fatal("orphan gc: stat backing: %s", strerror(errno));
+      return st.st_nlink == 0;
     };
 
     // 14e. Extended root backing files (local map_entry and remote map_entry_remote)
@@ -2256,7 +2260,8 @@ int main() {
       check(memobj::map_entry(ext_eid, &ext_va, kExtSize, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
             "orphan gc: map_entry extends 1-page root backing to 32 MiB");
       struct stat ext_st {};
-      check(stat_entry(ext_eid, &ext_st) && static_cast<uint64_t>(ext_st.st_size) >= kExtSize,
+      const int ext_fd = open_entry(ext_eid);
+      check(fstat(ext_fd, &ext_st) == 0 && static_cast<uint64_t>(ext_st.st_size) >= kExtSize,
             "orphan gc: extended backing file grew to 32 MiB on disk");
       uint64_t bad_view_sz = 2 * vm::kPage;
       uint32_t bad_view_port = 0;
@@ -2269,9 +2274,10 @@ int main() {
       check(scan_count.load(std::memory_order_relaxed) == 0,
             "orphan gc: unmapped extended entry waits until next allocation");
       uint32_t ext_trig_port = make_named(vm::kPage, "14e local trig");
-      check(scan_count.load(std::memory_order_relaxed) == 1 && entry_gone(ext_eid, ext_st) &&
+      check(scan_count.load(std::memory_order_relaxed) == 1 && entry_gone(ext_fd) &&
                 count_mem_files(path::shm_dir()) == base_files + 1,
             "orphan gc: extended local root backing triggers dead-bytes reclamation");
+      close(ext_fd);
       ipc::port_deallocate(ext_trig_port);
 
       // Mapped extended backing (> 32 MiB) must back off using its grown file length,
@@ -2306,12 +2312,14 @@ int main() {
       unmap_backing(rem_va, vm::kPage);
       ipc::port_deallocate(rext_port);
       struct stat rext_before {};
-      check(stat_entry(rext_eid, &rext_before) && static_cast<uint64_t>(rext_before.st_size) >= kExtSize,
+      const int rext_fd = open_entry(rext_eid);
+      check(fstat(rext_fd, &rext_before) == 0 && static_cast<uint64_t>(rext_before.st_size) >= kExtSize,
             "orphan gc: remote-extended backing file grew to 32 MiB on disk");
       uint32_t rext_trig_port = make_named(vm::kPage, "14e remote trig");
-      check(scan_count.load(std::memory_order_relaxed) == 1 && entry_gone(rext_eid, rext_before) &&
+      check(scan_count.load(std::memory_order_relaxed) == 1 && entry_gone(rext_fd) &&
                 count_mem_files(path::shm_dir()) == base_files + 1,
             "orphan gc: extended remote root backing triggers dead-bytes reclamation");
+      close(rext_fd);
       ipc::port_deallocate(rext_trig_port);
     }
 
@@ -2323,8 +2331,7 @@ int main() {
       uint32_t mid_port = make_named(64ull << 20, "14f mid 64M");
       uint64_t mid_eid = 0;
       entry_of(mid_port, &mid_eid);
-      struct stat mid_before {};
-      if (!stat_entry(mid_eid, &mid_before)) fatal("orphan gc: 14f stat mid_path failed");
+      const int mid_fd = open_entry(mid_eid);
       ipc::port_deallocate(make_named(32ull << 20, "14f byte kick"));
 
       static uint32_t g_mid_drop_port = 0;
@@ -2342,12 +2349,13 @@ int main() {
       };
 
       uint32_t a1_port = make_named(vm::kPage, "14f byte a1");
-      check(scan_count.load(std::memory_order_relaxed) == 1 && !entry_gone(mid_eid, mid_before),
+      check(scan_count.load(std::memory_order_relaxed) == 1 && !entry_gone(mid_fd),
             "orphan gc: mid-scan 64 MiB drop stays unexamined during scan 1");
       uint32_t a2_port = make_named(vm::kPage, "14f byte a2");
-      check(scan_count.load(std::memory_order_relaxed) == 2 && entry_gone(mid_eid, mid_before) &&
+      check(scan_count.load(std::memory_order_relaxed) == 2 && entry_gone(mid_fd) &&
                 count_mem_files(path::shm_dir()) == base_files + 2,
             "orphan gc: mid-scan 64 MiB drop is excluded from backoff and reclaimed on next allocation");
+      close(mid_fd);
       ipc::port_deallocate(a1_port);
       ipc::port_deallocate(a2_port);
 

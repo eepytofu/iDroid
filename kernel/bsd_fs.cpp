@@ -958,7 +958,7 @@ int hold_file(int fd) {
 bool guest_may_write(const struct stat& st, const proc::Cred& cr) {
   if (cr.euid == 0) return true;
   if (st.st_uid == cr.euid) return (st.st_mode & 0200) != 0;
-  if (st.st_gid == cr.egid) return (st.st_mode & 0020) != 0;
+  if (proc::in_group(cr, st.st_gid, cr.egid)) return (st.st_mode & 0020) != 0;
   return (st.st_mode & 0002) != 0;
 }
 
@@ -2945,12 +2945,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if (n == B_sem_post) {
         sem::post(w);
         *out = Sys::ok();
-      } else if (n == B_sem_trywait) {
-        int e = sem::trywait(w);
-        *out = e ? Sys::fail(e) : Sys::ok();
       } else {
-        sem::wait(w);
-        *out = Sys::ok();
+        int e = n == B_sem_trywait ? sem::trywait(w) : sem::wait(w);
+        *out = e ? Sys::fail(e) : Sys::ok();
       }
       munmap(m, 4096);
       return true;
@@ -3202,13 +3199,31 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = e ? Sys::fail(e) : Sys::ok();
       return true;
     }
-    case B_setgroups: case B_initgroups: case B_setlogin:
+    case B_setgroups: case B_initgroups: {
+      // (ngroups, gidset[, gmuid]): root's, as XNU's; anyone else's is answered and kept out,
+      // as before. At most 16 (NGROUPS), each kept once.
+      const uint32_t n = static_cast<uint32_t>(a[0]);
+      if (n > 16) { *out = Sys::fail(d::EINVAL_); return true; }
+      uint32_t g[16] = {};
+      if (n && !copy_in(g, a[1], n * 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      if (proc::cred().euid == 0) proc::set_groups(g, n);
       *out = Sys::ok();
       return true;
-    case B_getgroups:
-      if (a[0] && a[1]) { uint32_t g0 = proc::cred().egid; memcpy(gp<uint8_t>(a[1]), &g0, 4); }
-      *out = Sys::ok(1);
+    }
+    case B_setlogin:
+      *out = Sys::ok();
       return true;
+    case B_getgroups: {
+      // (gidsetsize, gidset): proc::group_list, the groups membership counts; with a size of
+      // 0, only how many.
+      uint32_t g[16];
+      const uint32_t n = proc::group_list(proc::cred(), g);
+      if (a[0] == 0) { *out = Sys::ok(n); return true; }
+      if (a[0] < n) { *out = Sys::fail(d::EINVAL_); return true; }
+      if (!copy_out(a[1], g, n * 4)) { *out = Sys::fail(d::EFAULT_); return true; }
+      *out = Sys::ok(n);
+      return true;
+    }
     case B_getlogin:
       if (a[0] && a[1] >= 5) memcpy(gp<char>(a[0]), "root", 5);
       *out = Sys::ok();

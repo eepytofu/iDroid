@@ -230,8 +230,24 @@ bool host_mem_available_bytes(uint64_t* out) {
   return true;
 }
 int task_suspend_resume(int, bool) { return 0; }
-bool task_role_of_pid(int32_t, int32_t*) { return false; }
+static TaskSuppressionPolicy g_sup{};
+static bool g_sup_ok = false;
+bool task_role_of_pid(int32_t pid, int32_t* role) {
+  if (!g_sup_ok || pid != 42) return false;
+  if (role) *role = 0;
+  return true;
+}
 bool set_task_role_of_pid(int32_t, int32_t) { return false; }
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out) {
+  if (!g_sup_ok || pid != 42) return false;
+  *out = g_sup;
+  return true;
+}
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy) {
+  if (!g_sup_ok || pid != 42) return false;
+  g_sup = policy;
+  return true;
+}
 bool crash_report(int, int, uint64_t, uint64_t, uint64_t, uint64_t) { return false; }
 int darwin_signal_to_linux(int s) { return s; }
 void note_exit(int) {}
@@ -280,8 +296,9 @@ bool region_from_maps_fd(int, uint64_t, Region*) { return false; }
 }  // namespace memobj
 
 namespace identity {
-bool ios() { return true; }
-bool mac() { return false; }
+static bool g_mac = false;
+bool ios() { return !g_mac; }
+bool mac() { return g_mac; }
 }  // namespace identity
 
 namespace iokit {
@@ -1576,6 +1593,99 @@ int main() {
 
       ipc::test_kobj_port = 0;
     }
+  }
+
+  // task_policy_get / task_policy_set for TASK_SUPPRESSION_POLICY (flavor 3)
+  {
+    proc::g_sup_ok = true;
+    proc::g_sup = {};
+    uint8_t ndr[8] = {0, 0, 0, 0, 1, 0, 0, 0};
+    auto call_get = [&](mig::Kobj kind, uint32_t flavor, uint32_t want, uint32_t get_default,
+                        uint32_t* out_rc, uint32_t* out_cnt, uint32_t out_info[16],
+                        uint32_t* out_def) {
+      uint8_t body[20] = {};
+      memcpy(body, ndr, 8);
+      memcpy(body + 8, &flavor, 4);
+      memcpy(body + 12, &want, 4);
+      memcpy(body + 16, &get_default, 4);
+      mig::Request rq{};
+      rq.size = 24 + sizeof body;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3421;  // task_policy_get
+      rq.body = body;
+      rq.kobj_pid = 42;
+      check(mig::parse(rq), "task_policy_get parses");
+      uint8_t reply[256] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      trap::Ctx ctx{};
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(out_rc, reply + 32, 4);
+      if (*out_rc == 0 && out_cnt && out_info && out_def) {
+        memcpy(out_cnt, reply + 36, 4);
+        memcpy(out_info, reply + 40, 4 * (*out_cnt));
+        memcpy(out_def, reply + 40 + 4 * (*out_cnt), 4);
+      }
+    };
+    auto call_set = [&](mig::Kobj kind, uint32_t flavor, uint32_t cnt, const uint32_t* info,
+                        uint32_t* out_rc) {
+      uint8_t body[16 + 64] = {};
+      memcpy(body, ndr, 8);
+      memcpy(body + 8, &flavor, 4);
+      memcpy(body + 12, &cnt, 4);
+      if (cnt) memcpy(body + 16, info, 4 * cnt);
+      mig::Request rq{};
+      rq.size = 24 + 16 + 4 * cnt;
+      rq.remote = 0x103;
+      rq.local = 0x2003;
+      rq.id = 3420;  // task_policy_set
+      rq.body = body;
+      rq.kobj_pid = 42;
+      check(mig::parse(rq), "task_policy_set parses");
+      uint8_t reply[128] = {};
+      uint32_t rsize = 0;
+      uint64_t notifier = 0;
+      trap::Ctx ctx{};
+      mig::serve(ctx, kind, rq, reply, sizeof reply, &rsize, &notifier);
+      memcpy(out_rc, reply + 32, 4);
+    };
+
+    uint32_t rc = 0, cnt = 0, def = 1, info[16] = {};
+    call_get(mig::Kobj::kTask, 3, 16, 0, &rc, &cnt, info, &def);
+    check(rc == 0 && cnt == 16 && def == 0 && info[0] == 0,
+          "task_policy_get TASK_SUPPRESSION_POLICY initial zeros");
+
+    call_get(mig::Kobj::kTask, 3, 15, 0, &rc, nullptr, nullptr, nullptr);
+    check(rc == 4, "task_policy_get TASK_SUPPRESSION_POLICY rejects short count");
+
+    uint32_t set_info[16] = {1, 2, 0x00FF0003u, 1, 0, 0, 0x00FE0002u, 1, 3};
+    identity::g_mac = false;
+    call_set(mig::Kobj::kTask, 3, 16, set_info, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects non-macOS");
+
+    identity::g_mac = true;
+    call_set(mig::Kobj::kTask, 3, 16, set_info, &rc);
+    check(rc == 0, "task_policy_set TASK_SUPPRESSION_POLICY succeeds on macOS");
+    call_get(mig::Kobj::kTask, 3, 16, 0, &rc, &cnt, info, &def);
+    check(rc == 0 && cnt == 16 && info[0] == 1 && info[1] == 1 && info[2] == 0x00FF0003u &&
+              info[3] == 1 && info[6] == 0x00FE0002u && info[7] == 1 && info[8] == 1,
+          "task_policy_get TASK_SUPPRESSION_POLICY round-trips normalized fields");
+    call_get(mig::Kobj::kTask, 3, 16, 1, &rc, &cnt, info, &def);
+    check(rc == 0 && cnt == 16 && def == 1 && info[0] == 0 && info[2] == 0 && info[6] == 0,
+          "task_policy_get TASK_SUPPRESSION_POLICY get_default returns zeros");
+    uint32_t bad_lat[16] = {1, 0, 0x12345678u};
+    call_set(mig::Kobj::kTask, 3, 16, bad_lat, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects invalid latency QoS");
+    uint32_t bad_tp[16] = {1, 0, 0, 0, 0, 0, 0x12345678u};
+    call_set(mig::Kobj::kTask, 3, 16, bad_tp, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects invalid throughput QoS");
+    call_set(mig::Kobj::kTask, 3, 15, set_info, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects short count");
+    call_set(mig::Kobj::kTaskName, 3, 16, set_info, &rc);
+    check(rc == 4, "task_policy_set TASK_SUPPRESSION_POLICY rejects kTaskName");
+    identity::g_mac = false;
+    proc::g_sup_ok = false;
   }
 
   printf(failures ? "FAILED\n" : "done\n");

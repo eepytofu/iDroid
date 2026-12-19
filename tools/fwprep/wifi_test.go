@@ -11,6 +11,39 @@ import (
 	"github.com/blacktop/go-plist"
 )
 
+func TestSyncWifiServiceIgnoresCurrentSetWithoutPrefix(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, scPrefsRelPath)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const setID = "F9010AE2-1709-456F-BAF5-E721C802085C"
+	initial := map[string]any{
+		"CurrentSet": setID,
+		"NetworkServices": map[string]any{},
+		"Sets": map[string]any{setID: map[string]any{
+			"Network": map[string]any{"Global": map[string]any{"IPv4": map[string]any{}}},
+		}},
+	}
+	if err := writePlist(path, initial); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syncWifiService(root, true); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("preferences with a malformed CurrentSet were modified")
+	}
+}
+
 func TestSyncWifiServiceMissingFile(t *testing.T) {
 	if err := syncWifiService(t.TempDir(), true); err != nil {
 		t.Fatalf("missing preferences.plist should be a no-op: %v", err)

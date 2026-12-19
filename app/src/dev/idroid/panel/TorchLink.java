@@ -456,7 +456,7 @@ final class TorchLink {
     private void readLoop(LocalSocket s) {
         byte[] pkt = new byte[12];
         try {
-            InputStream in = s.getInputStream();
+            InputStream in = new LocalSocketInput(s.getInputStream());
             while (true) {
                 int have = 0;
                 while (have < pkt.length) {

@@ -470,7 +470,7 @@ final class SileoBootstrap {
         int off = 0;
         while (off < dst.length) {
             int n = in.read(dst, off, dst.length - off);
-            if (n < 0) return off > 0;
+            if (n < 0) return false;
             off += n;
         }
         return true;

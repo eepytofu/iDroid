@@ -56,6 +56,9 @@ func readMacIPv4(home string, ipv4Source func() net.IP) (*macIPv4, error) {
 		}
 		return nil, err
 	}
+	if len(raw)%16 != 0 {
+		return nil, fmt.Errorf("network-v4 has %d trailing bytes", len(raw)%16)
+	}
 	var candidates []macIPv4
 	for ; len(raw) >= 16; raw = raw[16:] {
 		if binary.BigEndian.Uint32(raw[12:16])&1 == 0 {

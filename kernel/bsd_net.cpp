@@ -47,6 +47,7 @@
 #include "network_route.h"
 #include "path.h"
 #include "shm.h"
+#include "tcp_endpoints.h"
 #include "trap.h"
 #include "vm.h"
 
@@ -2616,6 +2617,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   set_inert_ctl(conn, false);
   set_local_dgram(conn, false);
   meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
+  tcp_endpoints::connected(conn);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
   if (flags >= 0 && (flags & O_NONBLOCK)) fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
@@ -2656,8 +2658,10 @@ Sys connect_socket(int fd, Address& dst) {
     threads::BlockingGuard bg(threads::fd_may_block(fd));
     result = host(connect(fd, dst.ptr(), dst.len));
   }
-  if (!result.err || result.err == d::EINPROGRESS_) kevent::socket_connecting(fd);
-  else kevent::socket_ready(fd);
+  if (!result.err || result.err == d::EINPROGRESS_) {
+    tcp_endpoints::connected(fd);
+    kevent::socket_connecting(fd);
+  } else kevent::socket_ready(fd);
   return result;
 }
 
@@ -2686,6 +2690,7 @@ Sys socket_error(int fd, const uint64_t* a) {
   int value = 0;
   socklen_t size = sizeof value;
   if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &value, &size)) return Sys::fail(d::err(errno));
+  if (!value) tcp_endpoints::connected(fd);
   return option_result(a, value ? d::err(value) : 0, n);
 }
 
@@ -4592,6 +4597,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       } else {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
+        if (r >= 0 && n == B_getpeername) tcp_endpoints::connected(fd);
         if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));

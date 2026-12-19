@@ -767,3 +767,189 @@ func TestMigrateBacklightControl(t *testing.T) {
 		t.Errorf("driver ID %v", id)
 	}
 }
+
+func TestOmitANEDeviceTreeNode(t *testing.T) {
+	aneTree := func(model string) *dtNode {
+		return &dtNode{
+			props: []dtProp{
+				{name: "name", value: []byte("device-tree\x00")},
+				{name: "model", value: []byte(model + "\x00")},
+			},
+			children: []*dtNode{{
+				props: []dtProp{{name: "name", value: []byte("arm-io\x00")}},
+				children: []*dtNode{
+					{props: []dtProp{
+						{name: "name", value: []byte("ane\x00")},
+						{name: "ane-type", value: u32(112)},
+					}},
+					{props: []dtProp{{name: "name", value: []byte("isp\x00")}}},
+				},
+			}},
+		}
+	}
+	var hasNode func(v value, name string) bool
+	hasNode = func(v value, name string) bool {
+		node, children, ok := registryNodes(v)
+		if !ok {
+			return false
+		}
+		if n, _ := node.get("name"); n == vStr(name) {
+			return true
+		}
+		for _, c := range children {
+			if hasNode(c, name) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Fresh registries for phone, iPad, watch, and Mac omit ane while keeping its siblings.
+	for _, tc := range []struct {
+		model string
+		mac   bool
+	}{
+		{"iPhone14,7", false},
+		{"iPad14,1", false},
+		{"Watch7,1", false},
+		{"MacBookAir10,1", true},
+	} {
+		var reg *regNode
+		if tc.mac {
+			reg = buildMacRegistry(aneTree(tc.model))
+		} else {
+			reg = buildRegistry(aneTree(tc.model), false)
+		}
+		v := nodeValue(reg)
+		if hasNode(v, "ane") {
+			t.Errorf("%s: ane node was not omitted from IODeviceTree", tc.model)
+		}
+		if !hasNode(v, "arm-io") || !hasNode(v, "isp") {
+			t.Errorf("%s: unrelated arm-io/isp nodes missing", tc.model)
+		}
+	}
+
+	// Existing phone (v14) and iPad (pad-5) roots with a retained DeviceTree rebuild and
+	// drop ane on refresh.
+	var encodeDT func(n *dtNode) []byte
+	encodeDT = func(n *dtNode) []byte {
+		var b []byte
+		b = append(b, u32(uint32(len(n.props)))...)
+		b = append(b, u32(uint32(len(n.children)))...)
+		for _, p := range n.props {
+			name := make([]byte, 32)
+			copy(name, p.name)
+			b = append(b, name...)
+			b = append(b, u32(uint32(len(p.value)))...)
+			b = append(b, p.value...)
+			for len(b)%4 != 0 {
+				b = append(b, 0)
+			}
+		}
+		for _, c := range n.children {
+			b = append(b, encodeDT(c)...)
+		}
+		return b
+	}
+	attachANE := func(reg *regNode) {
+		next := &ids{maxRegistryID(nodeValue(reg)) + 1}
+		reg.children[1].children = append(reg.children[1].children, &regNode{
+			name:   "arm-io",
+			class:  "IOService",
+			chain:  base,
+			planes: 2,
+			id:     next.take(),
+			children: []*regNode{
+				{
+					name:   "ane",
+					class:  "IOService",
+					chain:  base,
+					planes: 2,
+					id:     next.take(),
+					props:  vDict{{"ane-type", vData(u32(112))}},
+				},
+				{
+					name:   "isp",
+					class:  "IOService",
+					chain:  base,
+					planes: 2,
+					id:     next.take(),
+				},
+			},
+		})
+	}
+	for _, tc := range []struct {
+		model, oldStamp, wantStamp string
+	}{
+		{"iPhone14,7", "14\n", registryVersion},
+		{"iPad14,1", "pad-5\n", padRegistryVersion},
+	} {
+		root := t.TempDir()
+		dir := filepath.Join(root, registryDir)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		treeNode := aneTree(tc.model)
+		if err := os.WriteFile(filepath.Join(dir, registryTree), encodeDT(treeNode), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Seed a prior-version registry that still carries the ane node.
+		prior := buildRegistry(&dtNode{props: treeNode.props}, false)
+		attachANE(prior)
+		if err := writeRegistryAndStamp(dir, nodeValue(prior), tc.oldStamp); err != nil {
+			t.Fatal(err)
+		}
+		if made, err := refreshRegistry(root, ""); err != nil || !made {
+			t.Fatalf("%s refresh from %q: made=%v, err=%v", tc.model, tc.oldStamp, made, err)
+		}
+		if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != tc.wantStamp {
+			t.Fatalf("%s stamp = %q (%v), want %q", tc.model, b, err, tc.wantStamp)
+		}
+		rebuilt, err := readRegistry(filepath.Join(dir, registryFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hasNode(rebuilt, "ane") {
+			t.Fatalf("%s rebuilt registry still contains ane node", tc.model)
+		}
+		if !hasNode(rebuilt, "arm-io") || !hasNode(rebuilt, "isp") {
+			t.Fatalf("%s rebuilt registry lost arm-io/isp siblings", tc.model)
+		}
+		if made, err := refreshRegistry(root, ""); err != nil || made {
+			t.Fatalf("%s second refresh: made=%v, err=%v (want no-op)", tc.model, made, err)
+		}
+	}
+
+	// Legacy phone roots without a retained DeviceTree migrate from version 14 and drop
+	// DeviceTree ane nodes in place without disturbing IOService entries.
+	root := t.TempDir()
+	dir := filepath.Join(root, registryDir)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dt, err := parseDT(tinyTree())
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := buildRegistry(dt, false)
+	attachANE(legacy)
+	if err := writeRegistryAndStamp(dir, nodeValue(legacy), "14\n"); err != nil {
+		t.Fatal(err)
+	}
+	if made, err := refreshRegistry(root, ""); err != nil || !made {
+		t.Fatalf("migrate from v14: made=%v, err=%v", made, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(dir, registryStamp)); err != nil || string(b) != registryVersion {
+		t.Fatalf("stamp = %q (%v), want %q", b, err, registryVersion)
+	}
+	migrated, err := readRegistry(filepath.Join(dir, registryFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasNode(migrated, "ane") {
+		t.Fatal("migrated legacy registry still contains ane node")
+	}
+	if !hasNode(migrated, "arm-io") || !hasNode(migrated, "isp") {
+		t.Fatal("migrated legacy registry lost arm-io/isp siblings")
+	}
+}

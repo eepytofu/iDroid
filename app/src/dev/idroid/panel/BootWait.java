@@ -1,13 +1,52 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 package dev.idroid.panel;
 
+import java.io.File;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 
-/** Short boot helpers can finish well inside Android's 100 ms timed Process.waitFor poll. */
+/** Timing decisions for guest startup and shutdown. */
 final class BootWait {
     private BootWait() {}
 
+    // A boot shown through the readiness timeout may never have a home-ready marker.
+    // A replacement connection to that boot should show it immediately.
+    static boolean panelReady(boolean connected, boolean ready, boolean bootShown,
+                              long connectedMs, long timeoutMs) {
+        return connected && (ready || bootShown || connectedMs >= timeoutMs);
+    }
+
+    // Only the watcher that still owns the boot may consume a complete marker.
+    static String rebootRequest(File marker) {
+        try {
+            String word = new String(Files.readAllBytes(marker.toPath()), StandardCharsets.US_ASCII).trim();
+            if ("halt".equals(word) || "restart".equals(word)) return word;
+        } catch (IOException ignored) {
+            // launchd may not have written the marker yet.
+        }
+        return null;
+    }
+
+    // Without a launchd identity we can only probe the panel. It can disappear
+    // several seconds before launchd calls reboot(), or come back on its own.
+    static final class PanelLoss {
+        static final long GRACE_MS = 15_000;
+        private long missingSince = -1;
+
+        boolean ended(boolean answering, long now, File marker) {
+            if (answering) {
+                missingSince = -1;
+                return false;
+            }
+            if (missingSince < 0) missingSince = now;
+            return now - missingSince >= GRACE_MS || rebootRequest(marker) != null;
+        }
+    }
+
+    /** Short boot helpers can finish well inside Android's 100 ms timed Process.waitFor poll. */
     static boolean exited(Process p, int seconds) throws InterruptedException {
         return await(p, seconds, null);
     }

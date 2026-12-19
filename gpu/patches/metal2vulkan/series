@@ -110,3 +110,4 @@ air-recognize-half4-mad-from-OpenGL-ES-video-shaders.patch
 link-allow-half-to-float-vertex-to-fragment-varyings.patch
 Runtime-keep-queued-index-releases-ahead-of-views.patch
 Forward-scalar-fragment-colors-from-known-struct-mem.patch
+Runtime-cache-permanent-graphics-pipeline-creation-f.patch

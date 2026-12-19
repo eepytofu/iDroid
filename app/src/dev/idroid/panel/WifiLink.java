@@ -838,7 +838,7 @@ final class WifiLink {
         }
         new Thread(() -> {
             try {
-                InputStream in = s.getInputStream();
+                InputStream in = new LocalSocketInput(s.getInputStream());
                 byte[] cmd = new byte[COMMAND_BYTES];
                 while (true) {
                     readFully(in, cmd);

@@ -160,9 +160,9 @@ def zh_attributes(text, lang):
 def zh_links(text, zh_paths):
     """The site's own pages, in a Chinese page, are their Chinese ones."""
     def link(m):
-        path, frag = m.group(1), m.group(2) or ""
-        return f'href="/zh{path}{frag}"' if path in zh_paths else m.group(0)
-    return outside_raw(text, lambda s: re.sub(r'href="(/[^"#?]*)(#[^"]*)?"', link, s))
+        path, query, frag = m.group(1), m.group(2) or "", m.group(3) or ""
+        return f'href="/zh{path}{query}{frag}"' if path in zh_paths else m.group(0)
+    return outside_raw(text, lambda s: re.sub(r'href="(/[^"#?]*)(\?[^"#]*)?(#[^"]*)?"', link, s))
 
 
 def text_of(fragment):

@@ -6,10 +6,12 @@
 //   scripts/test-host.sh
 #include <unistd.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <mutex>
 #include <thread>
 
@@ -217,6 +219,96 @@ int main() {
         "a set-ID call that changes nothing leaves the process untainted");
   check(proc::set_ids(true, cred::kSetEffective, 20, 0, &snapshot) && snapshot.sugid && proc::cred().sugid,
         "a set-ID call that changes an id taints the process");
+
+  // setgroups: root's list replaces the groups whole, each kept once; anyone else's is refused.
+  auto groups_are = [](const proc::Cred& cr, std::initializer_list<uint32_t> want) {
+    if (cr.ngroups != want.size()) return false;
+    uint32_t i = 0;
+    for (uint32_t gid : want)
+      if (cr.groups[i++] != gid) return false;
+    for (; i < 16; ++i)
+      if (cr.groups[i]) return false;
+    return true;
+  };
+  proc::cred() = {0, 0, 0, 20, 20, 20, false};
+  const uint32_t admin[] = {20, 80, 80, 12, 20};
+  check(proc::set_groups(admin, 5) == 0 && groups_are(proc::cred(), {20, 80, 12}),
+        "setgroups keeps each group once, in order");
+  check(proc::in_group(proc::cred(), 80, 20) && !proc::in_group(proc::cred(), 0, 20),
+        "membership follows the groups set");
+  const uint32_t staff[] = {20};
+  check(proc::set_groups(staff, 1) == 0 && groups_are(proc::cred(), {20}) &&
+            !proc::in_group(proc::cred(), 0, 20),
+        "a shorter list leaves no entry of the longer one behind");
+  check(proc::cred_of_pid(proc::self_pid(), &snapshot) && groups_are(snapshot, {20}),
+        "fork's credential snapshot carries the new list");
+  proc::cred().euid = 501;
+  check(proc::set_groups(admin, 5) == darwin::EPERM_ && groups_are(proc::cred(), {20}),
+        "setgroups by a non-root credential changes nothing");
+
+  // A setgroups racing fork's snapshot waits for the process lock.
+  proc::cred() = {0, 0, 0, 20, 20, 20, false};
+  second_reached = second_locked = second_done = false;
+  real_lock(process_lock);
+  std::thread grouper([&] {
+    role = 2;
+    proc::set_groups(admin, 5);
+    std::lock_guard<std::mutex> hold(mutex);
+    second_reached = second_done = true;
+    changed.notify_all();
+  });
+  {
+    std::unique_lock<std::mutex> hold(mutex);
+    changed.wait(hold, [] { return second_reached; });
+    ran_early = second_done;
+  }
+  const bool unchanged_while_locked = groups_are(proc::cred(), {20}) || proc::cred().ngroups == 0;
+  process_lock->unlock();
+  grouper.join();
+  check(!ran_early && unchanged_while_locked && groups_are(proc::cred(), {20, 80, 12}),
+        "setgroups commits under the process lock");
+
+  // Membership read without the lock while the list changes: always the old list or the new
+  // one, never an entry cleared in the middle (GID 0, wheel).
+  {
+    proc::cred() = {0, 0, 0, 20, 20, 20, false};
+    const uint32_t two[] = {20, 80}, one[] = {20};
+    proc::set_groups(two, 2);
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+      for (int i = 0; i < 200000; ++i) proc::set_groups(i & 1 ? one : two, i & 1 ? 1 : 2);
+      stop = true;
+    });
+    bool wheel = false, torn = false;
+    while (!stop.load()) {
+      wheel |= proc::in_group(proc::cred(), 0, 20);
+      uint32_t list[16];
+      const uint32_t n = proc::group_list(proc::cred(), list);
+      torn |= !(n == 1 || (n == 2 && list[1] == 80)) || list[0] != 20;
+    }
+    writer.join();
+    check(!wheel && !torn, "a membership read during setgroups sees one whole list");
+  }
+
+  // Sixteen groups besides the egid: getgroups and membership both keep the egid and the
+  // first fifteen; after the egid changes to one of them, it is listed once.
+  {
+    proc::cred() = {0, 0, 0, 20, 20, 20, false};
+    uint32_t full[16];
+    for (uint32_t i = 0; i < 16; ++i) full[i] = 100 + i;
+    proc::set_groups(full, 16);
+    uint32_t list[16];
+    uint32_t n = proc::group_list(proc::cred(), list);
+    check(n == 16 && list[0] == 20 && list[15] == 114, "a full list keeps the egid first and 15 more");
+    check(proc::in_group(proc::cred(), 114, 20) && !proc::in_group(proc::cred(), 115, 20),
+          "membership counts what getgroups lists, no more");
+    proc::cred().egid = 105;
+    n = proc::group_list(proc::cred(), list);
+    bool once = true;
+    for (uint32_t i = 1; i < n; ++i) once &= list[i] != 105;
+    check(n == 16 && list[0] == 105 && once && list[15] == 115 && proc::in_group(proc::cred(), 115, 105),
+          "an egid among the groups is listed once, and room goes to the next");
+  }
 
   printf("proccredtest: %s\n", failures ? "FAILED" : "all ok");
   return failures ? 1 : 0;

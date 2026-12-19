@@ -323,9 +323,10 @@ class FrameHint {
   // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
   // that gives the compositor's swaps: it joins the guest's session at the next frame reported.
   // Named threads are kept for as long as they stand, kMaxGuests of them at most: past that the
-  // app's named longest ago goes, and never the compositor's, which is named once. A thread
-  // named again as what it is keeps its place, and the compositor's stays the compositor's; an
-  // app's thread named the compositor's is that from then on, before the apps' in rank.
+  // app's named longest ago goes, and never the compositor's (named once) or the newest
+  // SpringBoard thread. A thread named again as what it is keeps its place, and the compositor's
+  // stays the compositor's; an app's thread named the compositor's is that from then on, before
+  // the apps' in rank.
   void add_guest(int32_t tid, bool compositor = false) {
     char comm[64] = {};
     std::lock_guard<std::mutex> hold(lock_);
@@ -339,7 +340,18 @@ class FrameHint {
     guests_.push_back({tid, comm, compositor});
     if (guests_.size() > kMaxGuests) prune_guests();
     if (guests_.size() > kMaxGuests) {
-      auto app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
+      int32_t newest_shell = -1;
+      for (auto it = guests_.rbegin(); it != guests_.rend(); ++it) {
+        if (!it->compositor && is_shell_guest(it->comm)) {
+          newest_shell = it->tid;
+          break;
+        }
+      }
+      auto app = std::find_if(guests_.begin(), guests_.end(), [newest_shell](const Guest& guest) {
+        return !guest.compositor && guest.tid != newest_shell;
+      });
+      if (app == guests_.end())
+        app = std::find_if(guests_.begin(), guests_.end(), [](const Guest& guest) { return !guest.compositor; });
       guests_.erase(app != guests_.end() ? app : guests_.begin());
     }
     guests_changed_ = true;
@@ -819,14 +831,31 @@ class FrameHint {
     }
   }
 
+  // Whether a guest thread name matches SpringBoard (with or without /proc's trailing newline).
+  static bool is_shell_guest(const std::string& comm) {
+    return comm == "SpringBoard" || comm == "SpringBoard\n";
+  }
+
   // The order the guest's session takes iOS's threads in where it takes fewer than all: the
-  // compositor's, which every frame crosses, then the apps' from the one named last.
+  // compositor's, which every frame crosses; then at most one SpringBoard main thread (the
+  // newest), which drives Dynamic Island, Home Screen and the app switcher; then all remaining
+  // app threads from the one named last. Capping shell priority at one slot keeps at least 30 of
+  // the 32 ADPF slots available to other apps.
   std::vector<int32_t> ranked_guests() const {
     std::vector<int32_t> ranked;
     ranked.reserve(guests_.size());
-    for (bool compositor : {true, false})
-      for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
-        if (it->compositor == compositor) ranked.push_back(it->tid);
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+      if (it->compositor) ranked.push_back(it->tid);
+    int32_t shell_tid = -1;
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it) {
+      if (!it->compositor && is_shell_guest(it->comm)) {
+        shell_tid = it->tid;
+        ranked.push_back(it->tid);
+        break;
+      }
+    }
+    for (auto it = guests_.rbegin(); it != guests_.rend(); ++it)
+      if (!it->compositor && it->tid != shell_tid) ranked.push_back(it->tid);
     return ranked;
   }
 

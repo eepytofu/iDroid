@@ -259,6 +259,44 @@ public class GpuDriverTest {
         if (Gpu.includePanvk(false, true, Gpu.DriverMode.AUTO)) throw new AssertionError("unpackaged PanVK");
     }
 
+    private static void checkDriverCache(File home) throws Exception {
+        File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
+        File rt = new File(cache, "reims-vgpu-rt"), mesa = new File(cache, "mesa");
+        File records = ShaderPrecompile.dir(home), force = new File(records, "force");
+        String name = String.format("pipelines-%064x", 1);
+        String old = "v2|old.apk|1:2|3:4|5:6|system", now = "v2|new.apk|7:8|9:0|5:6|system";
+        String key = java.util.Base64.getEncoder().encodeToString(new byte[32]);
+        File blob = new File(rt, name);
+        Files.createDirectories(new File(rt, "g1").toPath());
+        Files.createDirectories(mesa.toPath());
+        Files.write(blob.toPath(), new byte[] { 42 });
+        Files.createFile(new File(rt, name + ".tmp").toPath());
+        Files.createFile(new File(rt, "g1/" + name).toPath());
+        Files.createFile(new File(mesa, name).toPath());
+        Files.createDirectory(new File(rt, name.replace('1', '2')).toPath());
+        if (File.separatorChar == '/')
+            Files.createSymbolicLink(new File(rt, name.replace('1', '3')).toPath(), blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, "changed");
+        if (!Arrays.equals(Files.readAllBytes(blob.toPath()), new byte[] { 42 })
+                || rt.list().length != 1 || mesa.exists() || !force.isFile())
+            throw new AssertionError("only regular top-level driver blobs survive a GPU update");
+        for (List<String> previous : Arrays.asList(Arrays.asList(old + "-ota", key),
+                Arrays.asList("v1|old.apk|1:2|3:4|5:6|system", key), Arrays.asList("broken", key),
+                Arrays.asList(old, "truncated"))) {
+            Files.createDirectories(rt.toPath());
+            Files.write(blob.toPath(), new byte[] { 42 });
+            Gpu.updateCaches(home, marker, previous, now, "changed");
+            if (rt.exists()) throw new AssertionError("driver blob survived a full reset");
+        }
+        Files.createDirectories(rt.toPath());
+        Files.createFile(blob.toPath());
+        Gpu.updateCaches(home, marker, Arrays.asList(old, key), now, null);
+        if (rt.exists()) throw new AssertionError("driver blob survived an unknown GPU key");
+        Files.delete(force.toPath());
+        Files.delete(records.toPath());
+        Files.delete(cache.toPath());
+    }
+
     private static void checkCacheReset(File home) throws Exception {
         File cache = new File(home, ".cache"), marker = new File(home, ".cache-version");
         File records = ShaderPrecompile.dir(home), force = new File(records, "force");
@@ -333,8 +371,42 @@ public class GpuDriverTest {
             throw new AssertionError("vibrancy clamp for " + device + "/" + attempt.probe);
     }
 
+    private static void checkHostIsolation(File log) throws Exception {
+        java.util.Set<String> sockets = new java.util.HashSet<>();
+        for (boolean probe : new boolean[]{false, true, false, true}) {
+            String socket = Gpu.newSocket(probe);
+            if (!socket.startsWith("@") || socket.getBytes("UTF-8").length >= 108
+                    || !sockets.add(socket) || socket.equals("@dev.idroid.panel.gpu")
+                    || socket.equals("@dev.idroid.panel.gpu-probe"))
+                throw new AssertionError("host socket " + socket);
+        }
+        Files.write(log.toPath(), Arrays.asList("the device is below the runtime's floor: it lacks VK_KHR_swapchain"));
+        if (!Gpu.missingCapabilities(log, 0)) throw new AssertionError("explicit capability refusal");
+        long from = log.length();
+        Files.write(log.toPath(), Arrays.asList("gpu-host: cannot listen on @dev.idroid.panel.gpu: Address already in use"),
+                java.nio.file.StandardOpenOption.APPEND);
+        if (Gpu.missingCapabilities(log, from)) throw new AssertionError("stale refusal after socket error");
+        Files.delete(log.toPath());
+        if (Gpu.missingCapabilities(log, 0)) throw new AssertionError("missing log");
+    }
+
+    private static void checkProbeMessages() {
+        for (Device device : Device.values()) {
+            if (Gpu.Probe.YES.message(device, false) != R.string.gpu_ok
+                    || Gpu.Probe.APPS.message(device, false) == R.string.gpu_unsupported
+                    || Gpu.Probe.EXPERIMENTAL.message(device, false) == R.string.gpu_unsupported)
+                throw new AssertionError("successful probe marked unsupported on " + device);
+            if (Gpu.Probe.FAILED.message(device, false) != R.string.gpu_check_failed
+                    || Gpu.Probe.NO_HOST.message(device, false) != R.string.gpu_required_build
+                    || Gpu.Probe.REFUSED.message(device, false) != R.string.gpu_unsupported
+                    || Gpu.Probe.REFUSED.message(device, true) != R.string.gpu_refused)
+                throw new AssertionError("inconclusive check, missing host or refusal on " + device);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         checkDriverPolicy();
+        checkProbeMessages();
         checkAttempts();
         checkDriverOrder();
         checkRenderBoxGpu();
@@ -346,7 +418,7 @@ public class GpuDriverTest {
         checkVibrancy(Device.WATCH, system, false);
         // At 8 GB there is no memory warning. The CPU result alone keeps the notice.
         if (!Gpu.Probe.SERVICES.cpuRendering() || !Gpu.Probe.NO_HOST.cpuRendering()
-                || !Gpu.Probe.REFUSED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
+                || !Gpu.Probe.REFUSED.cpuRendering() || !Gpu.Probe.FAILED.cpuRendering() || Gpu.Probe.YES.cpuRendering()
                 || Gpu.Probe.EXPERIMENTAL.cpuRendering()
                 || Gpu.Probe.APPS.cpuRendering()) throw new AssertionError("CPU performance notice");
         File home = Files.createTempDirectory("gpu-driver").toFile();
@@ -354,22 +426,25 @@ public class GpuDriverTest {
         File isp = new File(home, "root/System/Library/MediaCapture/ISP.mediacapture");
         try {
             checkCacheReset(home);
+            checkDriverCache(home);
             checkAdapterCompositor(home, log);
+            checkHostIsolation(log);
+            String socket = Gpu.newSocket(false);
             List<String> expected = new java.util.ArrayList<>(Arrays.asList(
-                    "--gpu", "@dev.idroid.panel.gpu", "--gpu-only", "MercuryPosterExtension",
+                    "--gpu", socket, "--gpu-only", "MercuryPosterExtension",
                     "--gpu-only", "CollectionsPoster"));
-            if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("no ISP");
-            List<String> noCapture = Arrays.asList("--gpu", "@dev.idroid.panel.gpu",
+            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("no ISP");
+            List<String> noCapture = Arrays.asList("--gpu", socket,
                     "--gpu-not", "cameracaptured");
-            if (!Gpu.serviceOptions(home, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
+            if (!Gpu.serviceOptions(home, socket, false, true).equals(noCapture)) throw new AssertionError("no ISP, full");
             Files.createDirectories(isp.getParentFile().toPath());
             Files.createFile(isp.toPath());
-            if (!Gpu.serviceOptions(home, true, false).equals(expected)) throw new AssertionError("off, restricted");
-            if (!Gpu.serviceOptions(home, false, false).equals(noCapture)) throw new AssertionError("off, full");
-            if (!Gpu.serviceOptions(home, false, true).equals(Arrays.asList("--gpu", "@dev.idroid.panel.gpu")))
+            if (!Gpu.serviceOptions(home, socket, true, false).equals(expected)) throw new AssertionError("off, restricted");
+            if (!Gpu.serviceOptions(home, socket, false, false).equals(noCapture)) throw new AssertionError("off, full");
+            if (!Gpu.serviceOptions(home, socket, false, true).equals(Arrays.asList("--gpu", socket)))
                 throw new AssertionError("on again, full");
             expected.addAll(Arrays.asList("--gpu-only", "cameracaptured"));
-            if (!Gpu.serviceOptions(home, true, true).equals(expected)) throw new AssertionError("ISP preview");
+            if (!Gpu.serviceOptions(home, socket, true, true).equals(expected)) throw new AssertionError("ISP preview");
             if (!Gpu.preferTurnip(null, "current", Device.PHONE, true)) throw new AssertionError("unstamped null home");
             if (!Gpu.preferTurnip(home, "current", Device.PHONE, true)) throw new AssertionError("unstamped soc");
             Files.write(driver.toPath(), Arrays.asList("system", "old"));

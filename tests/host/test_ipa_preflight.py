@@ -128,6 +128,54 @@ class Staging(Installer):
         return subprocess.run([sys.executable, INSTALL.with_name("ipa-preflight.py"),
                                self.ipa, *args], capture_output=True, text=True)
 
+    def test_usage_without_arguments(self):
+        result = subprocess.run([sys.executable, INSTALL.with_name("ipa-preflight.py")],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage: ipa-preflight.py IPA [--extract DIR]", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_extract_needs_a_directory(self):
+        self.write_ipa()
+        result = self.preflight("--extract")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage: ipa-preflight.py IPA [--extract DIR]", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_rejects_an_unknown_argument(self):
+        self.write_ipa()
+        result = self.preflight("junk")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("usage: ipa-preflight.py IPA [--extract DIR]", result.stderr)
+
+    def test_extract_needs_an_existing_directory(self):
+        self.write_ipa()
+        result = self.preflight("--extract", str(self.root / "missing"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("output directory does not exist", result.stderr)
+        self.assertNotIn("cannot read IPA", result.stderr)
+
+    def test_extract_refuses_a_file_as_the_output_path(self):
+        self.write_ipa()
+        target = self.root / "not-a-directory"
+        target.write_text("")
+        result = self.preflight("--extract", str(target))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("output path is not a directory", result.stderr)
+        self.assertNotIn("does not exist", result.stderr)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a directory without permissions")
+    def test_extract_names_an_inaccessible_directory(self):
+        self.write_ipa()
+        parent = self.root / "closed"
+        (parent / "inner").mkdir(parents=True)
+        parent.chmod(0o000)
+        self.addCleanup(parent.chmod, 0o700)
+        result = self.preflight("--extract", str(parent / "inner"))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Permission denied", result.stderr)
+        self.assertNotIn("does not exist", result.stderr)
+
     def link(self, name):
         info = zipfile.ZipInfo(name)
         info.create_system = 3

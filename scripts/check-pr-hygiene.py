@@ -187,7 +187,35 @@ def check_spdx_lines(
 def unquote_git_path(raw: str) -> str:
     raw = raw.strip()
     if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
-        raw = raw[1:-1].encode("utf-8").decode("unicode_escape")
+        inner = raw[1:-1]
+        out = bytearray()
+        i = 0
+        while i < len(inner):
+            ch = inner[i]
+            if ch != "\\":
+                out.extend(ch.encode("utf-8"))
+                i += 1
+                continue
+            i += 1
+            if i >= len(inner):
+                out.append(ord("\\"))
+                break
+            esc = inner[i]
+            if esc in "01234567":
+                j = i
+                while j < len(inner) and j - i < 3 and inner[j] in "01234567":
+                    j += 1
+                out.append(int(inner[i:j], 8) & 0xFF)
+                i = j
+                continue
+            escapes = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12,
+                       "r": 13, '"': 34, "\\": 92}
+            if esc in escapes:
+                out.append(escapes[esc])
+            else:
+                out.extend(esc.encode("utf-8"))
+            i += 1
+        return out.decode("utf-8", errors="surrogateescape")
     return raw
 
 

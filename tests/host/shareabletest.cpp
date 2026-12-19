@@ -417,6 +417,10 @@ int main() {
     bool mac_ok = false;
     pid_t mac_pid = fork();
     if (mac_pid == 0) {
+      // vm::deallocate keeps PROT_NONE reservations. Drop the two inherited
+      // iOS test mappings before reserving a fresh macOS guest range.
+      for (uint64_t addr : {heap_addr, hinted})
+        if (addr && munmap(reinterpret_cast<void*>(addr), 0x970000)) _exit(1);
       identity::g_mac = true;
       vm::reserve_all();
       bool ok = vm::guest_hi() == vm::kGuestHiMac;

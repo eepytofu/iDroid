@@ -33,7 +33,7 @@ final class VideoEncoderLink {
 
     static void serve(LocalSocket socket) throws IOException {
         if (Build.VERSION.SDK_INT < 29) return;
-        DataInputStream in = new DataInputStream(socket.getInputStream());
+        DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
         DataOutputStream out = new DataOutputStream(socket.getOutputStream());
         int w = in.readInt(), h = in.readInt();
         if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || ((w | h) & 1) != 0) return;

@@ -187,7 +187,7 @@ final class VideoDecoderLink implements Closeable {
             // client should take over from the guest's existing decoder factory.
             socket.getOutputStream().write(available);
             if ((available & ~AvcProtocol.SURFACES) == 0x80) return;
-            DataInputStream in = new DataInputStream(socket.getInputStream());
+            DataInputStream in = new DataInputStream(new LocalSocketInput(socket.getInputStream()));
             int magic = in.readInt();
             if (magic != AvcProtocol.AERIAL_REQUEST) {
                 new Session().run(socket, in, magic, null);

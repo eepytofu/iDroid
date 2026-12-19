@@ -24,6 +24,9 @@ inline bool is_macos() { return g_platform == 1; }
 void register_file(uint64_t dev, uint64_t ino, const char* guest_path);
 const char* known_path(uint64_t dev, uint64_t ino);
 
+// Return the original host path and file offset for a remapped cache VMA.
+const char* cache_region_path(const char* name, uint64_t lo, uint64_t hi, uint64_t& off);
+
 // Maps every subcache found in the guest directory with the cache (resolved under the
 // root). Fatal on failure.
 // The guest directory of the firmware's shared cache (the OS cryptex's, or the System

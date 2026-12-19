@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -960,5 +961,159 @@ func TestDataCmdSpringBoardPreservesXMLAndRejectsSymlink(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(outside); !bytes.Equal(got, outsideRaw) {
 		t.Fatalf("symlink target was modified by dataCmd")
+	}
+}
+
+func TestSeedManagedGlobalPrefs(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist")
+
+	// Fresh phone/iPad root: seeds both keys.
+	if err := seedManagedGlobalPrefs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs := readDict(t, path)
+	if prefs[deepFramebufferKey] != false || prefs[arkitPlaneMLKey] != false {
+		t.Fatalf("fresh phone prefs = %#v", prefs)
+	}
+
+	// Existing root with XML plist (as written by GuestFiles.shallowFramebuffer) and an extra
+	// key: merges arkitPlaneMLKey while keeping existing keys and user-overridden values.
+	xml := `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CAEnableDeepFramebuffer</key>
+	<true/>
+	<key>CustomKey</key>
+	<string>keep</string>
+</dict>
+</plist>
+`
+	if err := os.WriteFile(path, []byte(xml), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedManagedGlobalPrefs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readDict(t, path)
+	if prefs[deepFramebufferKey] != true || prefs[arkitPlaneMLKey] != false || prefs["CustomKey"] != "keep" {
+		t.Fatalf("merged prefs = %#v", prefs)
+	}
+
+	// Existing explicit override for arkitPlaneMLKey is preserved.
+	if err := writePlist(path, map[string]any{deepFramebufferKey: false, arkitPlaneMLKey: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := seedManagedGlobalPrefs(root, false); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readDict(t, path)
+	if prefs[deepFramebufferKey] != false || prefs[arkitPlaneMLKey] != true {
+		t.Fatalf("override changed: %#v", prefs)
+	}
+
+	// Watch root only seeds CAEnableDeepFramebuffer.
+	watchRoot := t.TempDir()
+	watchPath := filepath.Join(watchRoot, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist")
+	if err := seedManagedGlobalPrefs(watchRoot, true); err != nil {
+		t.Fatal(err)
+	}
+	prefs = readDict(t, watchPath)
+	if prefs[deepFramebufferKey] != false {
+		t.Fatalf("watch %s = %#v, want false", deepFramebufferKey, prefs[deepFramebufferKey])
+	}
+	if _, ok := prefs[arkitPlaneMLKey]; ok {
+		t.Fatalf("watch unexpectedly seeded %s: %#v", arkitPlaneMLKey, prefs)
+	}
+
+	// Damaged or non-dictionary file is left untouched and returns a malformed error.
+	for _, bad := range [][]byte{
+		[]byte("not a plist"),
+		[]byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`),
+	} {
+		if err := os.WriteFile(path, bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := seedManagedGlobalPrefs(root, false); !errors.Is(err, errMalformedManagedGlobalPrefs) {
+			t.Fatalf("invalid plist %q: err = %v, want %v", bad, err, errMalformedManagedGlobalPrefs)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != string(bad) {
+			t.Fatalf("invalid plist %q was modified: %q (%v)", bad, got, err)
+		}
+	}
+
+	// fwprep job refreshes existing iOS roots at boot.
+	jobRoot := t.TempDir()
+	if err := jobCmd([]string{"-root", jobRoot}); err != nil {
+		t.Fatalf("jobCmd: %v", err)
+	}
+	jobPrefs := readDict(t, filepath.Join(jobRoot, "private/var/Managed Preferences/mobile/.GlobalPreferences.plist"))
+	if jobPrefs[deepFramebufferKey] != false || jobPrefs[arkitPlaneMLKey] != false {
+		t.Fatalf("jobCmd managed global prefs = %#v", jobPrefs)
+	}
+}
+
+func TestPrepareDataMalformedManagedGlobalPrefs(t *testing.T) {
+	setupRoot := func(t *testing.T) (string, string) {
+		t.Helper()
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		disks := filepath.Join(base, "disks")
+		if err := os.MkdirAll(disks, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(disks, "disk0s1"), []byte{1}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		sysVer := filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist")
+		if err := os.MkdirAll(filepath.Dir(sysVer), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := writePlist(sysVer, map[string]any{"ProductBuildVersion": "24B156"}); err != nil {
+			t.Fatal(err)
+		}
+		managed := filepath.Join(root, "private/var/Managed Preferences/mobile")
+		if err := os.MkdirAll(managed, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return root, filepath.Join(managed, ".GlobalPreferences.plist")
+	}
+
+	// Malformed or non-dictionary managed preferences must be preserved and must not stop
+	// prepareData from completing the rest of a scripted boot.
+	for _, bad := range [][]byte{
+		[]byte("not a plist"),
+		[]byte(`<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><array/></plist>`),
+	} {
+		root, path := setupRoot(t)
+		if err := os.WriteFile(path, bad, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := prepareData(root, "", false, "no"); err != nil {
+			t.Fatalf("prepareData failed on malformed prefs %q: %v", bad, err)
+		}
+		if got, err := os.ReadFile(path); err != nil || string(got) != string(bad) {
+			t.Fatalf("malformed prefs %q were modified: %q (%v)", bad, got, err)
+		}
+		for _, want := range []string{
+			"private/var/mobile/Library/Preferences/com.apple.migration.plist",
+			"private/var/db/com.apple.xpc.launchd/disabled.plist",
+		} {
+			if _, err := os.Stat(filepath.Join(root, want)); err != nil {
+				t.Fatalf("prepareData did not create %s: %v", want, err)
+			}
+		}
+	}
+
+	// Real filesystem errors on the preferences path must still fail prepareData.
+	root, path := setupRoot(t)
+	if err := os.Mkdir(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := prepareData(root, "", false, "no"); err == nil {
+		t.Fatal("prepareData succeeded when .GlobalPreferences.plist is a directory")
+	} else if errors.Is(err, errMalformedManagedGlobalPrefs) {
+		t.Fatalf("I/O error was misclassified as malformed: %v", err)
 	}
 }

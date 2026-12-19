@@ -108,6 +108,8 @@ void on_exit(int status);
 // so the safe-mode fallback notice can report which tweak to remove in Sileo.
 void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
+// Safe to check while holding a shared lock. Never park a thread with a lock held.
+bool ending();
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
@@ -124,6 +126,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 [[noreturn]] void exec_replace(const char* path, const char* const* argv);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
+trap::Sys wait_id(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a);
 // proc_info(PROC_INFO_CALL_TERMINATE)'s action: send SIGKILL to a guest process (the
 // memorystatus clean-process path) and wake its parent's child-event waiters.
@@ -279,10 +282,55 @@ uint64_t start_abstime_of(int32_t pid);
 struct Cred {
   uint32_t ruid, euid, svuid, rgid, egid, svgid;
   bool sugid = false;  // issetugid(): a set-ID exec or inherited tainted process
+  // The groups setgroups/initgroups gave besides egid (login and loginwindow give the user's,
+  // admin among them), which a file's group is checked against too. Inherited as the rest.
+  uint32_t ngroups = 0;
+  uint32_t groups[16] = {};
+  // Odd while set_groups changes the list (under the process lock): a reader without the lock
+  // (group_list) reads again until it has read the list whole.
+  uint32_t groups_seq = 0;
 };
+// The groups getgroups answers and membership counts, as XNU's credential holds them: egid
+// first, then the groups set that differ from it, each once, 16 (NGROUPS) in all at most.
+// Read without the lock, and whole. Returns how many.
+inline uint32_t group_list(const Cred& cr, uint32_t out[16]) {
+  for (;;) {
+    const uint32_t seq = __atomic_load_n(&cr.groups_seq, __ATOMIC_ACQUIRE);
+    if (seq & 1) continue;
+    uint32_t stored[16];
+    uint32_t n = __atomic_load_n(&cr.ngroups, __ATOMIC_RELAXED);
+    if (n > 16) n = 16;
+    for (uint32_t i = 0; i < n; ++i) stored[i] = __atomic_load_n(&cr.groups[i], __ATOMIC_RELAXED);
+    const uint32_t egid = __atomic_load_n(&cr.egid, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&cr.groups_seq, __ATOMIC_RELAXED) != seq) continue;
+    out[0] = egid;
+    uint32_t k = 1;
+    for (uint32_t i = 0; i < n && k < 16; ++i) {
+      bool seen = false;
+      for (uint32_t j = 0; j < k; ++j) seen |= out[j] == stored[i];
+      if (!seen) out[k++] = stored[i];
+    }
+    return k;
+  }
+}
+// Whether cr is a member of gid: primary (the egid, or the rgid for access()) or one of the
+// groups group_list gives besides the egid.
+inline bool in_group(const Cred& cr, uint32_t gid, uint32_t primary) {
+  if (gid == primary) return true;
+  uint32_t list[16];
+  const uint32_t n = group_list(cr, list);
+  for (uint32_t i = 1; i < n; ++i)
+    if (list[i] == gid) return true;
+  return false;
+}
 // The calling thread's: the process's, unless the thread has assumed another identity
 // (settid, pthread_setugid_np), which then is what it acts as.
 Cred& cred();
+// setgroups/initgroups: root's list replaces the groups, each kept once, under the process
+// lock (as set_ids), so fork and spawn copy the old list or the new one whole, and
+// groups_seq around the change, so group_list reads one or the other. 0 or an errno.
+int set_groups(const uint32_t* gids, uint32_t n);
 // Decide and commit under the process lock; result is the selected credential after commit.
 bool set_ids(bool gid, idroid::cred::Which which, uint32_t a, uint32_t b, Cred* result);
 inline constexpr uint32_t kAuthIdNone = UINT32_MAX - 100;  // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
@@ -370,6 +418,17 @@ trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);
 bool task_role_of_pid(int32_t pid, int32_t* role);
 bool set_task_role_of_pid(int32_t pid, int32_t role);
+struct TaskSuppressionPolicy {
+  int32_t active;
+  int32_t lowpri_cpu;
+  int32_t timer_throttle;
+  int32_t disk_throttle;
+  int32_t throughput_qos;
+  int32_t suppressed_cpu;
+  int32_t background_sockets;
+};
+bool task_suppression_of_pid(int32_t pid, TaskSuppressionPolicy* out);
+bool set_task_suppression_of_pid(int32_t pid, const TaskSuppressionPolicy& policy);
 trap::Sys suspend_resume(int32_t pid, bool suspend);
 // task_suspend/task_resume on a task port (MIG), by task index.
 int task_suspend_resume(int task, bool suspend);

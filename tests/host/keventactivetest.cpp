@@ -34,7 +34,8 @@ void logf(const char*, ...) {}
 static ThreadHost g_test_thread{};
 static ThreadHost* g_cur_thread = nullptr;
 ThreadHost* current_thread() { return g_cur_thread; }
-bool thread_ending() { return false; }
+static thread_local bool ending;
+bool thread_ending() { return ending; }
 
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg) {
   return pthread_create(t, attr, main, arg);
@@ -903,6 +904,23 @@ void test_workq_and_workloop() {
   check_active_invariants(wkq, 0, "wl: removed on delete");
 }
 
+void test_ending_workloop_waiter() {
+  KevHold h;
+  int kq = find_workloop(0x7f00014, true);
+  check(kq >= 0, "exec: allocate workloop");
+  if (kq < 0) return;
+  Kev wait{};
+  wait.ident = 91;
+  wait.filter = EVFILT_WORKLOOP;
+  wait.flags = EV_ADD;
+  wait.fflags = NOTE_WL_SYNC_WAIT;
+  ending = true;
+  int err = apply_workloop(kq, wait);
+  ending = false;
+  check(err == d::EINTR_ && find(kq, wait.ident, wait.filter, 0, false) < 0,
+        "exec: synchronous waiter leaves without a stale knote");
+}
+
 void test_readd_pins_workloop() {
   constexpr uint64_t id = 0x7f00013;
   ipc::mock_set_msgs(91, 0);
@@ -988,6 +1006,7 @@ int main() {
   idroid::kevent::test_large_sparse_and_truncation();
   idroid::kevent::test_flags_and_mutations();
   idroid::kevent::test_workq_and_workloop();
+  idroid::kevent::test_ending_workloop_waiter();
   idroid::kevent::test_readd_pins_workloop();
   idroid::kevent::test_reset_after_fork();
   if (idroid::kevent::g_failures) return 1;

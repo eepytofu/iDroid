@@ -2096,7 +2096,7 @@ int apply_workloop(int kq, const Kev& c) {
     auto mine = [&] { return g_knotes[i].used && g_knotes[i].wait_token == token; };
     if (mine() && !g_knotes[i].wl_woken) {
       ++g_wl_waiters[i];
-      while (mine() && !g_knotes[i].wl_woken) {
+      while (mine() && !g_knotes[i].wl_woken && !thread_ending()) {
         uint32_t seq = g_wl_seq[i].load(std::memory_order_acquire);
         temp_unlock();
         {
@@ -2106,6 +2106,12 @@ int apply_workloop(int kq, const Kev& c) {
         g_lock.lock();
       }
       --g_wl_waiters[i];
+      if (thread_ending()) {
+        // There may be no owner left to wake us during exec. A waker
+        // could already have deleted and recycled the slot.
+        if (mine()) detach_knote(i);
+        return d::EINTR_;
+      }
     }
     if (mine()) g_knotes[i].wl_woken = false;
     return 0;

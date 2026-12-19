@@ -115,6 +115,7 @@ uint64_t first_used_in_range(uint64_t p, uint64_t n) {
   return UINT64_MAX;
 }
 
+// Under the lock; each word stored whole (atomically), for page_free_unlocked.
 void set_range_bits(uint64_t p, uint64_t n, bool v) {
   if (!n) return;
   uint64_t end = p + n;
@@ -125,13 +126,13 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
     if (v) {
       uint64_t added = mask & ~old;
       if (added) {
-        g_bits[idx] = old | mask;
+        __atomic_store_n(&g_bits[idx], old | mask, __ATOMIC_RELAXED);
         delta += static_cast<uint64_t>(__builtin_popcountll(added));
       }
     } else {
       uint64_t removed = mask & old;
       if (removed) {
-        g_bits[idx] = old & ~mask;
+        __atomic_store_n(&g_bits[idx], old & ~mask, __ATOMIC_RELAXED);
         delta += static_cast<uint64_t>(__builtin_popcountll(removed));
       }
     }
@@ -147,7 +148,7 @@ void set_range_bits(uint64_t p, uint64_t n, bool v) {
     for (; w < w_end; ++w) {
       uint64_t old = g_bits[w];
       if (old != fill) {
-        g_bits[w] = fill;
+        __atomic_store_n(&g_bits[w], fill, __ATOMIC_RELAXED);
         delta += static_cast<uint64_t>(__builtin_popcountll(v ? ~old : old));
       }
     }
@@ -264,6 +265,16 @@ bool is_free(uint64_t addr, uint64_t len) {
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
+}
+
+bool page_free_unlocked(uint64_t addr) {
+  if (!in_guest(addr)) return false;
+  uint64_t p = (addr - kGuestLo) / kPage;
+  return (__atomic_load_n(&g_bits[p >> 6], __ATOMIC_RELAXED) & (1ull << (p & 63))) == 0;
+}
+
+bool fault_is_protection(int si_code, uint64_t addr) {
+  return si_code > 0 && in_guest(addr) && !page_free_unlocked(addr);
 }
 
 bool claim_if_free(uint64_t addr, uint64_t len) {

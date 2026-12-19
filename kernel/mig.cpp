@@ -1845,10 +1845,29 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t cnt;
-      uint32_t info[2] = {};
+      uint32_t cnt = 0;
+      uint32_t info[16] = {};
       switch (flavor) {
         case 1: cnt = 1; info[0] = get_default ? 0 : static_cast<uint32_t>(role); break;  // TASK_CATEGORY_POLICY
+        case 3: {  // TASK_SUPPRESSION_POLICY (XNU osfmk/mach/task_policy_private.h, 16 words)
+          cnt = 16;
+          if (!get_default) {
+            proc::TaskSuppressionPolicy sup{};
+            if (!proc::task_suppression_of_pid(rq.kobj_pid, &sup)) {
+              n = r.simple(KERN_INVALID_ARGUMENT);
+              return 0;
+            }
+            // Field offsets match struct task_suppression_policy in task_policy_private.h.
+            info[0] = sup.active ? 1u : 0u;
+            info[1] = sup.lowpri_cpu ? 1u : 0u;
+            info[2] = static_cast<uint32_t>(sup.timer_throttle);
+            info[3] = sup.disk_throttle ? 1u : 0u;
+            info[6] = static_cast<uint32_t>(sup.throughput_qos);
+            info[7] = sup.suppressed_cpu ? 1u : 0u;
+            info[8] = sup.background_sockets ? 1u : 0u;
+          }
+          break;
+        }
         case 8: case 9: cnt = 2; break;  // TASK_BASE_QOS_POLICY, TASK_OVERRIDE_QOS_POLICY
         default: cnt = 0; break;
       }
@@ -1856,20 +1875,22 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         n = r.simple(KERN_INVALID_ARGUMENT);
         return 0;
       }
-      uint32_t reply[4] = {cnt};
+      uint32_t reply[18] = {};
+      reply[0] = cnt;
       memcpy(reply + 1, info, 4 * cnt);
       reply[1 + cnt] = get_default;
       n = r.simple(KERN_SUCCESS, reply, 4 * (cnt + 2));
       return 0;
     }
     case gen::MIG_task_policy_set: {
-      // (flavor, count, policy_info[count]): only the role is kept
+      // (flavor, count, policy_info[count]): role and suppression policy are kept
       uint32_t cnt = rq.data_size >= 8 ? arg<uint32_t>(rq, 4) : 0;
       if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 8 || cnt > 16 || rq.data_size != 8 + 4 * cnt) {
         n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
         return 0;
       }
-      if (arg<uint32_t>(rq, 0) == 1 && cnt >= 1 && kind == Kobj::kTask) {  // TASK_CATEGORY_POLICY
+      const uint32_t flavor = arg<uint32_t>(rq, 0);
+      if (flavor == 1 && cnt >= 1 && kind == Kobj::kTask) {  // TASK_CATEGORY_POLICY
         int32_t role = arg<int32_t>(rq, 8);
         // XNU rejects a task setting its own category outside macOS.
         if ((!identity::mac() && rq.kobj_pid == proc::self_pid()) || role < 1 || role > 7) {
@@ -1878,6 +1899,39 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         }
         if (role == 1 || role == 2 || role == 7)  // FOREGROUND, BACKGROUND, DEFAULT
           proc::set_task_role_of_pid(rq.kobj_pid, role);
+      } else if (flavor == 3) {  // TASK_SUPPRESSION_POLICY
+        // XNU rejects TASK_SUPPRESSION_POLICY outside macOS (embedded) or with a short count.
+        if (!identity::mac() || kind != Kobj::kTask || cnt < 16) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        // LATENCY_QOS_TIER_0..5 and THROUGHPUT_QOS_TIER_0..5 (XNU osfmk/mach/task_policy.h).
+        auto valid_latency_qos = [](int32_t t) {
+          return t == 0 || (static_cast<uint32_t>(t) >= 0x00FF0001u &&
+                            static_cast<uint32_t>(t) <= 0x00FF0006u);
+        };
+        auto valid_throughput_qos = [](int32_t t) {
+          return t == 0 || (static_cast<uint32_t>(t) >= 0x00FE0001u &&
+                            static_cast<uint32_t>(t) <= 0x00FE0006u);
+        };
+        const int32_t timer_throttle = arg<int32_t>(rq, 8 + 2 * 4);
+        const int32_t throughput_qos = arg<int32_t>(rq, 8 + 6 * 4);
+        if (!valid_latency_qos(timer_throttle) || !valid_throughput_qos(throughput_qos)) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        proc::TaskSuppressionPolicy sup{};
+        sup.active = arg<int32_t>(rq, 8 + 0 * 4) ? 1 : 0;
+        sup.lowpri_cpu = arg<int32_t>(rq, 8 + 1 * 4) ? 1 : 0;
+        sup.timer_throttle = timer_throttle;
+        sup.disk_throttle = arg<int32_t>(rq, 8 + 3 * 4) ? 1 : 0;
+        sup.throughput_qos = throughput_qos;
+        sup.suppressed_cpu = arg<int32_t>(rq, 8 + 7 * 4) ? 1 : 0;
+        sup.background_sockets = arg<int32_t>(rq, 8 + 8 * 4) ? 1 : 0;
+        if (!proc::set_task_suppression_of_pid(rq.kobj_pid, sup)) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
       }
       n = r.simple(KERN_SUCCESS);
       return 0;

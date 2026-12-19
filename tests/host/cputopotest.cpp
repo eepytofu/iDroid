@@ -6,12 +6,14 @@
 #include <initializer_list>
 
 #include "../../kernel/cpu_topo.h"
+#include "../../kernel/home_cores.h"
 
 namespace idroid {
 void logf(const char*, ...) {}
 }  // namespace idroid
 
 namespace cpu_topo = idroid::cpu_topo;
+namespace home_cores = idroid::home_cores;
 
 static int failures;
 
@@ -38,6 +40,15 @@ static bool has_exact_cpus(const cpu_set_t& set, std::initializer_list<int> want
 }
 
 int main() {
+  {
+    check(!home_cores::before_clone().owns_lock(), "no placement lock without a watcher");
+    home_cores::Placement state;
+    home_cores::owner = &state;
+    check(!home_cores::needs_watcher(false) && !state.enabled, "exec of a different image disables placement");
+    check(!home_cores::needs_watcher(true) && state.enabled, "reuse the watcher on exec");
+    check(home_cores::before_clone().owns_lock(), "serialize main thread creation with placement");
+    home_cores::owner = nullptr;
+  }
   // 1. parse_cpu_list: spaces, ranges, commas, duplicates, empty/whitespace
   {
     cpu_set_t s;
@@ -177,6 +188,15 @@ int main() {
         make_policy(4608000, "6-7"),
     };
     const cpu_topo::Info het = cpu_topo::classify(8, p26, 2);
+    cpu_set_t fast{}, allowed = het.all_mask;
+    check(home_cores::choose(het, allowed, &fast) && has_exact_cpus(fast, {6, 7}),
+          "Home first frame uses both allowed faster cores");
+    CPU_CLR(6, &allowed);
+    check(!home_cores::choose(het, allowed, &fast), "never pin the Home thread to a single CPU");
+    check(!home_cores::choose(het, het.p_mask, &fast), "no affinity change when already confined");
+    check(!home_cores::remaining(0, UINT32_MAX) && !home_cores::remaining(4, 5) &&
+              !home_cores::remaining(5, 5) && home_cores::remaining(5, UINT32_MAX) == 6,
+          "Home placement deadline handles cancellation, expiration and wrap");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x3) == 2,
           "het 2P+6E realtime returns p_cpus");
     check(cpu_topo::qos_max_parallelism(het, 0, 0x2) == 2,
@@ -198,6 +218,8 @@ int main() {
           "het 2P+6E cluster-shared returns ENOTSUP (-2)");
 
     const cpu_topo::Info hom = cpu_topo::classify(8, nullptr, 0);
+    cpu_set_t target{};
+    check(!home_cores::choose(hom, hom.all_mask, &target), "no Home affinity on a homogeneous CPU");
     check(cpu_topo::qos_max_parallelism(hom, 0, 0x3) == 8 &&
               cpu_topo::qos_max_parallelism(hom, 1, 0x1) == 8 &&
               cpu_topo::qos_max_parallelism(hom, 6, 0x1) == 8 &&

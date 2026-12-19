@@ -34,6 +34,8 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
+// The Vulkan vendor and device IDs parsed from the device info's architecture name, if present.
+bool pci_ids(uint32_t* vendor_id, uint32_t* device_id);
 // A recorded accelerator can be enumerated but cannot execute Metal blits.
 bool has_host();
 // The immutable boot-time liveness descriptor, inherited by guest forks.

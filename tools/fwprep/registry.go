@@ -276,8 +276,10 @@ var deviceFills map[string][]byte
 var deviceAdded map[string][]kv
 
 // Nodes left out: hardware whose absence the system handles (xART: no gigalocker, no SEP
-// object storage).
-var removed = map[string]bool{"xART": true}
+// object storage; ane: no Apple Neural Engine driver — MobileGestalt's
+// HasAppleNeuralEngine reads ane-type from IODeviceTree, so omitting it keeps Measure,
+// CoreML, Espresso, and other frameworks off the ANE path).
+var removed = map[string]bool{"xART": true, "ane": true}
 
 func u32(v uint32) []byte { return binary.LittleEndian.AppendUint32(nil, v) }
 func u64(v uint64) []byte { return binary.LittleEndian.AppendUint64(nil, v) }
@@ -874,18 +876,18 @@ func makeRegistry(devicetree, out string, camera bool) error {
 
 // Bump whenever what buildRegistry makes changes: a root made before is made again at its
 // next boot (refreshRegistry).
-const registryVersion = "14\n"
+const registryVersion = "15\n"
 
 // The same for what buildRegistry makes of a watch's tree alone, so that a change there makes
 // the watches' registries again and leaves the phones' (which keep no tree to make one from
 // where an older fwprep installed them).
-const watchRegistryVersion = "3.2\n"
+const watchRegistryVersion = "3.3\n"
 
 // The same for macOS roots.
-const macRegistryVersion = "mac-5\n"
+const macRegistryVersion = "mac-6\n"
 
 // And of an iPad's tree.
-const padRegistryVersion = "pad-5\n"
+const padRegistryVersion = "pad-6\n"
 
 // stampFor is the version a registry made from this tree is stamped with.
 func stampFor(dt *dtNode) string {
@@ -940,7 +942,7 @@ func refreshRegistry(root, tree string) (bool, error) {
 		return false, fmt.Errorf("registry.bin is missing or invalid (%w) and no device tree is available", regErr)
 	}
 	switch string(stamp) {
-	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n":
+	case "", "1\n", "2\n", "3\n", "4\n", "5\n", "6\n", "7\n", "8\n", "9\n", "10\n", "11\n", "12\n", "13\n", "14\n":
 		return true, migrateRegistry(dir)
 	default:
 		return false, fmt.Errorf("cannot migrate registry version %q without its device tree", stamp)

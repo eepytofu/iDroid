@@ -47,7 +47,7 @@ final class Kernel {
 
     enum State { NO_FIRMWARE, RUNNING, FAILED }
 
-    /** The last boot did not start because the GPU cannot draw for iOS (Gpu.cpuAllowed). */
+    /** The last boot needed a working GPU host. Setup checks the device separately. */
     private static volatile boolean gpuRequired;
 
     static boolean gpuRequired() {
@@ -82,8 +82,12 @@ final class Kernel {
             throw new IOException(c.getString(Installer.busyMessage()));
         // Safe mode draws on the CPU: a way around a GPU setting that went wrong, not a way
         // to run iOS where the GPU cannot draw for it.
-        if (!Gpu.cpuAllowed(c, home(c)) && Gpu.probe(c).cpuRendering())
-            throw new IOException(c.getString(R.string.gpu_required));
+        if (!Gpu.cpuAllowed(c, home(c))) {
+            Gpu.Probe probe = Gpu.probe(c);
+            if (probe.cpuRendering())
+                throw new IOException(c.getString(!Gpu.supportsHost() ? R.string.gpu_required_android
+                        : probe == Gpu.Probe.REFUSED ? R.string.gpu_required : probe.message(Device.PHONE, false)));
+        }
         offline(c);
         return boot(c, true);
     }
@@ -111,7 +115,7 @@ final class Kernel {
                     reattachBoot = ++generation;
                 }
                 WifiLink.start(c);
-                watchReattached(c.getApplicationContext(), reattachBoot);
+                watchReattached(c.getApplicationContext(), new File(home(c), "ikernel.reboot"), reattachBoot);
             }
             return State.RUNNING;
         }
@@ -239,7 +243,7 @@ final class Kernel {
             // exit to report: nothing was started.
             synchronized (boot) { boot.failed = true; }
             gpuRequired = true;
-            Log.e(TAG, "the GPU cannot draw for " + device.system + " (files/gpu-host.log): not started");
+            Log.e(TAG, "GPU host unavailable for " + device.system + " (see " + new File(home, "gpu-host.log") + ")");
             return State.FAILED;
         }
         cmd.addAll(gpu);
@@ -465,6 +469,7 @@ final class Kernel {
      * never takes the old one's last moments for the new one running.
      */
     static synchronized void switchTo(Context c, Device d) {
+        synchronized (bootLock) { ++generation; }  // retire even a watcher without a Process
         BackgroundService.stop();
         WifiLink.stop();
         ExitReport.finish();
@@ -482,7 +487,6 @@ final class Kernel {
     }
 
     static synchronized void offline(Context c) throws IOException {
-        synchronized (bootLock) { ++generation; }
         switchTo(c, Device.PHONE);
         if (panelAnswers(c)) throw new IOException("iOS is still running");
         for (int i = 0; i < 30; ++i) {
@@ -692,59 +696,46 @@ final class Kernel {
             } catch (InterruptedException e) {
                 return;
             }
-            synchronized (Kernel.class) {
-                if (process != p) return;  // an old watcher must not stop a newer boot's listener
-                closeVideo();  // includes an unexpected exit, with no reboot marker
-            }
-            boolean restart;
-            boolean unexpectedExit = false;
-            boolean staleReattachedExit = false;
-            synchronized (bootLock) {
-                if (boot != generation) {  // a later boot or reattach owns the screen
-                    staleReattachedExit = true;
-                    restart = false;
-                } else {
-                    String how = null;
-                    try {
-                        how = new String(java.nio.file.Files.readAllBytes(ended.toPath()),
-                                java.nio.charset.StandardCharsets.US_ASCII).trim();
-                    } catch (IOException e) {
-                        // none: the status says it, or the system ended otherwise
-                    }
-                    ended.delete();
-                    int status = p.exitValue();
-                    if ("restart".equals(how) || (how == null && status == RESTART_STATUS)) restart = true;
-                    else if ("halt".equals(how) || (how == null && status == HALT_STATUS)) restart = false;
-                    else {
-                        unexpectedExit = true;
-                        restart = false;
-                    }
-                    if (!unexpectedExit) {
-                        ++generation;  // this boot's end is no failure
-                        Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
-                    }
-                }
-            }
-            if (staleReattachedExit) {
-                boolean stillCurrentProcess;
-                synchronized (Kernel.class) {
-                    stillCurrentProcess = (process == p);
-                    if (stillCurrentProcess) process = null;
-                }
-                if (stillCurrentProcess) WifiLink.stop();
-                return;
-            }
-            if (unexpectedExit) {
-                report(boot, WifiLink::stop);
-                return;  // killed, crashed, or stopped by the app: the boot watcher's to report
-            }
-            shutdown();
-            EndListener l = onEnd;
-            if (l != null) l.onEnd(restart);
-            else if (restart) boot(c);
+            guestEnded(c, p, ended, boot);
         }, "ikernel-end");
         t.setDaemon(true);
         t.start();
+    }
+
+    // A reattached guest has no Process or exit status. Only an explicit marker
+    // can distinguish Power Off and Restart from losing the panel in that case.
+    enum End { HALT, RESTART, UNKNOWN }
+
+    static End takeEnd(File marker, int status) {
+        String how = BootWait.rebootRequest(marker);
+        if (how != null) {
+            marker.delete();
+            return "halt".equals(how) ? End.HALT : End.RESTART;
+        }
+        if (status == HALT_STATUS) return End.HALT;
+        if (status == RESTART_STATUS) return End.RESTART;
+        return End.UNKNOWN;
+    }
+
+    private static synchronized void guestEnded(Context app, Process child, File marker, int boot) {
+        if (process != child) return;
+        End end;
+        synchronized (bootLock) {
+            if (boot != generation) return;  // the marker may already belong to another guest
+            end = takeEnd(marker, child == null ? -1 : child.exitValue());
+            if (end != End.UNKNOWN || child == null) ++generation;
+        }
+        if (end == End.UNKNOWN) {
+            if (child != null) closeVideo();  // leave unexpected exits to the boot watcher
+            WifiLink.stop();
+            return;
+        }
+        boolean restart = end == End.RESTART;
+        Log.i(TAG, "iOS ended itself: " + (restart ? "restart" : "shut down"));
+        shutdown();
+        EndListener listener = onEnd;
+        if (listener != null) listener.onEnd(restart);
+        else if (restart) boot(app);
     }
 
     private static long procStartTime(int pid) {
@@ -791,9 +782,10 @@ final class Kernel {
         }
     }
 
-    private static void watchReattached(Context app, int boot) {
+    private static void watchReattached(Context app, File marker, int boot) {
         final long[] identity = findInitialIkernelIdentity();
         Thread t = new Thread(() -> {
+            BootWait.PanelLoss loss = new BootWait.PanelLoss();
             while (true) {
                 android.os.SystemClock.sleep(1000);
                 synchronized (bootLock) {
@@ -801,17 +793,11 @@ final class Kernel {
                 }
                 if (identity != null) {
                     if (initialIkernelAlive((int) identity[0], identity[1])) continue;
-                } else if (panelAnswers(app)) {
+                } else if (!loss.ended(panelAnswers(app), android.os.SystemClock.elapsedRealtime(), marker)) {
                     continue;
                 }
-                synchronized (Kernel.class) {
-                    synchronized (bootLock) {
-                        if (boot != generation || process != null) return;
-                        ++generation;
-                    }
-                    WifiLink.stop();
-                    return;
-                }
+                guestEnded(app, null, marker, boot);
+                return;
             }
         }, "ikernel-reattach-watch");
         t.setDaemon(true);

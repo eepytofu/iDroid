@@ -114,6 +114,18 @@ func TestSyncMacEthernetKeepsUserManual(t *testing.T) {
 	}
 }
 
+func TestSyncMacEthernetRejectsPartialRecord(t *testing.T) {
+	v4 := append(append([]byte{}, testV4...), 1)
+	root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, v4)
+	before, _ := os.ReadFile(path)
+	if err := syncMacEthernet(root); err == nil {
+		t.Fatal("partial network-v4 record accepted")
+	}
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Fatal("preferences changed with a partial network-v4 record")
+	}
+}
+
 func TestSyncMacEthernetOffline(t *testing.T) {
 	root, path := macNetFixture(t, map[string]any{"ConfigMethod": "DHCP"}, nil)
 	before, _ := os.ReadFile(path)

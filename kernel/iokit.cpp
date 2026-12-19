@@ -42,6 +42,7 @@
 #include "frame_phase.h"
 #include "gen/island_phones.inc"
 #include "gpu.h"
+#include "home_cores.h"
 #include "hostlink.h"
 #include "iokit_package.h"
 #include "iosurface.h"
@@ -787,6 +788,29 @@ void add_virtual_services() {
     v.b = b;
     return v;
   };
+  auto le4 = [](uint32_t x) {
+    Value v;
+    v.t = Value::kData;
+    const uint8_t b[4] = {static_cast<uint8_t>(x & 0xff), static_cast<uint8_t>((x >> 8) & 0xff),
+                          static_cast<uint8_t>((x >> 16) & 0xff), static_cast<uint8_t>((x >> 24) & 0xff)};
+    v.s.assign(reinterpret_cast<const char*>(b), 4);
+    return v;
+  };
+  uint32_t vendor_id = 0, device_id = 0;
+  int gpu_parent = platform;
+  if (gpu::pci_ids(&vendor_id, &device_id)) {
+    // Dawn (macOS Metal backend) walks up from the accelerator to its parent for vendor-id /
+    // device-id (4-byte little-endian CFData) before falling back to device name matching.
+    Node dev;
+    dev.name = "gpu";
+    dev.cls = "AppleARMIODevice";
+    dev.chain = {"AppleARMIODevice", "IOPlatformDevice", "IOService", "IORegistryEntry", "OSObject"};
+    dev.props.dict = {{"IOClass", str("AppleARMIODevice")},
+                      {"vendor-id", le4(vendor_id)},
+                      {"device-id", le4(device_id)}};
+    publish(std::move(dev));
+    gpu_parent = static_cast<int>(g_nodes.size() - 1);
+  }
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -799,7 +823,12 @@ void add_virtual_services() {
                   {"IOGLESBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESMetalBundleName", str("AppleMetalGLRenderer")},
                   {"IOGLESDefaultUseMetal", flag(true)}};
-  publish(std::move(n));
+  n.id = ++top;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.parent = gpu_parent;
+  g_nodes[gpu_parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -3175,6 +3204,8 @@ void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, fl
   if (finger >= 5 || phase > 3) return;
   auto& f = g_fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
+  if (!finger && phase == 0) home_cores::begin();
+  if (!finger && phase >= 2) home_cores::end();
   f.x = x < 0 ? 0 : x > 1 ? 1 : x;
   f.y = y < 0 ? 0 : y > 1 ? 1 : y;
   f.down = phase < 2;
@@ -5600,6 +5631,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
+          home_cores::end();
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
           // The thread that gives the swaps renders the compositor's frames: the GPU's host
           // puts it under the frame's performance hint (gpu.h), once.
