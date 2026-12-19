@@ -27,6 +27,13 @@ public final class PhoneDisplayTest {
             throw new AssertionError("manual 3x in saver");
         if (!tall.effective(java.util.Arrays.asList("--phone-display", tall.spec())).spec().equals(tall.spec()))
             throw new AssertionError("tall override");
+        // Option-like values and program arguments are not options.
+        if (!tall.effective(java.util.Arrays.asList("--only", "--panel")).spec().equals(tall.spec()))
+            throw new AssertionError("value --panel");
+        if (!tall.effective(java.util.Arrays.asList("--only", "--phone-display", "/bin/example")).spec().equals(tall.spec()))
+            throw new AssertionError("value --phone-display");
+        if (!tall.effective(java.util.Arrays.asList("/bin/example", "--phone-display", "780x1688@2")).spec().equals(tall.spec()))
+            throw new AssertionError("program argument");
         if (!new PhoneDisplay(390, 3, false, 1600, 2400).standard()) throw new AssertionError("tablet fallback");
         if (!new PhoneDisplay(406, 3).spec().equals("1218x2634@3")) throw new AssertionError();
         if (!new PhoneDisplay(406, 2).spec().equals("812x1756@2")) throw new AssertionError();

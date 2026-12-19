@@ -32,6 +32,7 @@
 #include <string_view>
 #include <vector>
 
+#include "bluetooth_audio.h"
 #include "commpage.h"
 #include "darwin.h"
 #include "gen/trap_names.inc"
@@ -55,6 +56,7 @@ namespace idroid::trap {
 bool net_route_fd(int fd);
 bool net_lo_reconnect(int fd);
 bool net_ctl_fd(int fd);
+bool local_dgram(int fd);
 Sys net_ctl_write(int fd, const void* buf, size_t len);
 
 // NetworkLink writes Inet6Address.getHostAddress(), whose zone can be a
@@ -119,6 +121,39 @@ constexpr uint8_t kGuestReuseTracked = 1u << 2;  // reuse bits initialized for t
 constexpr int kInertBits = 65536;
 constexpr uint32_t kNstatCtlId = 2;
 std::atomic<uint64_t> g_inert_ctl[kInertBits / 64];
+// 2-bit classification per fd: 0 = unknown (live probe), 1 = non-local-dgram, 2 = AF_UNIX SOCK_DGRAM.
+constexpr uint64_t kLocalDgramUnknown = 0;
+constexpr uint64_t kLocalDgramOther = 1;
+constexpr uint64_t kLocalDgramUnix = 2;
+std::atomic<uint64_t> g_local_dgram_state[kInertBits / 32];
+
+bool local_dgram_probe(int fd) {
+  int v = 0;
+  socklen_t n = sizeof v;
+  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
+  n = sizeof v;
+  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
+}
+
+void set_local_dgram_state(int fd, uint64_t state) {
+  if (fd < 0 || fd >= kInertBits) return;
+  const unsigned shift = static_cast<unsigned>(fd & 31) * 2;
+  const uint64_t mask = 3ull << shift;
+  const uint64_t val = (state & 3ull) << shift;
+  auto& slot = g_local_dgram_state[fd >> 5];
+  uint64_t cur = slot.load(std::memory_order_relaxed);
+  while (!slot.compare_exchange_weak(cur, (cur & ~mask) | val,
+                                     std::memory_order_release,
+                                     std::memory_order_relaxed)) {}
+}
+
+void set_local_dgram(int fd, bool v) {
+  set_local_dgram_state(fd, v ? kLocalDgramUnix : kLocalDgramOther);
+}
+
+void clear_local_dgram(int fd) {
+  set_local_dgram_state(fd, kLocalDgramUnknown);
+}
 
 struct IcmpProbe {
   uint64_t order = 0;
@@ -155,6 +190,8 @@ struct SocketMeta {
   std::atomic<bool> is_icmp_v4{false};
   std::atomic<bool> is_icmp_v6{false};
   std::atomic<bool> hdrincl{false};
+  // A Darwin AF_MULTIPATH socket, carried by a dual-stack TCP socket (open_socket).
+  std::atomic<bool> multipath{false};
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
   std::atomic<int32_t> buf_size[2]{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
@@ -224,6 +261,11 @@ bool is_icmp_v4_fd(int fd) {
 bool is_icmp_v6_fd(int fd) {
   auto m = socket_meta(fd, false);
   return m && m->is_icmp_v6.load(std::memory_order_acquire);
+}
+
+bool is_multipath_fd(int fd) {
+  auto m = socket_meta(fd, false);
+  return m && m->multipath.load(std::memory_order_acquire);
 }
 
 void icmp_set_hdrincl(int fd, bool on) {
@@ -963,6 +1005,7 @@ Sys open_route_socket(int type) {
     close(fd);
     return Sys::fail(d::err(e));
   }
+  set_local_dgram(fd, true);
   meta_install_fresh(fd, false);
   g_has_routes = true;
   return Sys::ok(fd);
@@ -1440,18 +1483,25 @@ void handle_message(CtlSocket& s, const uint8_t* data, size_t len) {
 }  // namespace ntstat
 }  // namespace
 
+// Fast-path check for known socket descriptors without per-packet getsockopt();
+// unknown descriptors (e.g. fileport::copy(), post-dup, or post-fork) fall back to probing.
+bool local_dgram(int fd) {
+  if (fd < 0) return false;
+  if (fd < kInertBits) {
+    const unsigned shift = static_cast<unsigned>(fd & 31) * 2;
+    const uint64_t state = (g_local_dgram_state[fd >> 5].load(std::memory_order_acquire) >> shift) & 3ull;
+    if (state == kLocalDgramUnix) return true;
+    if (state == kLocalDgramOther) return false;
+  }
+  return local_dgram_probe(fd);
+}
+
 // Local datagram sockets. Darwin puts a datagram straight into its receiver's buffer: where
 // that is full, the send fails at once with ENOBUFS, blocking socket or not (the datagram is
 // dropped); Linux's blocks. launchd logs into the syslog socket it holds for logd before
-// logd runs: on Linux it would wait there for ever. Asked of the socket itself, as a
-// descriptor can be duplicated, passed or replaced in ways a table here would miss.
-bool local_dgram(int fd) {
-  int v = 0;
-  socklen_t n = sizeof v;
-  if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &v, &n) != 0 || v != SOCK_DGRAM) return false;
-  n = sizeof v;
-  return getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &v, &n) == 0 && v == AF_UNIX;
-}
+// logd runs: on Linux it would wait there for ever. Known sockets use the atomic 2-bit
+// classification cache above; unknown or invalidated descriptors fall back to probing the
+// socket itself so duplicated, passed, or inherited descriptors still behave identically.
 
 namespace {
 
@@ -1656,6 +1706,9 @@ int lo_convert(int fd, uint32_t port) {
     struct stat current{};
     bool same = flags >= 0 && !fstat(aliases[i], &current) &&
                 current.st_dev == old.st_dev && current.st_ino == old.st_ino;
+    // Invalidate before replacement so converted aliases (including private kevent
+    // duplicates closed outside net_fd_closed) fall back to live probing cleanly.
+    if (same) clear_local_dgram(aliases[i]);
     if (!same || dup3(s, aliases[i], (flags & FD_CLOEXEC) ? O_CLOEXEC : 0) < 0) {
       if (i) continue;  // an alias closed meanwhile
       int e = same ? errno : EBADF;
@@ -1810,6 +1863,31 @@ struct Address {
     *size = n;
   }
 };
+
+// An IPv4 address as the dual-stack socket of an AF_MULTIPATH one takes it, and back.
+void map_ipv4(Address& a) {
+  sockaddr_in in = reinterpret_cast<const sockaddr_in&>(a.storage);
+  sockaddr_in6 in6{};
+  in6.sin6_family = AF_INET6;
+  in6.sin6_port = in.sin_port;
+  in6.sin6_addr.s6_addr[10] = in6.sin6_addr.s6_addr[11] = 0xff;
+  memcpy(&in6.sin6_addr.s6_addr[12], &in.sin_addr, 4);
+  memcpy(&a.storage, &in6, sizeof in6);
+  a.len = sizeof in6;
+}
+
+void unmap_ipv4(Address& a) {
+  if (a.storage.ss_family != AF_INET6) return;
+  sockaddr_in6 in6 = reinterpret_cast<const sockaddr_in6&>(a.storage);
+  if (!IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr)) return;
+  sockaddr_in in{};
+  in.sin_family = AF_INET;
+  in.sin_port = in6.sin6_port;
+  memcpy(&in.sin_addr, &in6.sin6_addr.s6_addr[12], 4);
+  memset(&a.storage, 0, sizeof a.storage);
+  memcpy(&a.storage, &in, sizeof in);
+  a.len = sizeof in;
+}
 
 // A datagram socket's bind, connect or send to `dst` on a private loopback port (lo_convert):
 // makes the socket one where needed and dst its local name (an AF_UNIX address, lo_routed).
@@ -2075,6 +2153,7 @@ uint32_t control_to_guest(int fd, msghdr& msg, uint8_t* dst, uint32_t room, bool
       memcpy(dst + at + kDarwinCmsgHeader, fds, fit * 4);
       for (size_t i = 0; i < fit; ++i) {
         set_inert_ctl(fds[i], false);
+        set_local_dgram(fds[i], local_dgram_probe(fds[i]));
         meta_install_fresh(fds[i], false);
       }
       at = std::min(room, darwin_cmsg_align(clen) + at);
@@ -2397,6 +2476,7 @@ Sys open_socket(int domain, int type, int protocol) {
       setsockopt(fd, IPPROTO_IP, IP_RECVTTL, &one, sizeof one);
       setsockopt(fd, IPPROTO_IP, IP_RECVERR, &one, sizeof one);
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       if (auto m = meta_install_fresh(fd, true))
         m->is_icmp_v4.store(true, std::memory_order_release);
     }
@@ -2406,6 +2486,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       if (auto m = meta_install_fresh(fd, true))
         m->is_icmp_v6.store(true, std::memory_order_release);
     }
@@ -2418,10 +2499,26 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = socket(domain == 2 ? AF_INET : AF_INET6, type, protocol);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       meta_install_fresh(fd, true);
     }
     if (fd >= 0 && type == SOCK_STREAM) kevent::socket_waiting(fd);
     return host(fd);
+  }
+  // AF_MULTIPATH: MPTCP, which assistantd's Siri server connection insists on (it never falls
+  // back to TCP). One TCP subflow is all the host gives: a dual-stack socket, as the
+  // destination's family is known only at connectx, which maps an IPv4 one into IPv6.
+  if (domain == 39) {
+    if (type != SOCK_STREAM) return Sys::fail(d::err(EPROTOTYPE));
+    if (protocol && protocol != IPPROTO_TCP) return Sys::fail(d::EPROTONOSUPPORT_);
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return host(fd);
+    int off = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+    set_inert_ctl(fd, false);
+    if (auto m = meta_install_fresh(fd, true)) m->multipath.store(true, std::memory_order_release);
+    kevent::socket_waiting(fd);
+    return Sys::ok(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
   if (domain == 1) {
@@ -2431,6 +2528,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = socket(AF_UNIX, type, 0);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, type == SOCK_DGRAM);
       meta_install_fresh(fd, false);
     }
     if (fd >= 0 && type != SOCK_DGRAM) kevent::socket_waiting(fd);
@@ -2443,6 +2541,7 @@ Sys open_socket(int domain, int type, int protocol) {
       int fd = wifi::open_kev_socket();
       if (fd >= 0) {
         set_inert_ctl(fd, false);
+        set_local_dgram(fd, true);
         meta_install_fresh(fd, false);
         return Sys::ok(fd);
       }
@@ -2450,6 +2549,7 @@ Sys open_socket(int domain, int type, int protocol) {
     int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
+      set_local_dgram(fd, false);
       meta_install_fresh(fd, false);
     }
     return host(fd);
@@ -2462,6 +2562,7 @@ Sys open_socket(int domain, int type, int protocol) {
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
+    set_local_dgram(pair[0], true);
     meta_install_fresh(pair[0], false);
     ctl_register(pair[0], keep);
     kevent::socket_waiting(pair[0]);
@@ -2513,6 +2614,7 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
     return Sys::fail(d::err(ECONNABORTED));
   }
   set_inert_ctl(conn, false);
+  set_local_dgram(conn, false);
   meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
@@ -3141,6 +3243,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
       case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
       case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      // The MPTCP options (MPTCP_SERVICE_TYPE 0x213 and up, which Network.framework sets on
+      // assistantd's Siri connection): an AF_MULTIPATH socket's, whose one subflow has no use
+      // for them.
+      case 0x213: case 0x214: case 0x215: case 0x216: case 0x217: case 0x218: case 0x219: case 0x21a:
+        if (!is_multipath_fd(fd)) { known = false; break; }
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -3963,6 +4073,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
+bool net_multipath(int fd) { return is_multipath_fd(fd); }
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -4061,7 +4173,9 @@ uint32_t net_guest_ifindex_to_host(uint32_t gif) { return guest_ifindex_to_host(
 uint32_t net_host_ifindex_to_guest(uint32_t hif) { return host_ifindex_to_guest(hif); }
 
 void net_fd_closed(int fd) {
+  bluetooth::audio::closed(fd);
   set_inert_ctl(fd, false);
+  clear_local_dgram(fd);
   ctl_close(fd);
   meta_close(fd);
   wifi::on_fd_closed(fd);
@@ -4083,6 +4197,7 @@ void net_fd_closed(int fd) {
 }
 
 void necp_duplicated(int from, int to, bool clofork, bool fileport) {
+  clear_local_dgram(to);
   meta_duplicate(from, to);
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
@@ -4109,6 +4224,20 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // XNU necp_open sets FP_CLOFORK and FP_CLOEXEC. A plain duplicate clears
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
+  if (how != NecpReset::Exec) {
+    for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
+  } else {
+    for (size_t w = 0; w < kInertBits / 32; ++w) {
+      uint64_t word = g_local_dgram_state[w].load(std::memory_order_relaxed);
+      if (!word) continue;
+      for (int lane = 0; lane < 32; ++lane) {
+        if (((word >> (lane * 2)) & 3ull) == kLocalDgramUnknown) continue;
+        int fd = static_cast<int>(w * 32 + lane);
+        int fl = fcntl(fd, F_GETFD);
+        if (fl < 0 || (fl & FD_CLOEXEC)) clear_local_dgram(fd);
+      }
+    }
+  }
   if (how == NecpReset::Exec && g_has_meta.load(std::memory_order_acquire)) {
     std::lock_guard<std::mutex> hold(g_meta_lock);
     for (size_t i = 0; i < g_fd_meta.size(); ++i) {
@@ -4323,6 +4452,8 @@ Sys resolve4(const uint64_t* a) {
 }
 
 bool net_call(int n, const uint64_t* a, Sys* out) {
+  if (n >= B___nexus_open && n <= B___channel_set_opt)
+    return bluetooth::audio::call(g_exe_path, n, a, out);
   int fd = a[0];
   switch (n) {
     case B_socket: *out = open_socket(a[0], a[1], a[2]); return true;
@@ -4332,8 +4463,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       int domain = a[0] == 1 ? AF_UNIX : int(a[0]);
       *out = host(socketpair(domain, a[1], a[2], pair));
       if (!out->err) {
+        bool is_udgram = domain == AF_UNIX && (a[1] & 0xf) == SOCK_DGRAM;
         set_inert_ctl(pair[0], false);
         set_inert_ctl(pair[1], false);
+        set_local_dgram(pair[0], is_udgram);
+        set_local_dgram(pair[1], is_udgram);
         meta_install_fresh(pair[0], false);
         meta_install_fresh(pair[1], false);
         memcpy(gp<void>(a[3]), pair, sizeof pair);
@@ -4357,6 +4491,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
+      if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
       if (!e && dst.storage.ss_family == AF_INET &&
@@ -4369,6 +4504,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
+        if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
         if (!e && !done && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
@@ -4456,6 +4592,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       } else {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
+        if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
       *out = host(r);

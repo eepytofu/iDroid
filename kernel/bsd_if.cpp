@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "darwin.h"
+#include "device_id.h"
 #include "path.h"
 #include "network_route.h"
 #include "proc.h"
@@ -203,7 +204,7 @@ void interface_stats(uint8_t* data, bool wide, bool loopback) {
 Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
   const NetIfInfo info = net_if_info();
-  static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+  const uint8_t* en0_mac = device_id::mac_wifi();
   const std::vector<In6Addr> en0_v6 = (af == 0 || af == 30) ? en0_ipv6() : std::vector<In6Addr>{};
 
   std::vector<uint8_t> out;
@@ -294,7 +295,7 @@ Sys net_rt_iflist(int af, int op, int idx_filter, uint64_t oldp, uint64_t oldlen
 
   append_if(1, "lo0", 0x18 /* IFT_LOOP */, 0x8049, 16384, nullptr, 0, true,
             htonl(0x7f000001u), htonl(0xff000000u), false);
-  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, kEn0Mac, 6,
+  append_if(4, "en0", 0x06 /* IFT_ETHER */, en0_flags(info), 1500, en0_mac, 6,
             info.addr != 0, info.addr, info.mask, info.mask != UINT32_MAX);
 
   return read_blob(out.data(), out.size(), oldp, oldlenp);
@@ -441,6 +442,21 @@ Sys interface_list(uint64_t arg) {
 }
 
 bool net_loopback(const sockaddr_storage& addr);
+bool net_multipath(int fd);
+
+// An AF_MULTIPATH socket's dual-stack host socket names an IPv4 peer in IPv6: as IPv4 again.
+static void unmap_ipv4(sockaddr_storage& sa, socklen_t& len) {
+  if (sa.ss_family != AF_INET6) return;
+  sockaddr_in6 in6 = reinterpret_cast<const sockaddr_in6&>(sa);
+  if (!IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr)) return;
+  sockaddr_in in{};
+  in.sin_family = AF_INET;
+  in.sin_port = in6.sin6_port;
+  memcpy(&in.sin_addr, &in6.sin6_addr.s6_addr[12], 4);
+  sa = {};
+  memcpy(&sa, &in, sizeof in);
+  len = sizeof in;
+}
 
 // SIOCGCONNINFO64 (XNU bsd/sys/socket_private.h, so_cinforeq64). Only
 // describe established Internet peers. Linux exposes a pending error through
@@ -466,6 +482,10 @@ Sys connection_info(int fd, uint64_t arg) {
   pollfd pending{fd, 0, 0};
   if (poll(&pending, 1, 0) < 0) return Sys::fail(d::err(errno));
   if (pending.revents & POLLERR) return Sys::fail(d::ENOTSUP_);
+  if (net_multipath(fd)) {
+    unmap_ipv4(src, slen);
+    unmap_ipv4(dst, dlen);
+  }
   req.flags = 0x2 | 0x80;  // CIF_CONNECTED | CIF_PREFERRED
   req.index = net_loopback(dst) ? 1 : 4;
   req.error = 0;

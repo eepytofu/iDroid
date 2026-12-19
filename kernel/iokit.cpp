@@ -28,13 +28,18 @@
 #include <new>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "aks.h"
 #include "acm.h"
 #include "battery.h"
+#include "bluetooth.h"
 #include "commpage.h"
+#include "device_id.h"
+#include "frame_pace.h"
+#include "frame_phase.h"
 #include "gpu.h"
 #include "hostlink.h"
 #include "iokit_package.h"
@@ -61,6 +66,9 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+int g_glass_lead_us = -1;
+bool g_frame_pace = true;
+bool g_adaptive_phase = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -122,22 +130,15 @@ struct Value {
 
   const Value* get(const char* key) const;
 
-  // IOKit's serializer marks a floating-point CFNumber by its size, 63 bits for a double and
-  // 31 for a float, and sends its bits as they are (Flutter gives an IOSurface's width and
-  // height as doubles).
+  // IOKit tags a double with 63 and a float with 31. Both carry a double payload.
   bool is_float() const { return bits == 63 || bits == 31; }
 
   // The number's value as a double.
   double real() const {
-    if (bits == 63) {
+    if (is_float()) {
       double d;
       memcpy(&d, &num, 8);
       return d;
-    }
-    if (bits == 31) {
-      float f;
-      memcpy(&f, &num, 4);
-      return f;
     }
     return static_cast<double>(static_cast<int64_t>(num));
   }
@@ -748,14 +749,36 @@ void add_virtual_services() {
     publish(std::move(disk));
   }
 
-  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
-  if (!gpu::present()) return;
   auto str = [](const char* s) {
     Value v;
     v.t = Value::kString;
     v.s = s;
     return v;
   };
+  if (bluetooth::socket_path) {
+    // iPhone14,7 / 24B156 service matches and HWIdentifiers reported in
+    // tiann/iDroid#1684. The firmware selects its own radio image.
+    auto service = [&](const char* cls, const char* base = nullptr) -> Node& {
+      Node n;
+      n.name = n.cls = cls;
+      n.chain = {cls, "IOService", "IORegistryEntry", "OSObject"};
+      if (base) n.chain.insert(n.chain.begin() + 1, base);
+      n.props.dict.emplace_back("IOClass", str(cls));
+      publish(std::move(n));
+      return g_nodes.back();
+    };
+    Value chip, ids;
+    chip.t = Value::kNumber;
+    chip.num = 0x4387;
+    ids.t = Value::kDict;
+    ids.dict = {{"C", chip}, {"s", str("C2")}, {"P", str("Koa")}, {"V", str("USI")}};
+    service("AppleOLYHAL").props.dict.emplace_back("HWIdentifiers", std::move(ids));
+    service("AppleBluetoothModule");
+    service("AppleConvergedIPCOLYBTControl", "AppleConvergedIPCControl");
+  }
+
+  // Metal looks up the guest driver bundle on an IOAcceleratorES service.
+  if (!gpu::present()) return;
   auto flag = [](bool b) {
     Value v;
     v.t = Value::kBool;
@@ -856,7 +879,7 @@ void add_network_stack() {
         dt.props.dict = {{"name", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
                          {"compatible", bytes(reinterpret_cast<const uint8_t*>("wlan"), 5)},
                          {"device_type", bytes(reinterpret_cast<const uint8_t*>("network"), 8)},
-                         {"mac-address-wifi0", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+                         {"mac-address-wifi0", bytes(device_id::mac_wifi(), 6)}};
         dt.parent = g_dt_root;
         g_nodes[g_dt_root].children.push_back(static_cast<int>(g_nodes.size()));
         g_nodes.push_back(std::move(dt));
@@ -887,7 +910,7 @@ void add_network_stack() {
       ctl.props.t = Value::kDict;
       ctl.props.dict = {{"IOClass", str("IO80211Controller")},
                         {"IOProviderClass", str("AppleARMIODevice")},
-                        {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)},
+                        {"IOMACAddress", bytes(device_id::mac_wifi(), 6)},
                         {"IOBuiltin", flag(true)}};
       ctl.parent = bus_idx;
       g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -912,7 +935,7 @@ void add_network_stack() {
                           {"IOBuiltin", flag(true)},
                           {"IOPrimaryInterface", flag(true)},
                           {"IO80211InterfaceRole", str("Infrastructure")},
-                          {"IOMACAddress", bytes(wifi::kEn0Mac, sizeof wifi::kEn0Mac)}};
+                          {"IOMACAddress", bytes(device_id::mac_wifi(), 6)}};
       iface.parent = ctl_idx;
       g_nodes[ctl_idx].children.push_back(if_idx);
       g_nodes.push_back(std::move(iface));
@@ -922,7 +945,7 @@ void add_network_stack() {
     // IOService parents: interface (IOEthernetInterface "en0") -> controller
     // (IOEthernetController) -> bus. Keep the bus named "ethernet" rather than "wlan"
     // so launchd does not spawn wifid (which hangs clients when no Wi-Fi hardware exists).
-    static constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
+    const uint8_t* en0_mac = device_id::mac_wifi();
     int bus_idx = static_cast<int>(g_nodes.size());
     Node bus;
     bus.name = "idroid-net";
@@ -945,7 +968,7 @@ void add_network_stack() {
     ctl.props.t = Value::kDict;
     ctl.props.dict = {{"IOClass", str("IOEthernetController")},
                       {"IOProviderClass", str("IOService")},
-                      {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)},
+                      {"IOMACAddress", bytes(en0_mac, 6)},
                       {"IOBuiltin", flag(true)}};
     ctl.parent = bus_idx;
     g_nodes[bus_idx].children.push_back(ctl_idx);
@@ -967,7 +990,7 @@ void add_network_stack() {
                         {"IOInterfaceType", num(6)},
                         {"IOBuiltin", flag(true)},
                         {"IOPrimaryInterface", flag(true)},
-                        {"IOMACAddress", bytes(kEn0Mac, sizeof kEn0Mac)}};
+                        {"IOMACAddress", bytes(en0_mac, 6)}};
     iface.parent = ctl_idx;
     g_nodes[ctl_idx].children.push_back(if_idx);
     g_nodes.push_back(std::move(iface));
@@ -1133,6 +1156,18 @@ void sync_display_timing() {
       tval.b = true;
       set_prop(n.props, "IOMFBRGBMultiPlaneSupportKey", tval);
       set_prop(n.props, "IOMFBRGBSupportsCursorOnSCLregionKey", tval);
+      // WindowServer's display source limits (update_display_limits, reading
+      // IOMFBMaxSrcPixels): without this dictionary it caps scaled source surfaces at
+      // 1920x1200, so display overrides could not add modes larger than that. The flat
+      // budget is a 5120x4096 source raster, matching a Mac's IOMobileFramebufferShim.
+      Value src;
+      src.t = Value::kDict;
+      set_prop(src, "MaxSrcBufferWidth", make_num(16384, 32));
+      set_prop(src, "MaxSrcBufferHeight", make_num(16384, 32));
+      set_prop(src, "MaxSrcRectWidth", make_num(5120, 32));
+      set_prop(src, "MaxSrcRectTotal", make_num(5120ull * 4096, 32));
+      set_prop(src, "IOMFBMaxCompressedSizeInBytes", make_num(0, 32));
+      set_prop(n.props, "IOMFBMaxSrcPixels", std::move(src));
     }
   }
 }
@@ -1208,7 +1243,13 @@ void configure_platform() {
     if (g_default_serial.empty()) g_default_serial = "F2LXJ0NN0D27";
   }
 
-  const std::string serial = g_serial_override[0] ? std::string(g_serial_override) : g_default_serial;
+  const bool is_mac = identity::mac();
+  const bool is_pad = strncmp(identity::get().machine, "iPad", 4) == 0;
+  const bool apply_identity = device_id::active() || device_id::read_failed();
+  const std::string serial = g_serial_override[0]
+                                 ? std::string(g_serial_override)
+                                 : (apply_identity ? std::string(device_id::serial(is_mac, is_pad))
+                                                   : g_default_serial);
   Value serial_str;
   serial_str.t = Value::kString;
   serial_str.s = serial;
@@ -1216,6 +1257,34 @@ void configure_platform() {
   serial_data.t = Value::kData;
   serial_data.s = serial;
   serial_data.s.push_back('\0');
+
+  Value uuid_str;
+  Value mlb_data;
+  Value ecid_data;
+  Value mac_wifi_data;
+  Value mac_bt_data;
+  Value mac_eth_data;
+  if (apply_identity) {
+    uuid_str.t = Value::kString;
+    uuid_str.s = device_id::uuid_str(is_mac);
+
+    mlb_data.t = Value::kData;
+    mlb_data.s = device_id::mlb();
+    mlb_data.s.push_back('\0');
+
+    uint64_t ecid_le = device_id::ecid();
+    uint8_t ecid_bytes[8];
+    for (int i = 0; i < 8; ++i) ecid_bytes[i] = static_cast<uint8_t>((ecid_le >> (i * 8)) & 0xFFu);
+    ecid_data.t = Value::kData;
+    ecid_data.s.assign(reinterpret_cast<const char*>(ecid_bytes), sizeof ecid_bytes);
+
+    mac_wifi_data.t = Value::kData;
+    mac_wifi_data.s.assign(reinterpret_cast<const char*>(device_id::mac_wifi()), 6);
+    mac_bt_data.t = Value::kData;
+    mac_bt_data.s.assign(reinterpret_cast<const char*>(device_id::mac_bt()), 6);
+    mac_eth_data.t = Value::kData;
+    mac_eth_data.s.assign(reinterpret_cast<const char*>(device_id::mac_eth()), 6);
+  }
 
   if (platform >= 0) {
     if (g_nodes[platform].cls == "AppleARMPE") {
@@ -1228,6 +1297,7 @@ void configure_platform() {
     }
     set_prop(g_nodes[platform].props, "IOPlatformSerialNumber", serial_str);
     set_prop(g_nodes[platform].props, "serial-number", serial_data);
+    if (apply_identity) set_prop(g_nodes[platform].props, "IOPlatformUUID", uuid_str);
   }
 
   if (g_dt_root >= 0) {
@@ -1237,11 +1307,33 @@ void configure_platform() {
     dt.planes |= 1;  // present in both IOService and IODeviceTree planes, as in XNU
     set_prop(dt.props, "IOPlatformSerialNumber", serial_str);
     set_prop(dt.props, "serial-number", serial_data);
+    if (apply_identity) {
+      set_prop(dt.props, "IOPlatformUUID", uuid_str);
+      set_prop(dt.props, "mlb-serial-number", mlb_data);
+    }
     if (platform >= 0) {
       for (const char* k : {"IOPlatformUUID", "model", "compatible"}) {
         if (!dt.props.get(k)) {
           if (const Value* v = g_nodes[platform].props.get(k)) set_prop(dt.props, k, *v);
         }
+      }
+    }
+  }
+
+  if (apply_identity) {
+    for (Node& n : g_nodes) {
+      if (!(n.planes & 2)) continue;
+      if (n.props.get("serial-number")) set_prop(n.props, "serial-number", serial_data);
+      if (n.props.get("mlb-serial-number")) set_prop(n.props, "mlb-serial-number", mlb_data);
+      if (n.props.get("unique-chip-id") || n.name == "chosen") set_prop(n.props, "unique-chip-id", ecid_data);
+      if (n.props.get("mac-address-wifi0")) set_prop(n.props, "mac-address-wifi0", mac_wifi_data);
+      if (n.props.get("mac-address-bluetooth0")) set_prop(n.props, "mac-address-bluetooth0", mac_bt_data);
+      if (n.props.get("mac-address-ethernet0")) set_prop(n.props, "mac-address-ethernet0", mac_eth_data);
+      if (n.props.get("local-mac-address")) {
+        const Value* mac = &mac_wifi_data;
+        if (n.name.find("bluetooth") != std::string::npos || n.name == "bt") mac = &mac_bt_data;
+        else if (n.name.find("ethernet") != std::string::npos) mac = &mac_eth_data;
+        set_prop(n.props, "local-mac-address", *mac);
       }
     }
   }
@@ -1907,6 +1999,45 @@ void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
   out.ool_len = static_cast<uint32_t>(g_ool.size());
 }
 
+// IOSharedDataQueue::enqueue, as IODataQueueClient reads the queue: the mapping is an
+// IODataQueueMemory (u32 queueSize, u32 head, u32 tail, then the entries: u32 size, data; after
+// the queue an IODataQueueAppendix the client ignores), `capacity` its queueSize. The reader is
+// only told when the queue goes from empty to not: an empty message to `port`, its receive
+// right by name. False where the entry does not fit: it is lost.
+bool data_queue_put(uint32_t* queue, uint32_t capacity, uint32_t port, const void* data, uint32_t size) {
+  uint32_t head = __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE);
+  uint32_t tail = __atomic_load_n(&queue[2], __ATOMIC_ACQUIRE);
+  uint8_t* entries = reinterpret_cast<uint8_t*>(queue + 3);
+  uint32_t entry = size + 4, new_tail;
+  if (tail >= head) {
+    if (tail + entry <= capacity) {
+      memcpy(entries + tail, &size, 4);
+      memcpy(entries + tail + 4, data, size);
+      new_tail = tail + entry;
+    } else if (head > entry) {  // wraps: the size at the old tail tells the reader so
+      memcpy(entries, &size, 4);
+      if (capacity - tail >= 4) memcpy(entries + tail, &size, 4);
+      memcpy(entries + 4, data, size);
+      new_tail = entry;
+    } else {
+      return false;  // full
+    }
+  } else if (head - tail > entry) {
+    memcpy(entries + tail, &size, 4);
+    memcpy(entries + tail + 4, data, size);
+    new_tail = tail + entry;
+  } else {
+    return false;
+  }
+  __atomic_store_n(&queue[2], new_tail, __ATOMIC_RELEASE);
+  if (tail == __atomic_load_n(&queue[1], __ATOMIC_ACQUIRE)) {
+    // Data available: an empty message to the notification port.
+    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, port, 0, 0, 0};
+    ipc::kernel_send(port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
+  }
+  return true;
+}
+
 // The display. A swap makes a surface the front buffer: the framebuffer holds it (it
 // stays mapped) until another takes its place, and the panel link reads it when it has
 // something to send, as a panel scans out the buffer it is given: not once per swap
@@ -1948,6 +2079,260 @@ void front_unlock() {
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
 
+uint64_t frames_now_ns() {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+}
+uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
+
+// ---- the display's frame info ------------------------------------------------------------------
+//
+// What a phone's framebuffer driver tells the compositor of each swap once its picture is on the
+// glass, and what QuartzCore's render server keeps its beat by. The server's display timer runs
+// on the device's clock; each report's presentation time sets the timer's phase and trims its
+// period (the display's timing reference: a beat, its time, the interval), and the server's
+// clients' display links follow the same reference. So the whole of iOS draws in step with the
+// panel's refresh. With no report the timer runs free, from mach time 0: at whatever phase to
+// the panel that happens to be, drifting across it, and a frame is then now a refresh early and
+// now one late.
+//
+// The interface is IOMobileFramebuffer.framework's (IOMobileFramebufferSupportedFrameInfo,
+// IOMobileFramebufferChangeFrameInfo, IOMobileFramebufferFrameInfo, and
+// IOMobileFramebufferGetRunLoopSource for notification 3), as this firmware's framework asks
+// the driver for it (measured, like the swap's state: the selectors, their arguments and the
+// records the framework reads):
+//   selector 74 (index) -> (count, queued) and a name: the values the driver can tell, a name of
+//                up to 64 bytes for each index under count; queued 1 where its reports come by
+//                a data queue
+//   selector 73 (3, mask): the values the client wants, a bit an index
+//   selector 72 (callback, refcon, type, 0): notification `type` on, or off (no callback)
+//   notification port 3 and memory 3: the queue's port and its IODataQueueMemory
+// A report is one entry of the queue, 64-bit words: the mask of the values it carries, the
+// swap's id, then the values in their bits' order. Its times are mach continuous times, which
+// the framework or QuartzCore makes absolute ones; here the two are one (kernel/commpage.cpp).
+//
+// QuartzCore keeps a record of each swap it gives until a report names that swap or a later
+// one, so every swap shown is reported. The time is the screen's own where the GPU's host
+// shows the swap and the app that takes its pictures says when each was on the glass
+// (kernel/gpu_link.h's kShown, kernel/display_link.h). Any other swap (one the panel link
+// carries, or one whose time the app never said) is reported at the last beat of the clock
+// the reports before it kept, which leaves the timer where it runs: in step with the screen
+// as far as that was told, and from mach time 0, as with no report at all, where it never was.
+//
+// The screen's time told is when its compositor took the picture, not when the panel lit it.
+// Android's SurfaceFlinger takes a frame a fixed lead before the refresh that shows it (some
+// 10 ms), so that is the deadline iOS's frames have to meet, as a phone's meet the panel's
+// refresh itself; the timer then beats just past one such deadline, and a frame has a whole
+// refresh until the next. The lead comes with each frame as it was for that frame, wobbling
+// with the compositor's own wake, while the panel's times are exact: the lead taken off them
+// is the median of the last frames', kept still until that has moved by a sixteenth of a
+// refresh.
+constexpr uint32_t kFrameInfoType = 3;
+constexpr uint32_t kFrameInfoQueueBytes = 0x4000;
+constexpr uint32_t kFrameInfoQueueSize = kFrameInfoQueueBytes - 12 - 28;  // as kHidQueueSize
+constexpr const char* kFrameInfoNames[] = {"Presentation_time", "Requested_presentation"};
+constexpr uint32_t kFrameInfoCount = sizeof kFrameInfoNames / sizeof kFrameInfoNames[0];
+constexpr uint32_t kFramePresentation = 1u << 0, kFrameRequested = 1u << 1;
+
+struct FrameInfo {
+  FramePhase phase;
+  FramePace pace;
+  std::mutex lock;  // all of it
+  uint32_t* queue = nullptr;  // mapped in the guest
+  uint32_t notify_port = 0;   // the client's receive right, by name
+  uint32_t mask = 0;          // the values the client wants
+  bool on = false;            // the notification is
+  bool carried = false;       // a thread of this process carries the host's reports
+  bool untold = false;        // the host has none to carry: the swaps it shows are told of here
+  // The presentation time each of the last swaps asked for, to tell it back.
+  struct Asked {
+    uint32_t swap;
+    uint64_t requested;
+  } asked[64] = {};
+  uint32_t asked_next = 0;
+  static constexpr uint32_t kLeads = 15;
+  uint64_t leads[kLeads] = {};  // the last frames' leads, a ring
+  uint32_t lead_count = 0;
+  uint64_t lead_ns = 0;  // the one taken off the panel's times
+  uint64_t told = 0;     // the last presentation time told: they do not go back
+  uint64_t glass_ns = 0;  // when the last swap told of was on the glass, CLOCK_MONOTONIC: a refresh
+};
+FrameInfo g_frame_info;
+
+// Whether the display can tell when a swap was on the glass: where the GPU's host shows them.
+bool frame_info_told() { return gpu::has_host() && !gpu::kept_from_here(); }
+
+// Whether the host tells nothing of the swaps it shows (carry_frame_info).
+bool frame_info_untold() {
+  std::lock_guard<std::mutex> hold(g_frame_info.lock);
+  return g_frame_info.untold;
+}
+
+// A swap was given: what it asked for is told back with its report.
+void frame_info_asked(uint32_t swap, uint64_t requested) {
+  FrameInfo& f = g_frame_info;
+  std::lock_guard<std::mutex> hold(f.lock);
+  if (!f.on) return;
+  f.asked[f.asked_next++ % (sizeof f.asked / sizeof f.asked[0])] = {swap, requested};
+}
+
+// CLOCK_MONOTONIC nanoseconds as the guest's mach time: both run on the host's counter, and
+// are read together here, so only the time between `ns` and now is scaled.
+uint64_t mach_time_of(uint64_t ns) {
+  const uint64_t now_ns = frames_now_ns();
+  const uint64_t now = commpage::absolute_time();
+  const uint64_t apart = now_ns > ns ? now_ns - ns : ns - now_ns;
+  const uint64_t ticks = apart * commpage::kTimebaseDenom / commpage::kTimebaseNumer;
+  return now_ns > ns ? (now > ticks ? now - ticks : 0) : now + ticks;
+}
+
+// The guest's mach time `mach` as CLOCK_MONOTONIC nanoseconds: mach_time_of's inverse.
+uint64_t ns_of_mach_time(uint64_t mach) {
+  const uint64_t now_ns = frames_now_ns();
+  const uint64_t now = commpage::absolute_time();
+  const uint64_t apart = now > mach ? now - mach : mach - now;
+  const uint64_t ns = apart * commpage::kTimebaseNumer / commpage::kTimebaseDenom;
+  return now > mach ? (now_ns > ns ? now_ns - ns : 0) : now_ns + ns;
+}
+
+// When on the glass a swap asks to be that names the presentation time `requested` (a mach
+// time), CLOCK_MONOTONIC nanoseconds: the refresh of the screen's that the compositor's beat
+// drew it for. The beat runs by the times told (frame_info_tell), each the screen's refresh less
+// a lead, so the time asked for is a beat of it, and that lead after it the screen's refresh:
+// the nearest one, by the last refresh told and the screen's period, where one was told within
+// the last half second (the timer's own beat is a little off the times it was told, by some
+// 2 ms at 60 Hz, and a refresh told longer ago says too little of where the screen's are now).
+// `*lead_ns`: how long before a refresh the screen's compositor takes its pictures, as
+// measured. 0 where nothing tells the swaps' times, or none was told yet.
+uint64_t frame_info_asked_glass(uint64_t requested, uint64_t period_ns, uint64_t* lead_ns) {
+  FrameInfo& f = g_frame_info;
+  std::lock_guard<std::mutex> hold(f.lock);
+  if (!f.on || !requested || !period_ns || !f.lead_ns || !f.glass_ns) return 0;
+  const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
+  uint64_t asked = ns_of_mach_time(requested) + lead;
+  const uint64_t now_ns = frames_now_ns();
+  if (now_ns < f.glass_ns + 500000000ull && asked + period_ns / 2 > f.glass_ns) {
+    const uint64_t refreshes = (asked + period_ns / 2 - f.glass_ns) / period_ns;
+    asked = f.glass_ns + refreshes * period_ns;
+  }
+  *lead_ns = f.lead_ns;
+  return asked;
+}
+
+// The report of swap `swap`: on the glass at `glass_ns` (CLOCK_MONOTONIC), which the screen's
+// compositor took `lead_ns` before (0: not known); a `glass_ns` of 0 is a swap whose time
+// nothing tells.
+void frame_info_tell(uint32_t swap, uint64_t glass_ns, uint64_t lead_ns, uint64_t budget = 0,
+                     uint64_t delivery = 0) {
+  FrameInfo& f = g_frame_info;
+  std::lock_guard<std::mutex> hold(f.lock);
+  if (!f.on || !f.queue || !f.notify_port || !f.mask) return;
+  const uint64_t hz = hostlink::g_refresh_hz > 0 ? static_cast<uint64_t>(hostlink::g_refresh_hz) : 60;
+  const uint64_t now = commpage::absolute_time();
+  uint64_t when;
+  if (glass_ns) {
+    f.glass_ns = glass_ns;
+    if (lead_ns && lead_ns < 100000000ull) {
+      f.leads[f.lead_count++ % FrameInfo::kLeads] = lead_ns;
+      uint64_t sorted[FrameInfo::kLeads];
+      const uint32_t n = std::min(f.lead_count, FrameInfo::kLeads);
+      std::copy(f.leads, f.leads + n, sorted);
+      std::nth_element(sorted, sorted + n / 2, sorted + n);
+      const uint64_t median = sorted[n / 2];
+      const uint64_t moved = median > f.lead_ns ? median - f.lead_ns : f.lead_ns - median;
+      if (f.lead_count <= FrameInfo::kLeads || moved > 1000000000ull / hz / 16) f.lead_ns = median;
+    }
+    if (g_frame_pace) {
+      const uint64_t period = 1000000000ull / hz;
+      const uint64_t interval = budget >> 32;
+      const int32_t slack = static_cast<int32_t>(budget);
+      const bool valid = interval && interval + period / 20 >= period && interval <= period + period / 20;
+      f.pace.shown(swap, glass_ns, delivery >> 32, static_cast<uint32_t>(delivery), valid, slack);
+      if (g_adaptive_phase && g_glass_lead_us < 0)
+        f.phase.observe(glass_ns, period, f.lead_ns, slack, valid);
+      if (log_on(Log::kFrames))
+        logf("frame phase: swap %u slack %d us period %llu us valid %d transit %u us", swap, slack / 1000,
+             (unsigned long long)interval / 1000, valid, static_cast<uint32_t>(delivery) / 1000);
+    }
+    const uint64_t lead = g_glass_lead_us >= 0 ? static_cast<uint64_t>(g_glass_lead_us) * 1000 : f.phase.lead(f.lead_ns);
+    when = mach_time_of(glass_ns > lead ? glass_ns - lead : glass_ns);
+    // QuartzCore drops a time yet to come.
+    if (when > now) when = now;
+  } else {
+    // The last beat of the clock the reports so far have kept: of the screen's, as far as it
+    // was told, and of one from mach time 0 where none was.
+    const uint64_t interval = commpage::kFrequency / hz;
+    when = f.told + (now > f.told ? now - f.told : 0) / interval * interval;
+  }
+  if (when < f.told) when = f.told;
+  f.told = when;
+  uint64_t requested = 0;
+  for (const FrameInfo::Asked& a : f.asked)
+    if (a.swap == swap) requested = a.requested;
+  uint64_t words[2 + kFrameInfoCount] = {0, swap};
+  uint32_t n = 2;
+  if (f.mask & kFramePresentation) words[0] |= kFramePresentation, words[n++] = when;
+  if ((f.mask & kFrameRequested) && requested) words[0] |= kFrameRequested, words[n++] = requested;
+  if (log_on(Log::kFrames))
+    logf("frame info: swap %u on the glass %lld us ago (lead %llu us, measured %llu), asked for %lld us after",
+         swap, (long long)(now - when) * 1000000 / (long long)commpage::kFrequency,
+         (unsigned long long)(!glass_ns ? 0 : g_glass_lead_us >= 0 ? g_glass_lead_us : f.phase.lead(f.lead_ns) / 1000),
+         (unsigned long long)lead_ns / 1000,
+         requested ? ((long long)requested - (long long)when) * 1000000 / (long long)commpage::kFrequency : 0);
+  data_queue_put(f.queue, kFrameInfoQueueSize, f.notify_port, words, n * 8);
+}
+
+// The swaps the host's screen has shown, each to its report, for as long as the process lives.
+void* carry_frame_info(void*) {
+  int link = -1;
+  unsigned feedback = g_frame_pace ? gpulink::kTransit : 0;
+  if (g_frame_pace && g_adaptive_phase && g_glass_lead_us < 0) feedback |= gpulink::kTimeline;
+  for (;;) {
+    gpu::Shown shown[gpulink::kShownMax];
+    const int n = gpu::shown(&link, shown, gpulink::kShownMax, 1000, feedback);
+    if (n < 0) {
+      if (link >= 0) close(link);
+      link = -1;
+      // A host with no display of its own shows no swap, ever: they all go the panel link's
+      // way, and are reported there. So are the swaps a host from before kShown shows, which
+      // it tells nothing of. One that is gone may come back.
+      if (n == -2) {
+        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        g_frame_info.untold = true;
+        return nullptr;
+      }
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+      continue;
+    }
+    for (int i = 0; i < n; ++i) {
+      const auto& s = shown[i];
+      frame_info_tell(s.swap, s.glass_ns, s.lead_ns, s.budget, s.delivery);
+    }
+  }
+  return nullptr;
+}
+
+// The notification goes on or off. On, a thread of this process starts to carry the host's
+// reports, once.
+void frame_info_enable(bool on) {
+  FrameInfo& f = g_frame_info;
+  std::lock_guard<std::mutex> hold(f.lock);
+  if (!on) {
+    f.phase = {};
+    f.pace = {};
+  }
+  f.on = on;
+  if (!on || f.carried || !frame_info_told()) return;
+  pthread_t thread;
+  if (create_host_thread(&thread, nullptr, carry_frame_info, nullptr) != 0) {
+    logf("ikernel: no thread for the display's frame info (errno %d)", errno);
+    return;
+  }
+  pthread_detach(thread);
+  f.carried = true;
+}
+
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work
 // on the layer's surface gives the first its value once the picture is in it, and the
 // display gives the second its value once the surface is off the glass, which is what the
@@ -1978,6 +2363,7 @@ struct Swap {
   std::vector<SwapLayer> layers;  // bottom first
   std::vector<SwapEvent> waits, signals;
   uint64_t queued_ns = 0;  // when SwapEnd gave it, CLOCK_MONOTONIC: the host times the frame from it
+  uint64_t requested = 0;  // the presentation time it asks for, a mach continuous time (0: none)
   bool blank = false;      // no swap: the panel is turned off, and shows no surface
   bool held = false;       // extra queue reference if no layer holds the eventless swap's surface
 };
@@ -2028,8 +2414,10 @@ void wait_failed(uint32_t id, const SwapEvent& e) {
 
 // A null swap is the CPU-only path (synchronous or composed). Return true when
 // the host copied the picture, with any signals it already posted removed from
-// the swap.
-bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false) {
+// the swap. `not_before_ns`: the time the screen is not to show the picture
+// before (0: none; kernel/frame_pace.h).
+bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool combine = false,
+             uint64_t not_before_ns = 0) {
   using Result = gpulink::SwapResult;
   const bool changed = surface_id != g_front.id;
   hostlink::Picture picture{};
@@ -2039,7 +2427,8 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   if (swap && valid && combine && swap->waits.size() == 1 && swap->signals.size() == 1) {
     const auto& w = swap->waits.front();
     const auto& s = swap->signals.front();
-    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value);
+    result = gpu::swap_surface(surface_id, swap->queued_ns, period_ns, w.name, w.value, kSwapWaitMs, s.name, s.value,
+                               swap_id, not_before_ns);
     if (result == Result::Unconfirmed) {
       // The source may be writable again, even if it has the same id as the
       // previous front. Retire both holds without publishing or scanning it.
@@ -2089,12 +2478,15 @@ bool present(uint32_t swap_id, uint32_t surface_id, Swap* swap = nullptr, bool c
   bool copied = result == Result::Copied || result == Result::Released;
   bool on_host = copied || result == Result::Held;
   if (swap && (result == Result::Separate || result == Result::WaitFailed))
-    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns);
+    on_host = gpu::present_surface(surface_id, &copied, swap->queued_ns, period_ns, swap_id, not_before_ns);
   // A picture the panel link carries (one the CPU made: the host holds no texture of it) is
   // shown only where the host's display lets go of the GPU picture it showed before.
   if (!swap && g_front_on_host.load()) gpu::present_surface(0);
   g_front_on_host.store(on_host);
   if (!on_host) hostlink::changed();
+  // The host's screen tells of its swaps itself (carry_frame_info); of any other nothing does,
+  // nor of those an older host shows.
+  if (!on_host || frame_info_untold()) frame_info_tell(swap_id, 0, 0);
   return copied;
 }
 
@@ -2217,13 +2609,6 @@ std::condition_variable g_swaps_changed;
 std::deque<Swap> g_swaps;
 int g_swaps_pid = 0;  // the process whose thread shows them
 
-uint64_t frames_now_ns() {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
-}
-uint64_t frames_now_ms() { return frames_now_ns() / 1000000; }
-
 // --log frames: once a second while swaps come, how many were shown, and how long they stood
 // behind the swaps before them and then waited for their pictures (mean and longest).
 void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
@@ -2291,6 +2676,20 @@ void* show_swaps(void*) {
     const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
     const bool composed = Composer::composes(swap);
     bool copied = false;
+    // The refresh the swap asks for, and the time its picture is not to be shown before
+    // (kernel/frame_pace.h): of a picture the host's display shows, whose times the screen tells.
+    const uint64_t period_ns = hostlink::g_refresh_hz > 0 ? 1000000000ull / hostlink::g_refresh_hz : 0;
+    uint64_t asked_ns = 0, lead_ns = 0, not_before_ns = 0;
+    if (g_frame_pace && !composed) asked_ns = frame_info_asked_glass(swap.requested, period_ns, &lead_ns);
+    // A time far from the swap's own is no refresh its compositor drew it for.
+    if (asked_ns + 2 * period_ns < swap.queued_ns || asked_ns > swap.queued_ns + 8 * period_ns + lead_ns) asked_ns = 0;
+    uint32_t kept = 0;
+    if (asked_ns) {
+      std::lock_guard<std::mutex> hold(g_frame_info.lock);
+      auto& pace = g_frame_info.pace;
+      not_before_ns = pace.not_before(swap.id, asked_ns, swap.queued_ns, lead_ns, period_ns);
+      kept = pace.later();
+    }
     if (composed) {
       for (const SwapEvent& e : swap.waits)
         if (!gpu::event_wait(e.name, e.value, kSwapWaitMs)) wait_failed(swap.id, e);
@@ -2305,7 +2704,21 @@ void* show_swaps(void*) {
       copied = true;
     } else {
       // A previous surface still on the glass must be released first.
-      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load());
+      copied = present(swap.id, swap.surface, &swap, shown.empty() && g_front_on_host.load(), not_before_ns);
+    }
+    if (asked_ns && copied) {
+      const uint64_t replied_ns = frames_now_ns();
+      uint64_t budget_ns;
+      {
+        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        g_frame_info.pace.returned(swap.id, replied_ns);
+        budget_ns = g_frame_info.pace.budget_ns();
+      }
+      if (trace_frames)
+        logf("frame pace: swap %u asks for the refresh %lld us after it was given, its picture kept %u refreshes "
+             "later; transit budget %llu us",
+             swap.id, (long long)(asked_ns - swap.queued_ns) / 1000, kept,
+             (unsigned long long)budget_ns / 1000);
     }
     if (swap.held) iosurface::unhold(swap.surface);
     if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
@@ -2370,6 +2783,7 @@ uint64_t swap_event_name(uint32_t port) {
 }
 
 void swap_end(Swap swap) {
+  frame_info_asked(swap.id, swap.requested);
   std::unique_lock<std::mutex> hold(g_swaps_lock);
   if (g_swaps_pid != getpid()) {
     // No thread of this process shows swaps (yet, or it was a fork's parent's).
@@ -2509,6 +2923,8 @@ void reset_after_fork() {
     new (&g_default_serial) std::string();
     g_dt_root = g_battery = -1;
   }
+  // The frame info's client is the parent: its queue, its port, its thread.
+  new (&g_frame_info) FrameInfo();
   // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
   new (&g_swaps_lock) std::mutex();
   new (&g_iter_lock) std::mutex();
@@ -2659,41 +3075,12 @@ void touches_note(uint64_t arrived, uint64_t stamped) {
   moves = 0;
 }
 
-// IOSharedDataQueue::enqueue. Lock held. Nothing before the client has given its port: the
-// reader is only told when the queue goes from empty to not, so an event queued before then
-// would leave every later one unread.
+// The service's queue (data_queue_put). Lock held. Nothing before the client has given its
+// port: the reader is only told when the queue goes from empty to not, so an event queued
+// before then would leave every later one unread.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue || !d.notify_port) return;
-  uint32_t head = __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE);
-  uint32_t tail = __atomic_load_n(&d.queue[2], __ATOMIC_ACQUIRE);
-  uint8_t* entries = reinterpret_cast<uint8_t*>(d.queue + 3);
-  uint32_t entry = size + 4, new_tail;
-  if (tail >= head) {
-    if (tail + entry <= kHidQueueSize) {
-      memcpy(entries + tail, &size, 4);
-      memcpy(entries + tail + 4, data, size);
-      new_tail = tail + entry;
-    } else if (head > entry) {  // wraps: the size at the old tail tells the reader so
-      memcpy(entries, &size, 4);
-      if (kHidQueueSize - tail >= 4) memcpy(entries + tail, &size, 4);
-      memcpy(entries + 4, data, size);
-      new_tail = entry;
-    } else {
-      return;  // full: the event is lost
-    }
-  } else if (head - tail > entry) {
-    memcpy(entries + tail, &size, 4);
-    memcpy(entries + tail + 4, data, size);
-    new_tail = tail + entry;
-  } else {
-    return;
-  }
-  __atomic_store_n(&d.queue[2], new_tail, __ATOMIC_RELEASE);
-  if (tail == __atomic_load_n(&d.queue[1], __ATOMIC_ACQUIRE)) {
-    // Data available: an empty message to the notification port.
-    uint32_t msg[6] = {20 /*MAKE_SEND*/, 24, d.notify_port, 0, 0, 0};
-    ipc::kernel_send(d.notify_port, 20, reinterpret_cast<const uint8_t*>(msg), sizeof msg);
-  }
+  data_queue_put(d.queue, kHidQueueSize, d.notify_port, data, size);  // full: the event is lost
 }
 
 struct HidEventHeader {
@@ -4599,6 +4986,26 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u64(kHidSysBytes);
         return true;
       }
+      if (n.cls == "IOMobileFramebufferShim" && mtype == kFrameInfoType) {
+        // The frame info's queue, where there is any to tell.
+        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        if (!frame_info_told()) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        if (!g_frame_info.queue) {
+          uint64_t addr = 0;
+          if (vm::map_anon(&addr, kFrameInfoQueueBytes, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE) != 0) {
+            out.ret = kIOReturnNoMemory;
+            return true;
+          }
+          g_frame_info.queue = reinterpret_cast<uint32_t*>(addr);
+          g_frame_info.queue[0] = kFrameInfoQueueSize;
+        }
+        out.u64(reinterpret_cast<uint64_t>(g_frame_info.queue));
+        out.u64(kFrameInfoQueueBytes);
+        return true;
+      }
       if (mtype != 0) {
         out.ret = kIOReturnUnsupported;
         return true;
@@ -4669,6 +5076,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         bool opening = !d.notify_port;
         d.notify_port = rq.nports ? rq.ports[0] : 0;
         if (opening) open_input(d);
+      } else if (conn && g_nodes[conn->node].cls == "IOMobileFramebufferShim" && rd.u32() == kFrameInfoType) {
+        std::lock_guard<std::mutex> hold(g_frame_info.lock);
+        g_frame_info.notify_port = rq.nports ? rq.ports[0] : 0;
       }
       return true;
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
@@ -4829,14 +5239,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t ool_out = rd.u64();
       uint64_t ool_written = 0;
       auto method_reply = [&](const void* data, uint32_t size, std::span<const uint64_t> values) {
-        // Swaps and GPU calls take this path every frame. Reserve both counts, the padded
-        // in-band result, the scalars and the OOL size once, after the method sized its reply.
-        const size_t padded = (size_t{size} + 3) & ~size_t{3};
-        out.payload.reserve(4 + padded + 4 + 8 * scalar_out + 8);
-        out.inband(data, size);
-        out.u32(scalar_out);
-        if (scalar_out) out.append(values.data(), 8 * scalar_out);
-        out.u64(ool_written);
+        out.method_output(data, size, values.data(), scalar_out, ool_written);
       };
       if (event_port) {
         scalar_out = std::min(scalar_out, gpulink::kScalars);
@@ -5081,10 +5484,34 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           oscal[0] = 1;
         } else if (selector == 25 && scalar_out >= 1) {  // GetPowerState
           oscal[0] = g_panel_on->load(std::memory_order_acquire);
+        } else if (selector == 74 && !scalars.empty() && scalar_out >= 2) {  // frame info: a name
+          // None where nothing tells when a swap was on the glass: the compositor's timer
+          // then runs free, as it does on a display that reports no timing.
+          if (frame_info_told() && scalars[0] < kFrameInfoCount) {
+            oscal[0] = kFrameInfoCount;
+            oscal[1] = 1;  // by a data queue
+            const char* name = kFrameInfoNames[scalars[0]];
+            if (strlen(name) < inband_out) memcpy(obytes.data(), name, strlen(name));
+          } else if (scalars[0] != 0) {
+            out.ret = kIOReturnBadArgument;
+            return true;
+          }
+        } else if (selector == 73 && scalars.size() >= 2 && scalars[0] == kFrameInfoType) {  // frame info: the values wanted
+          std::lock_guard<std::mutex> hold(g_frame_info.lock);
+          g_frame_info.mask = static_cast<uint32_t>(scalars[1]) & ((1u << kFrameInfoCount) - 1);
+        } else if (selector == 72 && scalars.size() >= 3 && scalars[2] == kFrameInfoType) {  // frame info: on or off
+          frame_info_enable(scalars[0] != 0);
         } else if (selector == 4 && scalar_out >= 1) {  // SwapBegin -> swap id
           static uint32_t swap_id = 0;
           oscal[0] = ++swap_id;
         } else if (selector == 5 && inband.size() >= 0xac) {  // SwapEnd(swap state)
+          // The thread that gives the swaps renders the compositor's frames: the GPU's host
+          // puts it under the frame's performance hint (gpu.h), once.
+          static thread_local bool frame_thread = false;
+          if (!frame_thread) {
+            frame_thread = true;
+            gpu::frame_thread(true);
+          }
           if (log_on(Log::kMissing)) {
             // The whole state, as non-zero 32-bit words (to learn its layout).
             char line[1024];
@@ -5104,8 +5531,23 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           // On macOS 27.3 (sz >= 0x830), swap id / layer ids / rects / active_mask / event ports
           // are shifted by +0x40 relative to 27.2.1 (sz < 0x830).
           const size_t delta = (inband.size() >= 0x830) ? 0x40 : 0;
+          // Before them the swap's timestamps, 8 bytes each from 0, as the framework's
+          // IOMobileFramebufferSwapSetTimestamps leaves them by their type (1 first): mach
+          // continuous times. The first is the presentation time the compositor asks for
+          // (measured in the 27.2.1 layout; none is taken from the shifted one).
           uint32_t ids[5];
           memcpy(ids, inband.data() + 0x98 + delta, sizeof ids);
+          uint64_t stamps[7];
+          memcpy(stamps, inband.data(), sizeof stamps);
+          if (log_on(Log::kFrames)) {
+            const long long now = static_cast<long long>(commpage::absolute_time());
+            char line[200];
+            int n = 0;
+            for (uint64_t t : stamps)
+              n += snprintf(line + n, sizeof line - n, " %lld",
+                            t ? (static_cast<long long>(t) - now) * 1000000 / static_cast<long long>(commpage::kFrequency) : 0);
+            logf("frame info: swap %u given with timestamps (us from now):%s", ids[0], line);
+          }
           const bool mac = identity::mac();
           constexpr uint32_t kCursorLayer = 1u << 1;
           uint32_t active_mask = 0;
@@ -5118,6 +5560,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           const bool cursor_only = active_mask == kCursorLayer;
           Swap swap;
           swap.id = ids[0];
+          swap.requested = delta ? 0 : stamps[0];
           for (int l = 1; !cursor_only && l <= 4 && !swap.surface; ++l) {
             if (!ids[l]) continue;
             if (mac && l == 2) continue;

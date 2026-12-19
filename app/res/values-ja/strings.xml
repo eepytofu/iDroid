@@ -237,6 +237,7 @@
     <string name="settings_audio_effects_off">低遅延の出力経路を使い、着信音と振動のタイミングを合わせます（デフォルト）</string>
     <string name="settings_camera">iPhone のカメラ</string>
     <string name="settings_camera_detail">カメラが不要なときはオフにすると、メモリと GPU の使用量を抑えられます。次回の iOS 起動時に反映されます。</string>
+    <string name="bluetooth_permission_off">iOS で Bluetooth デバイスを検出するには、Android の iDroid のアプリ権限で「付近のデバイス」を許可し、iOS で Bluetooth をもう一度オンにしてください。</string>
     <string name="camera_permission_off">Android の iDroid 設定でカメラを許可してください。</string>
     <string name="camera_wide">超広角を優先</string>
     <string name="camera_wide_detail">次に iPhone の背面カメラを開くときに最も広い画角を使います。iOS のズーム表示は変わりません。</string>

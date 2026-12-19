@@ -84,7 +84,7 @@ namespace vm {
 static std::atomic<int> g_release_calls{0};
 static std::atomic<uint64_t> g_last_released_addr{0};
 static std::atomic<uint64_t> g_last_released_len{0};
-uint64_t allocate(uint64_t len, uint64_t, uint64_t) {
+uint64_t allocate(uint64_t len, uint64_t, uint64_t, bool) {
   void* p = mmap(nullptr, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
   return p == MAP_FAILED ? 0 : reinterpret_cast<uint64_t>(p);
 }
@@ -128,6 +128,23 @@ static void check(bool ok, const char* what) {
   } else {
     printf("ok %s\n", what);
   }
+}
+
+// A FIFO in place of a surface's KV file, to hold a writer of it. Some Android policies deny
+// shell a FIFO in /data/local/tmp (avc: denied { create } ... tclass=fifo_file), which is
+// EACCES: the check that needs one is skipped there, as xattrtest skips its own.
+static bool make_fifo(const char* path, const char* what) {
+  if (mkfifo(path, 0600) == 0) {
+    printf("ok create FIFO for %s\n", what);
+    return true;
+  }
+  if (errno == EACCES) {
+    printf("skip %s (EACCES: no FIFO in %s)\n", what, path::g_shm_dir);
+    return false;
+  }
+  fprintf(stderr, "FAIL create FIFO for %s\n", what);
+  ++failures;
+  return false;
 }
 
 int main() {
@@ -1657,9 +1674,8 @@ int main() {
             char fifo_path[320];
             snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, kv_id);
             unlink(fifo_path);
-            if (mkfifo(fifo_path, 0600) != 0) {
+            if (!make_fifo(fifo_path, label)) {
               alarm(0);
-              check(false, label);
               return;
             }
             const uint64_t base_acq = shm::g_lock_acquires.load(std::memory_order_relaxed);
@@ -1773,8 +1789,7 @@ int main() {
         snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, race_id);
         unlink(fifo_path);
         alarm(30);
-        const bool fifo_ok = mkfifo(fifo_path, 0600) == 0;
-        check(fifo_ok, "create FIFO for drop_global vs KV race");
+        const bool fifo_ok = make_fifo(fifo_path, "drop_global vs KV race");
         if (!fifo_ok) {
           alarm(0);
           iosurface::trap(5, rel);
@@ -1872,8 +1887,7 @@ int main() {
           snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, sid);
           unlink(fifo_path);
           alarm(30);
-          const bool fifo_ok = mkfifo(fifo_path, 0600) == 0;
-          check(fifo_ok, "create FIFO for surviving-port KV publish race");
+          const bool fifo_ok = make_fifo(fifo_path, "surviving-port KV publish race");
           if (!fifo_ok) {
             alarm(0);
             iosurface::trap(5, rel);
@@ -2042,8 +2056,7 @@ int main() {
         snprintf(fifo_path, sizeof fifo_path, "%s/ios-%u-kv", path::g_shm_dir, fid);
         unlink(fifo_path);
         alarm(30);
-        const bool fifo_ok = mkfifo(fifo_path, 0600) == 0;
-        check(fifo_ok, "create FIFO for fork orphan mapping cleanup check");
+        const bool fifo_ok = make_fifo(fifo_path, "fork orphan mapping cleanup check");
         if (!fifo_ok) {
           alarm(0);
           iosurface::trap(5, rel);

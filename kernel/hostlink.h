@@ -91,7 +91,8 @@
 // The speaker ends at a second socket: --audio-socket, and on TCP the port after the
 // panel's. The audio driver in the guest (guest/audio) writes what the audio server mixes
 // for the built-in speaker to /dev/idroid-audio: 16 bytes that say what the samples are
-// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM,
+// (u32 'IDAU', u32 sample rate, u32 channels, u32 bits per sample), then interleaved PCM
+// (16 = signed integer, 32 = IEEE float, both little endian),
 // one write per IO cycle while there is sound. The process that opens the device
 // (audiomxd) serves the socket: a client gets the 16 bytes, then the samples as they are
 // played. One that does not keep up loses whole cycles, never part of one.

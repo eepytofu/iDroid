@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -38,6 +39,10 @@ func macVolumeUUID(bsd string) string {
 // Display TimingElements and IOFBTransform are written with default geometry and synced at
 // boot by ikernel (kernel/iokit.cpp:sync_display_timing) to match --panel and --refresh.
 func buildMacRegistry(dt *dtNode) *regNode {
+	return buildMacRegistryWithIdentity(dt, nil)
+}
+
+func buildMacRegistryWithIdentity(dt *dtNode, devID *deviceIdentity) *regNode {
 	const displayUUID = "00000000-0000-0000-0000-000000000001"
 	id := &ids{0x100000100}
 
@@ -68,6 +73,9 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		"mac-address-bluetooth0":  {0x02, 0xda, 0x7c, 0x00, 0x00, 0x02},
 		"mac-address-ethernet0":   {0x02, 0xda, 0x7c, 0x00, 0x00, 0x03},
 		"local-mac-address":       {0x02, 0xda, 0x7c, 0x00, 0x00, 0x01},
+	}
+	if devID != nil {
+		macFills = applyIdentityFills(macFills, devID)
 	}
 
 	macAdded := map[string][]kv{
@@ -347,6 +355,13 @@ func buildMacRegistry(dt *dtNode) *regNode {
 				}},
 				{"IOMFBRGBMultiPlaneSupportKey", vBool(true)},
 				{"IOMFBRGBSupportsCursorOnSCLregionKey", vBool(true)},
+				{"IOMFBMaxSrcPixels", vDict{
+					{"MaxSrcBufferWidth", vU32(16384)},
+					{"MaxSrcBufferHeight", vU32(16384)},
+					{"MaxSrcRectWidth", vU32(5120)},
+					{"MaxSrcRectTotal", vU32(5120 * 4096)},
+					{"IOMFBMaxCompressedSizeInBytes", vU32(0)},
+				}},
 				{"IOFBTransform", vU32(0)},
 				{"IOMFBUUID", vStr(displayUUID)},
 				{"DisplayContainerID", vStr(displayUUID)},
@@ -412,6 +427,12 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		})
 	}
 
+	platformSerial := "C02MAC00IDRD"
+	platformUUID := "6B0E3C9A-DAC0-4F2A-9C11-DAC000000001"
+	if devID != nil {
+		platformSerial = devID.Serial
+		platformUUID = devID.UUID
+	}
 	platform := &regNode{
 		name:   platName,
 		class:  "AppleARMPE",
@@ -419,8 +440,8 @@ func buildMacRegistry(dt *dtNode) *regNode {
 		planes: 1,
 		id:     id.take(),
 		props: vDict{
-			{"IOPlatformSerialNumber", vStr("C02MAC00IDRD")},
-			{"IOPlatformUUID", vStr("6B0E3C9A-DAC0-4F2A-9C11-DAC000000001")},
+			{"IOPlatformSerialNumber", vStr(platformSerial)},
+			{"IOPlatformUUID", vStr(platformUUID)},
 			{"model", vData(modelStr + "\x00")},
 			{"compatible", vData(compatBytes)},
 			{"IOPolledInterface", vStr("")},
@@ -571,6 +592,12 @@ var macCoreDaemons = map[string]bool{
 // Safari repeatedly fails to connect to com.apple.softwareupdated and logs
 // each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
+// com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
+// for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
+// With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
+// a context, so the password it is given is never verified and the sheet only shakes
+// (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
+// It stays on demand like the rest of this list: launchd spawns it when a client asks.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -623,7 +650,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.master":                   true,
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
-	"com.apple.biometrickitd":                    true,
 	"com.apple.fairplaydeviceidentityd":          true,
 	"com.apple.usbmuxd":                          true,
 	"com.apple.AirPlayXPCHelper":                 true,
@@ -806,7 +832,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-12\n"
+const macLaunchdPruneVersion = "mac-13\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job
@@ -1954,45 +1980,207 @@ func ensureMacFramebufferPrefs(root string) error {
 	return nil
 }
 
+// macIdentityPanel reads the panel geometry from the root's identity file.
+func macIdentityPanel(root string) (w, h, ppi uint32) {
+	b, err := os.ReadFile(filepath.Join(root, "System/Library/Caches/idroid/identity"))
+	if err != nil {
+		return 0, 0, 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		kv := strings.SplitN(strings.TrimSpace(line), "=", 2)
+		if len(kv) != 2 {
+			continue
+		}
+		v, _ := strconv.ParseUint(strings.TrimSpace(kv[1]), 10, 32)
+		switch kv[0] {
+		case "panel_width":
+			w = uint32(v)
+		case "panel_height":
+			h = uint32(v)
+		case "panel_ppi":
+			ppi = uint32(v)
+		}
+	}
+	return w, h, ppi
+}
+
+// macDisplayPanel returns the built-in panel the app boots macOS with: the mac-panel file
+// beside the root (written by Kernel.java or BootStats.resolvePanelSpec: "WxH@PPI"), else
+// the root's identity file, else MacBookAir10,1's own 2560x1600@227 panel (the identity
+// fwprep writes for it).
+func macDisplayPanel(root string) (w, h, ppi uint32) {
+	const defaultPPI = 227
+	clean := filepath.Clean(root)
+	iw, ih, ip := macIdentityPanel(clean)
+	if b, err := os.ReadFile(filepath.Join(filepath.Dir(clean), "mac-panel")); err == nil {
+		var pw, ph, p uint32
+		n, _ := fmt.Sscanf(strings.TrimSpace(string(b)), "%dx%d@%d", &pw, &ph, &p)
+		if n >= 2 && pw >= 320 && ph >= 320 {
+			if n >= 3 && p >= 120 && p <= 1000 {
+				return pw, ph, p
+			}
+			// A mac-panel without a valid PPI keeps the identity's PPI, like ikernel --panel.
+			if ip >= 120 && ip <= 1000 {
+				return pw, ph, ip
+			}
+			return pw, ph, defaultPPI
+		}
+	}
+	if iw >= 320 && ih >= 320 {
+		if ip < 120 || ip > 1000 {
+			ip = defaultPPI
+		}
+		return iw, ih, ip
+	}
+	return 2560, 1600, defaultPPI
+}
+
+// macTargetDefaultPPMM returns target-default-ppmm for a panel with the given PPI.
+// CoreDisplay picks as the default the mode whose logical width is closest to
+// target-default-ppmm / 2 points per millimetre across the panel's physical width
+// (GetDisplayArea). Pointing that target at the intended startup mode keeps the startup
+// default intact now that the scale-resolutions entries add 1.0x modes alongside the
+// native mode and its half-size 2.0x mode: native 1.0x on lower-density panels
+// (< 190 ppi, e.g. 1920x1080@160, 1440x900@144) and half-size 2.0x on higher-density
+// panels (e.g. 2560x1440@220, 2560x1600@227, 2560x1920@440). A fixed 10.0 targets
+// 1524 pt on 1920x1080@160, where the new 1600x900 @ 1.0x entry is closer than native
+// 1920x1080 and the desktop starts upscaled and blurry.
+func macTargetDefaultPPMM(ppi uint32) float64 {
+	if ppi < 120 || ppi > 1000 {
+		ppi = 227
+	}
+	ppmm := float64(ppi) / 25.4
+	if ppi < 190 {
+		ppmm *= 2 // native 1.0x logical width equals the panel width in pixels
+	}
+	return math.Round(ppmm*100) / 100
+}
+
+// macScaleResolutions lists the backing (pixel) sizes for a panel's display override:
+// the panel's own pixel size down through smaller same-shape sizes, including the
+// half-size HiDPI mode and larger-text modes down to 1280x720 (the smallest source size
+// WindowServer keeps). WindowServer's mode list (GenerateModeListForDisplay) reads
+// scale-resolutions entries of 12 bytes, big-endian (width, height, 1): each accepted
+// backing adds both a 1.0x mode of that pixel size and its 2.0x HiDPI mode at half the
+// logical size. Entries wider or taller than the panel's native timing (or under
+// 1280x720) are dropped, so the list is tailored to the panel actually booted.
+func macScaleResolutions(w, h uint32) [][2]uint32 {
+	if w < h {
+		// Portrait panel: lay the same shapes out in its orientation.
+		var out [][2]uint32
+		for _, r := range macScaleResolutions(h, w) {
+			out = append(out, [2]uint32{r[1], r[0]})
+		}
+		return out
+	}
+	sameShape := func(sw, sh uint32) bool {
+		d := int64(w)*int64(sh) - int64(h)*int64(sw)
+		if d < 0 {
+			d = -d
+		}
+		return d*1000 <= 12*int64(h)*int64(sw) // within 1.2% of the aspect ratio
+	}
+	var candidates [][2]uint32
+	switch {
+	case sameShape(4, 3):
+		candidates = [][2]uint32{
+			{2560, 1920}, {2400, 1800}, {2304, 1728}, {2240, 1680}, {2048, 1536},
+			{1920, 1440}, {1600, 1200}, {1440, 1080}, {1280, 960},
+		}
+	case sameShape(16, 10):
+		candidates = [][2]uint32{
+			{3840, 2400}, {3200, 2000}, {2880, 1800}, {2560, 1600}, {2400, 1500}, {2240, 1400},
+			{2048, 1280}, {1920, 1200}, {1680, 1050}, {1600, 1000}, {1440, 900}, {1280, 800},
+		}
+	case sameShape(16, 9):
+		candidates = [][2]uint32{
+			{3840, 2160}, {3200, 1800}, {2880, 1620}, {2560, 1440}, {2400, 1350},
+			{2048, 1152}, {1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720},
+		}
+	case sameShape(3, 2):
+		candidates = [][2]uint32{
+			{3000, 2000}, {2700, 1800}, {2400, 1600}, {2256, 1504}, {2160, 1440},
+			{1920, 1280}, {1800, 1200}, {1680, 1120}, {1536, 1024}, {1440, 960},
+		}
+	case sameShape(5, 4):
+		candidates = [][2]uint32{{2560, 2048}, {2400, 1920}, {1920, 1536}, {1600, 1280}, {1280, 1024}}
+	default:
+		// Other panels (ultrawide, MacBook Air 13.6", tall phone panels, ...): fractions of
+		// the panel's native pixels, rounded to even sizes so each 2.0x logical size is a
+		// whole number.
+		evenRound := func(v, mul, div uint32) uint32 {
+			n := (uint64(v)*uint64(mul) + uint64(div)/2) / uint64(div)
+			return uint32(n) &^ 1
+		}
+		factors := [][2]uint32{{1, 1}, {15, 16}, {7, 8}, {4, 5}, {3, 4}, {5, 8}, {9, 16}, {1, 2}}
+		if w*10 >= h*19 { // 19:9 and taller (phones)
+			factors = [][2]uint32{{1, 1}, {8, 9}, {4, 5}, {3, 4}, {2, 3}}
+		}
+		for _, f := range factors {
+			candidates = append(candidates, [2]uint32{evenRound(w, f[0], f[1]), evenRound(h, f[0], f[1])})
+		}
+	}
+	seen := map[[2]uint32]bool{}
+	out := make([][2]uint32, 0, len(candidates))
+	for _, r := range candidates {
+		if r[0] > w || r[1] > h || r[0] < 1280 || r[1] < 720 || r[0]%2 != 0 || r[1]%2 != 0 || seen[r] {
+			continue
+		}
+		if !sameShape(r[0], r[1]) {
+			continue
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i][0] != out[j][0] {
+			return out[i][0] > out[j][0]
+		}
+		return out[i][1] > out[j][1]
+	})
+	return out
+}
+
 // ensureMacDisplayOverride writes a display override plist matching IOMobileFramebufferShim's
-// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes for desktop
-// and phone-aspect panel geometries instead of restricting scaling to 1.0x.
+// Apple display ID (0x0610 / 0xA045) so CoreDisplay exposes 2.0x HiDPI modes and additional
+// resolutions for the panel the app actually boots, instead of only the native timing and
+// its half-size 2.0x mode.
 //
 // CoreDisplay picks as the default the mode whose logical width is closest to
 // target-default-ppmm / 2 points per millimetre across the panel's physical width
 // (GetDisplayArea), and for this Apple panel it offers the half-size 2.0x mode
-// (960x540 on 1920x1080) even with no scale-resolutions at all. 8.58 (4.29 pt/mm, the old
-// 13" MacBook Pro's 1280x800) therefore made 960x540 @ 2.0x the default on 1920x1080@160
-// (304.8 mm: 1308pt target, 348pt off against 612pt for the native 1920). 10.0 (5.0 pt/mm,
-// near today's 13" MacBook Air default of 1440x900) puts the boundary between the native
-// 1.0x and the half-size 2.0x mode at about 190 ppi: 1920x1080@160, 1920x1200@160 and
-// 1440x900@144 keep native 1.0x, 2560x1440@220 and 2560x1600@220 get 1280-point 2.0x, and
-// ~400 ppi phone panels get 2.0x as well.
+// (960x540 on 1920x1080) even with no scale-resolutions at all. With additional
+// scale-resolutions entries each also adding a 1.0x mode, a fixed target of 10.0 now
+// makes 1600x900 @ 1.0x the closest mode on 1920x1080@160 (1524 pt), replacing native
+// 1920x1080. target-default-ppmm is therefore derived from the panel PPI
+// (macTargetDefaultPPMM) so the mode that was the startup default before these entries
+// stays closest: native 1.0x on lower-density panels (< 190 ppi) and half-size 2.0x on
+// higher-density panels.
 //
-// scale-resolutions lists only backing (pixel) sizes that are practical as 2.0x HiDPI:
-// desktop/tablet panels 2560px wide and up, and high-density phone panels. Nothing 1920px
-// wide or smaller may appear here: each entry also adds a 1.0x mode of that size, and on
-// 1920x1080@160 (1524pt target) a {1280, 720} entry would make 1280x720 @ 1.0x the default
-// (720p upscaled 1.5x).
+// scale-resolutions entries are 12 bytes: big-endian width, height, and 0x00000001. With
+// WindowServer's Apple Silicon mode list each such entry is a source timing that becomes
+// both a 1.0x mode and a 2.0x HiDPI mode (half the logical size, the entry's pixels as
+// backing store). 16-byte entries (width, height, 1, 0x00200000) carry the mirror-only
+// 0x00200000 mode flag and are left out by CoreGraphics and System Settings; 8-byte entries
+// are not turned into modes by this mode list at all. WindowServer keeps source timings
+// only up to the panel's native pixel size and at least 1280x720, and without the
+// framebuffer's IOMFBMaxSrcPixels property (kernel/iokit.cpp sync_display_timing) it clamps
+// them further to 1920x1200. Hence the list follows the booted panel's geometry and aspect.
 func ensureMacDisplayOverride(root string) error {
 	oldMask := syscall.Umask(0)
 	defer syscall.Umask(oldMask)
 
-	resolutions := [][2]uint32{
-		// 16:9 desktop
-		{3840, 2160}, {2880, 1620}, {2560, 1440},
-		// 16:10 laptop / tablet
-		{3840, 2400}, {2880, 1800}, {2560, 1600},
-		// 21:9 ultrawide
-		{3440, 1440}, {2560, 1080},
-		// Phone screens
-		{2560, 1200}, {2560, 1180}, {2560, 1152}, {2400, 1080}, {2340, 1080},
+	pw, ph, ppi := macDisplayPanel(root)
+	resolutions := macScaleResolutions(pw, ph)
+	if len(resolutions) == 0 {
+		resolutions = [][2]uint32{{pw, ph}}
 	}
 	scales := make([][]byte, 0, len(resolutions))
 	for _, r := range resolutions {
-		var entry [8]byte
+		var entry [12]byte
 		binary.BigEndian.PutUint32(entry[0:4], r[0])
 		binary.BigEndian.PutUint32(entry[4:8], r[1])
+		binary.BigEndian.PutUint32(entry[8:12], 1)
 		scales = append(scales, entry[:])
 	}
 
@@ -2001,7 +2189,7 @@ func ensureMacDisplayOverride(root string) error {
 		"DisplayProductID":            uint64(0xA045),
 		"DisplayProductName":          "Color LCD",
 		"IOGFlags":                    uint64(4),
-		"target-default-ppmm":         float64(10.0),
+		"target-default-ppmm":         macTargetDefaultPPMM(ppi),
 		"display-refresh-rate-policy": []byte{0, 0, 0, 0, 0, 0, 0, 1},
 		"scale-resolutions":           scales,
 	}
@@ -2139,6 +2327,9 @@ func prepareMacOSData(root string) error {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			return err
 		}
+	}
+	if _, err := ensureDeviceIdentity(root); err != nil {
+		return fmt.Errorf("device identity: %w", err)
 	}
 	// launchd refuses plists whose parent hierarchy is group- or world-writable when SIP is engaged,
 	// and non-root users need execute permission on Preboot/Cryptexes to launch Safari and WebKit.

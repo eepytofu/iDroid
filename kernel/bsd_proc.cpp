@@ -416,9 +416,10 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           taskinfo(b);
           return copy_out(buf, cap, b, sizeof b);
         }
-        case 8: case 22: case 23: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
+        case 8: case 22: case 23: case 31: {  // PROC_PIDREGIONPATHINFO[2|3]: proc_regioninfo (96) + vnode_info_path (1176)
           // bsd/sys/proc_info.h: flavors 8/22 take a starting guest address in arg; flavor 23
           // searches mapped vnodes matching the guest filesystem identifier (dev_t) in arg.
+          // Flavor 31 (PROC_PIDREGIONPATH): like 22, but fills struct proc_regionpath.
           int hp = proc::host_pid_of(pid);
           if (hp <= 0) return Sys::fail(d::ESRCH_);
           if (!can_inspect(pid, caller)) return Sys::fail(d::EPERM_);
@@ -444,13 +445,21 @@ Sys proc_info(Ctx&, const uint64_t* a) {
               memcpy(fpath, p, len);
               fpath[len] = 0;
             }
-            if (!fpath[0] && (flavor == 22 || flavor == 23)) return true;
+            if (!fpath[0] && (flavor == 22 || flavor == 23 || flavor == 31)) return true;
             struct stat st{};
             bool have_stat = fpath[0] && stat(fpath, &st) == 0;
             if (flavor == 23) {
               if (!have_stat) return true;
               int32_t dev = volume_dev(fpath);
               if (dev < 0 || static_cast<uint64_t>(static_cast<uint32_t>(dev)) != want) return true;
+            }
+            if (flavor == 31) {
+              uint64_t sz = hi - lo;
+              memcpy(b + 0, &lo, 8);
+              memcpy(b + 8, &sz, 8);
+              host_to_guest_path(fpath, reinterpret_cast<char*>(b + 16), 1024);
+              found = true;
+              return false;
             }
             uint32_t uprot = static_cast<uint32_t>(prot);
             uint32_t max_prot = 7, inh = 1;
@@ -477,10 +486,12 @@ Sys proc_info(Ctx&, const uint64_t* a) {
             return false;
           };
           const uint64_t start = (flavor == 23) ? glo : (want > glo ? want : glo);
-          const uint64_t qflags = (flavor == 22 || flavor == 23) ? PROCMAP_QUERY_FILE_BACKED_VMA : 0;
+          const uint64_t qflags =
+              (flavor == 22 || flavor == 23 || flavor == 31) ? PROCMAP_QUERY_FILE_BACKED_VMA : 0;
           memobj::scan_maps_fd(fd, start, check_vma, qflags);
           close(fd);
           if (!found) return Sys::fail(d::EINVAL_);
+          if (flavor == 31) return copy_out(buf, cap, b, 16 + 1024);
           return copy_out(buf, cap, b, sizeof b);
         }
         case 9: {  // PROC_PIDVNODEPATHINFO: pvi_cdir (1176) + pvi_rdir (1176)

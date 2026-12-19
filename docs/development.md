@@ -127,6 +127,7 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--poke ADDR=INSN` | Patch a 32-bit instruction at a guest address |
 | `--panel-port N` | TCP port on `127.0.0.1` for the panel link, and `N + 1` for the audio link (default `27042`; `0` disables both; the app passes `0`) |
 | `--panel-socket PATH`, `--audio-socket PATH` | Unix sockets for the panel and audio links, beside TCP if both are given; clients must be ikernel's user. The app passes `files/panel.sock` and `files/audio.sock` (the watch's under `files/watch/`); overriding them in `ikernel.args` moves only ikernel's end, not the app's |
+| `--bluetooth-socket PATH` | [Bluetooth discovery, pairing and GATT](architecture.md#bluetooth-discovery-pairing-and-gatt) on iPhone14,7 (24B156). The panel supplies its private socket on Android 12+ with BLE. Use the iOS Bluetooth switch. A command-line kernel needs a separate socket server. |
 | `--avc-decoder` | Experimental [Android AVC decoder](../spikes/avplayer/README.md) for VideoToolbox on the app's iPhone and macOS guests. Off by default. |
 | `--hevc-decoder` | Experimental [Android HEVC decoder](../spikes/avplayer/README.md#exercise-hevc) for the same guests, including supported macOS Aerial movies. Off by default. |
 | `--vp9-decoder`, `--av1-decoder` | Experimental [macOS video playback](../spikes/avplayer/README.md#macos-video-playback) through Android hardware. Off by default. Each decoder flag can be used independently. |
@@ -134,6 +135,9 @@ Options accepted by `ikernel` (via `scripts/boot.sh [options]`, `scripts/run.sh`
 | `--scratch DIR` | Separate directory for this run's shared arena, allowing a guest run beside a booted system on the same root |
 | `--gpu SOCKET`, `--gpu-not PROG`, `--gpu-record FILE` | Hardware rendering ([gpu/README.md](../gpu/README.md)): GPU host socket; programs excluded from GPU; replay device answers from a record with no host |
 | `--refresh HZ` | Panel refresh rate (default `60`): sets Core Animation's display beat for the boot, read from the argument once at startup. The Android app also requests that rate for its window and panel layer, and it moves those requests with battery saver while the guest runs (60 Hz with saver on, back to the guest's own rate with saver off). The guest's own beat stays at the boot value until reboot, which is the capped peak whether saver was on at boot or not. While saver is on the guest may pace above the 60 Hz panel until saver turns off |
+| `--adaptive-phase` | Experimental hardware rendering on Android 13+. Use Android frame deadlines and buffer readiness to adjust the phase reported to Core Animation. Requires a matching app and GPU host. Falls back to measured latch timing without usable feedback. A fixed `--glass-lead US` or `--no-frame-pace` disables it. With `--log frames`, compare `frame phase:` slack and coverage with `frame info:` lead and measured latch lead. |
+| `--glass-lead US` | Experiments with the phase of Core Animation's beat under hardware rendering. The display's frame info tells iOS when each swap reached the glass, less the lead Android's compositor took the frame by (measured per frame, about 10 ms on a 60 Hz panel), so the beat falls where the compositor takes a frame and a frame has a whole refresh to make the next one. This option takes a fixed lead in microseconds off instead (`0`: the beat falls on the panel's refresh itself). `--log frames` prints each report (`frame info: swap N on the glass ...`) |
+| `--no-frame-pace` | Under hardware rendering, shows every picture as soon as it can be instead of keeping each to the refresh its swap asked for ([gpu/README.md](../gpu/README.md), "Frame timing"): for comparing the two. `--log frames` prints what the pace did with each swap (`frame pace: swap N asks for the refresh ...`) |
 
 ## Panel link & audio link (`tools/panel.py`)
 
@@ -152,7 +156,8 @@ tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a separate
 local port (`PANEL_PORT`, default `27142`).
 
-**Audio link (port `27043`):** streams 16-bit stereo 48 kHz PCM from `/dev/idroid-audio`
+**Audio link (port `27043`):** streams stereo 48 kHz PCM (Float32 on iPhone, signed 16-bit on
+iPad and Mac) from `/dev/idroid-audio`
 whenever iOS plays sound, on the port after the panel link's (the app's system: on
 `files/audio.sock`, and on TCP with `--panel-port` as above):
 

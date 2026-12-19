@@ -29,15 +29,39 @@ int wait_helper(int pid, int* status, bool nohang = false);
 // proc.cpp: "personas").
 void* shared_slot(const char* name, size_t size);
 
-// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
-// process's counters. False if there is no such process.
+// The shared word this process's watcher (kevent's proc_main) sleeps on, bumped and
+// futex-woken after the events it follows: exec, fork and exit of the processes it has
+// EVFILT_PROC knotes on (watch_proc), and the signals posted to it while it has a signal
+// watch. Its own word, not one every process shares, so an event wakes only those it
+// concerns. Pid 1's is the table's word, which every process event bumps. Null before init.
 std::atomic<uint32_t>* events_word();
 struct ExitWatch;
 void unwatch_exit(ExitWatch* watch);
+// EVFILT_PROC: a process's counters. False if there is no such process.
 // A knote passes a null handle at registration and keeps the resulting
 // handle until detach. After collection, false still returns its exit status.
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  ExitWatch** watch = nullptr);
+// event_state for an EVFILT_PROC registration: also subscribes this process's watcher to
+// `pid`'s exec, fork and exit, in the same lock hold, so an event cannot slip between the
+// read and the subscription. Nothing is subscribed when it returns false.
+bool watch_proc(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
+                ExitWatch** watch);
+// This process has no EVFILT_PROC knote on `pid` any more: stop waking its watcher for it.
+// (A subscription left behind only costs spurious wakeups; it goes with either process's slot.)
+void unwatch_proc(int32_t pid);
+// event_state for a batch of knotes in one hold of the process table lock, so a watcher
+// scanning its EVFILT_PROC knotes after a process event takes that lock once, not once a
+// knote. `pid`, `watch` and `status` are event_state's arguments (status kept when nothing
+// is known); the rest are its results, `found` its return value.
+struct EventState {
+  int32_t pid;
+  ExitWatch* watch;
+  uint32_t execs, forks;
+  int32_t status;
+  bool found, exited;
+};
+void event_states(EventState* st, int n);
 
 // EVFILT_SIGNAL: a signal posted to guest process `pid`, counted per signal number so a
 // watching kevent gets it whether the signal is masked, ignored or handled. Only counted
@@ -45,6 +69,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 // be called while it is held: post after releasing it.
 void post_signal(int32_t pid, int dsig);
 uint32_t signal_posts(int32_t pid, int dsig);
+// signal_posts of every signal number to `pid` in one lock hold (out[0] is 0).
+void signal_posts_all(int32_t pid, uint32_t (&out)[32]);
 // Whether this process has an EVFILT_SIGNAL watch (a posted signal then wakes its watcher).
 void set_signal_watched(bool on);
 // Sets the watch and returns its post count for `dsig` in one lock hold, so a post cannot
@@ -56,9 +82,9 @@ uint32_t watch_signal(int32_t dsig);
 // process table lock. Writes the stored path to `canonical_out` when non-null.
 void record_exec_image(const char* guest_path, char* canonical_out, size_t canonical_cap);
 
-// Reads and validates the guest _posix_spawnattr prefix (16 bytes) via trap::copy_in.
-// Returns 0 when attr_size is 0 or 16 readable guest bytes are copied into `out`.
-int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
+// Read the 16-byte _posix_spawnattr prefix and the process type if present.
+// A zero size ignores attr. An absent type is zero, preserving the inherited type.
+int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t& proc_type);
 
 // Resolves the executable path for posix_spawn, copying and validating guest
 // _posix_spawn_file_actions via trap::copy_in and applying PSFA_CHDIR sequentially.
@@ -67,7 +93,8 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16]);
 // Returns 0 or a Darwin errno.
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out = nullptr);
+                       std::vector<uint8_t>* actions_out = nullptr,
+                       char* base_out = nullptr);
 
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
@@ -85,6 +112,11 @@ void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 void stay_if_ending();
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
+// Whether this process was spawned as an app: the process type of its spawn attributes
+// (psa_apptype, POSIX_SPAWN_PROC_TYPE_APP_DEFAULT or _APP_TAL), which a spawn that names none
+// keeps from the process before it, as XNU keeps a task's. XNU starts such a process's main
+// thread at user-interactive QoS; a daemon's at the legacy class.
+bool spawned_as_app();
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 // execve() of `path` (a guest path) with `argv` from the kernel, from within any trap: the
 // process becomes that program, with a plain environment (PATH) and the added strings
@@ -317,15 +349,22 @@ bool cred_of_pid(int32_t pid, Cred* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);
-// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+// What sysctl's KERN_PROC reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
+  int32_t pid;
   char comm[17];  // the executable's name (p_comm)
   int32_t ppid;
+  int32_t pgid;
   Cred cred;
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// KERN_PROC's list: each process that matches a selection (filter_pids' types: 1 all, 2 a
+// process group, 4 an effective uid, 5 a real uid), unreaped ones included, selected and read
+// under one hold of the table lock, so what is given is what was selected. Returns how many
+// (at most cap).
+int procs_matching(int type, uint32_t arg, Info* out, int cap);
 // A process's task role, set by RunningBoard (PRIO_DARWIN_ROLE) and read by task_policy_get.
 trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);

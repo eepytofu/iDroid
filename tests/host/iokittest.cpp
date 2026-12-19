@@ -33,6 +33,7 @@
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
 #include "../../kernel/identity.h"
+#include "../../kernel/device_id.h"
 #include "../../kernel/iokit.h"
 #include "../../kernel/iokit_package.h"
 #include "../../kernel/ipc.h"
@@ -53,12 +54,17 @@ namespace idroid {
 
 char g_exe_path[1024] = {};
 
+// No thread starts unless a test asks for them: the last body asked for is kept, for a test to
+// run it itself.
 static int g_thread_spawns = 0;
 static bool g_run_host_threads = false;
+static void* (*g_thread_body)(void*) = nullptr;
 int create_host_thread(pthread_t* thread, const pthread_attr_t* attr, void* (*fn)(void*), void* arg) {
   ++g_thread_spawns;
+  g_thread_body = fn;
   if (g_run_host_threads) return pthread_create(thread, attr, fn, arg);
-  // Give the caller a thread it can detach, but leave swaps queued for inspection.
+  // Give the caller a thread it can detach, but leave swaps queued for inspection: a test runs
+  // the body itself where it wants it run.
   return pthread_create(thread, attr, [](void*) -> void* { return nullptr; }, nullptr);
 }
 
@@ -66,6 +72,11 @@ namespace vm {
 int map_anon(uint64_t* addr, uint64_t size, uint64_t, uint32_t, int) {
   static uint32_t queues[2][0x10000 / sizeof(uint32_t)];
   static unsigned used;
+  static uint32_t frame_info_queue[0x4000 / sizeof(uint32_t)];
+  if (size == sizeof frame_info_queue) {
+    *addr = reinterpret_cast<uint64_t>(frame_info_queue);
+    return 0;
+  }
   if (size != sizeof queues[0] || used == 2) return 1;
   *addr = reinterpret_cast<uint64_t>(queues[used++]);
   return 0;
@@ -108,7 +119,18 @@ int32_t self_pid() { return 4242; }
 
 namespace commpage {
 static int time_reads;
-uint64_t absolute_time() { ++time_reads; return 0; }
+// The guest's mach time: `now`, or the host's clock in its ticks where a test has times of
+// that clock made mach times.
+static uint64_t now;
+static bool follows_clock;
+uint64_t absolute_time() {
+  ++time_reads;
+  if (!follows_clock) return now;
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec)) * kTimebaseDenom /
+         kTimebaseNumer;
+}
 }  // namespace commpage
 
 static constexpr uint32_t kSwapSurfBase = 100;
@@ -127,6 +149,7 @@ static bool g_swap_release = false;
 
 namespace gpu {
 bool available = false, excluded = false, hosted = false;
+static std::vector<Shown> shown_swaps;  // what the host's screen has shown, told once
 bool present() { return available; }
 bool has_host() { return hosted; }
 bool kept_from(const char* name) { return excluded && !strcmp(name, "cameracaptured"); }
@@ -161,10 +184,22 @@ void event_signal(uint64_t name, uint64_t value) {
   }
   g_swap_test_cv.notify_all();
 }
-gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t) {
+gpulink::SwapResult swap_surface(uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint32_t, uint64_t, uint64_t,
+                                 uint32_t, uint64_t) {
   return gpulink::SwapResult::Separate;
 }
-bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { return false; }
+bool present_surface(uint32_t, bool*, uint64_t, uint64_t, uint32_t, uint64_t) { return false; }
+// The swaps shown, then a host with no display: the thread that carries them ends.
+int shown(int*, Shown* out, int max, uint32_t, unsigned) {
+  if (shown_swaps.empty()) return -2;
+  int n = 0;
+  for (; n < max && !shown_swaps.empty(); ++n) {
+    out[n] = shown_swaps.front();
+    shown_swaps.erase(shown_swaps.begin());
+  }
+  return n;
+}
+void frame_thread(bool) {}
 }  // namespace gpu
 
 static int g_changed_calls = 0;
@@ -387,10 +422,8 @@ struct Val {
     return v;
   }
   static Val f32(float f) {
-    Val v;
-    v.kind = kNum;
+    Val v = f64(f);
     v.bits = 31;
-    memcpy(&v.n, &f, 4);
     return v;
   }
   static Val data(std::string x) { Val v; v.kind = kData; v.s = std::move(x); return v; }
@@ -1505,6 +1538,34 @@ static void test_swap() {
   expect("invalid swap result", gpulink::swap_reply(true, released + 2) == Result::Unconfirmed, 1);
   for (uint64_t value = 1; value <= released; ++value)
     expect("acknowledged swap result", gpulink::swap_reply(true, value) == static_cast<Result>(value), 1);
+
+  // The swap asked of a host that may be from before its id and time (ask_swap): `answers` are
+  // the host's, in order, to the forms asked, w the whole request and p the one without them.
+  constexpr int32_t kRefused = static_cast<int32_t>(0xe00002c2), kLost = static_cast<int32_t>(0xe00002d8);
+  auto asked = [&](std::initializer_list<int32_t> answers, bool* plain, int32_t want, const char* forms) {
+    std::string got;
+    auto next = answers.begin();
+    const int32_t result = gpulink::ask_swap(
+        [&](bool whole) {
+          got += whole ? 'w' : 'p';
+          return next != answers.end() ? *next++ : -1;
+        },
+        kRefused, plain);
+    expect("swap asked: the result", result, want);
+    expect("swap asked: the forms it was asked in", got == forms ? 1 : 0, 1);
+  };
+  bool plain = false;
+  asked({0}, &plain, 0, "w");
+  expect("swap asked: a host that takes the whole request is asked nothing else", plain ? 1 : 0, 0);
+  asked({kLost}, &plain, kLost, "w");
+  expect("swap asked: a lost reply is not asked again in any form", plain ? 1 : 0, 0);
+  asked({kRefused, kRefused}, &plain, kRefused, "wp");
+  expect("swap asked: a request refused in both forms says nothing of the host", plain ? 1 : 0, 0);
+  asked({kRefused, 0}, &plain, 0, "wp");
+  expect("swap asked: a host that refuses the whole request takes it without the id and time", plain ? 1 : 0, 1);
+  asked({0}, &plain, 0, "p");
+  asked({kLost}, &plain, kLost, "p");
+  expect("swap asked: and is asked that way from then on", plain ? 1 : 0, 1);
 }
 
 // AppleKeyStore selector 17 (aks_get_device_state) and 35 (aks_get_extended_device_state, read by
@@ -1965,8 +2026,9 @@ int main() {
     expect("padded method reply with scalars", payload == want, 1);
   }
 
-  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask) {
+  auto sendSwap = [&](const uint32_t ids[5], const int32_t dst[4], uint32_t mask, uint64_t requested = 0) {
     std::string inband(0x2d0, '\0');
+    memcpy(&inband[0], &requested, 8);  // timestamp 1: the presentation time asked for
     memcpy(&inband[0x98], ids, 20);
     if (dst) {
       memcpy(&inband[0x11c], dst, 16);
@@ -2244,6 +2306,161 @@ int main() {
            1);
   }
 
+  // The display's frame info (IOMobileFramebuffer's selectors 72 to 74 and notification 3):
+  // the times the swaps were on the glass, which QuartzCore's display timer keeps its beat by.
+  {
+    auto fbMethod = [&](uint32_t selector, std::initializer_list<uint64_t> in, uint32_t scalar_out,
+                        uint32_t inband_out, std::string* name = nullptr, std::vector<uint64_t>* scalars = nullptr) {
+      std::string req, pl;
+      put32(req, selector);
+      put32(req, static_cast<uint32_t>(in.size()));
+      for (uint64_t v : in) put64(req, v);
+      put32(req, 0);  // no struct input
+      put64(req, 0);  // ool_in
+      put64(req, 0);  // ool_in_size
+      put32(req, inband_out);
+      put32(req, scalar_out);
+      put64(req, 0);  // ool_addr
+      put64(req, 0);  // ool_out
+      int32_t ret = ask(2865, static_cast<uint32_t>(fb_conn), req, &pl, mig::Kobj::kIoConnect);
+      if (ret) return ret;
+      std::string bytes = inbandFrom(pl);
+      if (name) *name = std::string(bytes.c_str());
+      size_t at = 4 + ((bytes.size() + 3) & ~size_t{3});
+      if (scalars && at + 4 <= pl.size()) {
+        scalars->assign(u32At(pl, at), 0);
+        if (at + 4 + scalars->size() * 8 <= pl.size()) memcpy(scalars->data(), pl.data() + at + 4, scalars->size() * 8);
+      }
+      return ret;
+    };
+    const uint64_t interval = commpage::kFrequency / 60;
+    std::string name;
+    std::vector<uint64_t> told;
+
+    // Nothing tells when a swap was on the glass without the GPU's host: no value is named,
+    // and the compositor's timer runs free.
+    expect("frame info: asked of a display no host shows", fbMethod(74, {0}, 2, 0x40, &name, &told), 0);
+    expect("frame info: no value without a host", told.size() == 2 && told[0] == 0 && name.empty() ? 1 : 0, 1);
+    expect("frame info: no queue without a host",
+           hid_request(2863, mig::Kobj::kIoConnect, fb_conn, 3).ret, static_cast<int32_t>(0xe00002c7));
+
+    gpu::hosted = true;
+    expect("frame info: the first value", fbMethod(74, {0}, 2, 0x40, &name, &told), 0);
+    expect("frame info: two values, by a data queue", told.size() == 2 && told[0] == 2 && told[1] == 1 ? 1 : 0, 1);
+    expect("frame info: value 0 is the presentation time", name == "Presentation_time" ? 1 : 0, 1);
+    expect("frame info: the second value", fbMethod(74, {1}, 2, 0x40, &name), 0);
+    expect("frame info: value 1 is the presentation asked for", name == "Requested_presentation" ? 1 : 0, 1);
+    expect("frame info: no third value", fbMethod(74, {2}, 2, 0x40), static_cast<int32_t>(0xe00002c2));
+
+    // As the framework sets it up: the queue's port and memory, the values wanted, then on.
+    auto port = hid_request(2818, mig::Kobj::kIoConnect, fb_conn, 3);
+    auto mapped = hid_request(2863, mig::Kobj::kIoConnect, fb_conn, 3);
+    uint64_t addr = 0, size = 0;
+    if (mapped.payload.size() >= 16) {
+      memcpy(&addr, mapped.payload.data(), 8);
+      memcpy(&size, mapped.payload.data() + 8, 8);
+    }
+    expect("frame info: the queue's port and memory", port.ret == 0 && mapped.ret == 0 && addr && size == 0x4000 ? 1 : 0, 1);
+    const uint32_t* queue = reinterpret_cast<const uint32_t*>(addr);
+    if (!queue) return 1;
+    expect("frame info: an empty queue of its size", queue[0] == 0x4000 - 12 - 28 && queue[1] == queue[2] ? 1 : 0, 1);
+    // The next entry of the queue, as the framework reads one: its size, then 64-bit words.
+    uint32_t read_to = queue[2];
+    std::vector<uint64_t> words;
+    auto report = [&]() {
+      words.clear();
+      if (queue[2] == read_to) return false;
+      uint32_t bytes = 0;
+      const uint8_t* entry = reinterpret_cast<const uint8_t*>(queue + 3) + read_to;
+      memcpy(&bytes, entry, 4);
+      words.assign(bytes / 8, 0);
+      memcpy(words.data(), entry + 4, bytes);
+      read_to += 4 + bytes;
+      return true;
+    };
+    const uint32_t off_ids[5] = {20, 7, 0, 0, 0};
+    commpage::now = 100 * interval + 5;
+    expect("frame info: a swap before it is on", sendSwap(off_ids, zero_dst, 1, 1), 0);
+    expect("frame info: nothing told while off", report() ? 1 : 0, 0);
+
+    const int spawned = g_thread_spawns;
+    expect("frame info: the values wanted", fbMethod(73, {3, 3}, 0, 0), 0);
+    expect("frame info: on", fbMethod(72, {0x1000, 0x2000, 3, 0}, 0, 0), 0);
+    expect("frame info: a thread carries the host's reports", g_thread_spawns, spawned + 1);
+    void* (*carry)(void*) = g_thread_body;
+    if (!carry) return 1;
+
+    // A swap the host does not show (the panel link carries it) is told of at once, at the
+    // last beat of a clock from mach time 0: the timer stays where it runs with no report.
+    const uint32_t first_ids[5] = {21, 7, 0, 0, 0};
+    expect("frame info: a swap the panel link carries", sendSwap(first_ids, zero_dst, 1, 101 * interval), 0);
+    expect("frame info: told of at once", report() ? 1 : 0, 1);
+    expect("frame info: the report's values and swap", words.size() == 4 && words[0] == 3 && words[1] == 21 ? 1 : 0, 1);
+    expect("frame info: at the last beat from time 0", words.size() == 4 && words[2] == 100 * interval ? 1 : 0, 1);
+    expect("frame info: what the swap asked for", words.size() == 4 && words[3] == 101 * interval ? 1 : 0, 1);
+
+    // Swaps the host's screen has shown are told of with the screen's times, each less the lead
+    // its compositor took the frame by: the beat falls where the compositor takes a frame.
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t start_ns = static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec) -
+                              2000000000ull;
+    auto ticks = [](uint64_t ns) { return ns * commpage::kTimebaseDenom / commpage::kTimebaseNumer; };
+    // `count` swaps from `swap` on, a refresh apart on the glass, each taken `lead_ns` before:
+    // how many were told of `off_ns` before their time on the glass (the clock is read twice to
+    // make a mach time of one of its own, so by up to the time between the two reads after).
+    uint32_t frame = 0;
+    auto shows = [&](uint32_t swap, uint32_t count, uint64_t lead_ns, uint64_t off_ns) {
+      for (uint32_t i = 0; i < count; ++i)
+        gpu::shown_swaps.push_back({swap + i, start_ns + (frame + i) * 16666667ull, lead_ns});
+      carry(nullptr);
+      int32_t right = 0;
+      for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t want = ticks(start_ns + (frame + i) * 16666667ull - off_ns);
+        right += report() && words.size() == 3 && words[0] == 1 && words[1] == swap + i && words[2] >= want &&
+                 words[2] - want < ticks(200000);
+      }
+      frame += count;
+      return right;
+    };
+    commpage::follows_clock = true;
+    expect("frame info: swaps the screen showed, at their times less the lead", shows(22, 15, 10000000, 10000000), 15);
+    // The lead wobbles with the compositor's wake: under a sixteenth of a refresh it is not
+    // followed, so the beat stays as steady as the panel's own times; past that it is.
+    expect("frame info: a lead that wobbles is not followed", shows(37, 15, 10500000, 10000000), 15);
+    expect("frame info: a lead that moved is, once most frames have it", shows(52, 7, 12000000, 10000000), 7);
+    expect("frame info: the frame it is followed at", shows(59, 1, 12000000, 12000000), 1);
+    expect("frame info: and from then on", shows(60, 7, 12000000, 12000000), 7);
+
+    // A time the lead would put after now is told as now (QuartzCore takes none yet to come),
+    // and no time goes back.
+    commpage::follows_clock = false;
+    commpage::now = ticks(start_ns + 10000000000ull);
+    gpu::shown_swaps = {{70, start_ns + 5000000000ull, 12000000}, {71, start_ns, 12000000}};
+    {
+      // The stub's clock stands still while the host's runs: 5 s after the start is yet to come.
+      carry(nullptr);
+      expect("frame info: no time yet to come", report() && words.size() == 3 && words[2] == commpage::now ? 1 : 0, 1);
+      expect("frame info: no time before the last", report() && words.size() == 3 && words[2] == commpage::now ? 1 : 0, 1);
+    }
+
+    // A swap whose time nothing tells keeps the beat the times before it set.
+    const uint64_t last = commpage::now;
+    gpu::shown_swaps = {{72, 0, 0}};
+    commpage::now = last + 3 * interval + 7;
+    carry(nullptr);
+    expect("frame info: a swap with no time, on the beat kept",
+           report() && words.size() == 3 && words[1] == 72 && words[2] == last + 3 * interval ? 1 : 0, 1);
+
+    // Off: nothing more is told.
+    expect("frame info: off", fbMethod(72, {0, 0, 3, 0}, 0, 0), 0);
+    const uint32_t last_ids[5] = {28, 7, 0, 0, 0};
+    expect("frame info: a swap after it is off", sendSwap(last_ids, zero_dst, 1, 1), 0);
+    expect("frame info: nothing told once off", report() ? 1 : 0, 0);
+    gpu::hosted = false;
+    commpage::now = 0;
+  }
+
   // IOPlatformExpertDevice matching & serial number exposure (libMobileGestalt / AboutSettings).
   auto checkStr = [&](const char* what, const std::string& got, const std::string& want) {
     if (got != want) {
@@ -2357,6 +2574,96 @@ int main() {
   iokit::set_serial("");
   checkStr("restored default IOPlatformSerialNumber",
            propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+
+  // With a persisted per-installation device-identity under /private/var, IOKit exposes
+  // its serial, MLB, and UUID, while --serial still takes precedence and clearing restores
+  // the installation's persisted serial (not the legacy fallback).
+  {
+    mkdir((std::string(root) + "/private").c_str(), 0755);
+    mkdir((std::string(root) + "/private/var").c_str(), 0755);
+    bool created = false;
+    device_id::init(&created);
+    expect("device_id active after init with /private/var", device_id::active() && created ? 1 : 0, 1);
+    iokit::set_serial("");
+    const std::string wantSerialXml = std::string("<string>") + device_id::serial() + "</string>";
+    const std::string wantUuidXml = std::string("<string>") + device_id::uuid_str() + "</string>";
+    const std::string wantMlbBytes = std::string(device_id::mlb()) + std::string("\0", 1);
+    checkStr("persisted IOPlatformSerialNumber on IOPlatformExpertDevice",
+             propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
+    checkStr("persisted IOPlatformUUID on IOPlatformExpertDevice",
+             propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+    checkStr("persisted IOPlatformUUID on AppleARMPE",
+             propXml(armNode, "IOPlatformUUID"), wantUuidXml);
+    checkStr("persisted mlb-serial-number on IOPlatformExpertDevice",
+             propBytes(pedNode, "mlb-serial-number"), wantMlbBytes);
+
+    iokit::set_serial("C02OVERRIDE797");
+    checkStr("override still wins over device-identity",
+             propXml(pedNode, "IOPlatformSerialNumber"), "<string>C02OVERRIDE797</string>");
+    checkStr("override preserves persisted IOPlatformUUID",
+             propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+    iokit::set_serial("");
+    checkStr("clearing override restores persisted serial",
+             propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
+
+    // If an existing device-identity becomes unreadable after the registry was populated with
+    // the generated identity, preserve the file AND apply the same model-specific fallback
+    // across IOKit and BSD (gethostuuid) so IOPlatformUUID and serial still agree on both
+    // iPhone and macOS roots.
+    if (geteuid() != 0) {
+      auto fmtUuid = [](const uint8_t b[16]) {
+        char buf[37];
+        snprintf(buf, sizeof buf,
+                 "%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+                 b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+        return std::string("<string>") + buf + "</string>";
+      };
+      const std::string idPath = std::string(root) + "/private/var/db/idroid/device-identity";
+      expect("chmod 0000 device-identity", chmod(idPath.c_str(), 0000), 0);
+      device_id::init();
+      expect("unreadable device-identity sets read_failed and inactive",
+             !device_id::active() && device_id::read_failed() ? 1 : 0, 1);
+
+      // iPhone root fallback: IOKit matches literal iPhone UUID/serial and BSD gethostuuid bytes.
+      g_test_mac = false;
+      iokit::set_serial("");
+      const std::string iphoneUuidXml = "<string>6B0E3C9A-1D27-4F2A-9C11-D27A00000001</string>";
+      checkStr("unreadable iPhone IOPlatformExpertDevice UUID matches iPhone fallback",
+               propXml(pedNode, "IOPlatformUUID"), iphoneUuidXml);
+      checkStr("unreadable iPhone AppleARMPE UUID matches iPhone fallback",
+               propXml(armNode, "IOPlatformUUID"), iphoneUuidXml);
+      checkStr("unreadable iPhone BSD gethostuuid bytes match IOKit UUID",
+               fmtUuid(device_id::uuid_bytes(false)), iphoneUuidXml);
+      checkStr("unreadable iPhone serial matches iPhone fallback",
+               propXml(pedNode, "IOPlatformSerialNumber"), "<string>F2LXJ0NN0D27</string>");
+
+      // Mac root fallback: IOKit matches literal Mac UUID/serial and BSD gethostuuid bytes.
+      g_test_mac = true;
+      iokit::set_serial("");
+      const std::string macUuidXml = "<string>6B0E3C9A-DAC0-4F2A-9C11-DAC000000001</string>";
+      checkStr("unreadable Mac IOPlatformExpertDevice UUID matches Mac fallback",
+               propXml(pedNode, "IOPlatformUUID"), macUuidXml);
+      checkStr("unreadable Mac AppleARMPE UUID matches Mac fallback",
+               propXml(armNode, "IOPlatformUUID"), macUuidXml);
+      checkStr("unreadable Mac BSD gethostuuid bytes match IOKit UUID",
+               fmtUuid(device_id::uuid_bytes(true)), macUuidXml);
+      checkStr("unreadable Mac serial matches Mac fallback",
+               propXml(pedNode, "IOPlatformSerialNumber"), "<string>C02MAC00IDRD</string>");
+      g_test_mac = false;
+
+      expect("restore 0644 device-identity", chmod(idPath.c_str(), 0644), 0);
+      device_id::init();
+      expect("readable device-identity restored active",
+             device_id::active() && !device_id::read_failed() ? 1 : 0, 1);
+      iokit::set_serial("");
+      checkStr("restored identity matches original IOPlatformUUID",
+               propXml(pedNode, "IOPlatformUUID"), wantUuidXml);
+      checkStr("restored identity matches original serial",
+               propXml(pedNode, "IOPlatformSerialNumber"), wantSerialXml);
+    }
+    device_id::reset_for_test();
+  }
 
   // IOSurfaceRoot selector 0 surface_props() parsing of IOSurfacePlaneExtendedPixelsOn*.
   {

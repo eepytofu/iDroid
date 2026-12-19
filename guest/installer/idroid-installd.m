@@ -787,8 +787,53 @@ static void scan(void) {
   registerJBApps();
 }
 
+// The stock manager on 24B156 connects to bluetoothd asynchronously. Only
+// request OFF when Android cannot provide the radio. iOS owns the user's
+// choice to turn it on, and persists both settings itself.
+@interface IDroidBluetoothManager : NSObject
++ (instancetype)sharedInstance;
++ (void)setSharedInstanceQueue:(dispatch_queue_t)queue;
+- (BOOL)available;
+- (BOOL)powered;
+- (BOOL)setPowered:(BOOL)powered;
+@end
+
+static void turnOffWhenReady(IDroidBluetoothManager *manager, dispatch_queue_t queue, int tries) {
+  if ([manager available]) {
+    if ([manager powered]) [manager setPowered:NO];
+  } else if (tries > 0) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), queue, ^{
+      turnOffWhenReady(manager, queue, tries - 1);
+    });
+  }
+}
+
+static void turnOffGuestBluetooth(void) {
+  int supported = 0;
+  size_t size = sizeof supported;
+  if (sysctlbyname("kern.idroid.bluetooth", &supported, &size, NULL, 0) || !supported) return;
+  static dispatch_queue_t queue;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{ queue = dispatch_queue_create("dev.idroid.bluetooth", DISPATCH_QUEUE_SERIAL); });
+  dispatch_async(queue, ^{
+    static IDroidBluetoothManager *manager;
+    if (!manager) {
+      dlopen("/System/Library/PrivateFrameworks/BluetoothManager.framework/BluetoothManager", RTLD_LAZY);
+      Class cls = NSClassFromString(@"BluetoothManager");
+      if (![cls respondsToSelector:@selector(setSharedInstanceQueue:)] ||
+          ![cls respondsToSelector:@selector(sharedInstance)]) return;
+      [cls setSharedInstanceQueue:queue];
+      manager = [cls sharedInstance];
+    }
+    if ([manager respondsToSelector:@selector(available)] && [manager respondsToSelector:@selector(powered)] &&
+        [manager respondsToSelector:@selector(setPowered:)])
+      turnOffWhenReady(manager, queue, 15);
+  });
+}
+
 // Only fixed actions and Settings pages are accepted.
 static void runAction(char command) {
+  if (command == 'B') { turnOffGuestBluetooth(); return; }
   if (command == 'D') { checkNetwork(); return; }
   if (command == 'R' || command == 'r') {
     const char *what = command == 'R' ? "lock" : "unlock";

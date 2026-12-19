@@ -50,6 +50,12 @@ public class BootStatsTest {
         expect(next, 560001, null);
     }
 
+    private static void checkPanelSpec(String base, java.util.List<String> extra, String expected) {
+        String got = BootStats.resolvePanelSpec(base, extra);
+        if (!expected.equals(got))
+            throw new AssertionError("panel spec for " + extra + ": expected " + expected + " got " + got);
+    }
+
     public static void main(String[] args) {
         slowBoot();
         java.util.List<String> filtered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
@@ -121,6 +127,55 @@ public class BootStatsTest {
             throw new AssertionError("stale sample after resume");
         b.sample(11100, 60, 60);
         if (b.fps != 20 || b.displayHz != 60 || b.first != 2100) throw new AssertionError();
+
+        // Effective macOS panel spec: last valid --panel before the program wins, like kernel/main.cpp.
+        String base = "2560x1920@440";
+        checkPanelSpec(base, java.util.Collections.<String>emptyList(), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--panel", "1920x1080@160", "--panel", "2560x1600@227"), "2560x1600@227");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--panel", "1920x1080@160", "--panel", "10x10@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@50"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "1920x1080@abc"), "1920x1080@440");
+        checkPanelSpec(base, java.util.Arrays.asList("--panel", "5000x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList("--panel"), base);
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--sileo", "--panel", "1920x1080@160"), "1920x1080@160");
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "--only", "--panel", "1920x1080@160"), base);
+        checkPanelSpec(base, java.util.Arrays.asList(
+                "/bin/example", "--panel", "1920x1080@160"), base);
+
+        // Restart comparison: an unchanged persistent override must not prompt a restart.
+        java.util.List<String> persistentOverride =
+                java.util.Arrays.asList("--panel", "1920x1080@160");
+        String runningOverride = BootStats.resolvePanelSpec(base, persistentOverride);
+        String nextOverride = BootStats.resolvePanelSpec(base, persistentOverride);
+        if (BootStats.macDesktopRestartNeeded(runningOverride, nextOverride))
+            throw new AssertionError("unchanged persistent --panel override prompted a restart");
+        if (!BootStats.macDesktopRestartNeeded(runningOverride, base))
+            throw new AssertionError("changing the desktop preset must prompt a restart");
+        if (BootStats.macDesktopRestartNeeded(null, base))
+            throw new AssertionError("not running: open without a restart prompt");
+        if (!BootStats.macDesktopRestartNeeded("", base))
+            throw new AssertionError("unknown running spec: offer the restart prompt");
+
+        // Input-device options take six values; scanners must skip all of them.
+        for (String flag : new String[]{"--keyboard", "--mouse", "--gamepad"}) {
+            if (BootStats.optionWidth(flag) != 7) throw new AssertionError("width 7 for " + flag);
+            java.util.List<String> cmd = new java.util.ArrayList<>(java.util.Arrays.asList(
+                    "ikernel", flag, "0", "1", "2", "3", "uuid", "name", "--gpu", "@host"));
+            if (!BootStats.requestsGpu(cmd)) throw new AssertionError("GPU after " + flag);
+            java.util.List<String> deviceFiltered = BootStats.withoutPhonePackageFlags(java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--sileo", "--tweaks", "--gpu", "@host"));
+            if (!deviceFiltered.equals(java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--gpu", "@host")))
+                throw new AssertionError("device args after " + flag + ": " + deviceFiltered);
+            checkPanelSpec(base, java.util.Arrays.asList(
+                    flag, "0", "1", "2", "3", "uuid", "name", "--panel", "1920x1080@160"), "1920x1080@160");
+        }
         System.out.println("BootStats OK");
     }
 }

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1233,6 +1234,108 @@ func TestBookassetdReenabled(t *testing.T) {
 		if _, present := job[eager]; present {
 			t.Errorf("%s kept eager key %s after prune", label, eager)
 		}
+	}
+}
+
+// healthd answers Settings > Emergency SOS for the Medical ID's emergency contacts: it stays
+// in launchd.plist, on demand, and an existing root's disabled.plist loses it (issue #2229).
+func TestHealthdOnDemand(t *testing.T) {
+	const label = "com.apple.healthd"
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+	}
+	reenabled := false
+	for _, l := range launchdReenabledLabels {
+		reenabled = reenabled || l == label
+	}
+	if !reenabled {
+		t.Errorf("%s is missing from launchdReenabledLabels", label)
+	}
+	doc := map[string]any{"LaunchDaemons": map[string]any{
+		"/System/Library/LaunchDaemons/com.apple.healthd.plist": map[string]any{
+			"Label":        label,
+			"RunAtLoad":    true,
+			"KeepAlive":    true,
+			"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+			"MachServices": map[string]any{"com.apple.healthd.server": true},
+		},
+	}}
+	pruneLaunchdDoc(doc)
+	job, ok := doc["LaunchDaemons"].(map[string]any)["/System/Library/LaunchDaemons/com.apple.healthd.plist"].(map[string]any)
+	if !ok {
+		t.Fatalf("%s was removed from LaunchDaemons", label)
+	}
+	if _, ok := job["MachServices"]; !ok {
+		t.Errorf("%s lost its MachServices", label)
+	}
+	for _, eager := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, present := job[eager]; present {
+			t.Errorf("%s kept %s: it would start without being asked", label, eager)
+		}
+	}
+
+	// A root pruned before has it in disabled.plist: it comes off.
+	db := filepath.Join(t.TempDir(), "com.apple.xpc.launchd")
+	if err := os.MkdirAll(db, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old, err := plist.MarshalIndent(map[string]any{label: true}, plist.XMLFormat, "\t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(db, "disabled.plist"), old, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := disableDaemons(db, false); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(db, "disabled.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var off map[string]any
+	if _, err := plist.Unmarshal(raw, &off); err != nil {
+		t.Fatal(err)
+	}
+	if _, still := off[label]; still {
+		t.Errorf("%s is still disabled on a root that had it so", label)
+	}
+}
+
+// deviceaccessd answers the DeviceAccess session Settings keeps open: it stays in
+// launchd.plist, on demand, and an existing root's disabled.plist loses it.
+func TestDeviceaccessdOnDemand(t *testing.T) {
+	const label = "com.apple.deviceaccessd"
+	const key = "/System/Library/LaunchDaemons/com.apple.deviceaccessd.plist"
+	for _, l := range launchdDisabledLabels {
+		if l == label {
+			t.Errorf("%s is still in launchdDisabledLabels", label)
+		}
+	}
+	reenabled := false
+	for _, l := range launchdReenabledLabels {
+		reenabled = reenabled || l == label
+	}
+	if !reenabled {
+		t.Errorf("%s is missing from launchdReenabledLabels", label)
+	}
+	doc := map[string]any{"LaunchDaemons": map[string]any{key: map[string]any{
+		"Label":        label,
+		"MachServices": map[string]any{"com.apple.DeviceAccess.xpc": true},
+		"LaunchEvents": map[string]any{"com.apple.notifyd.matching": map[string]any{}},
+	}}}
+	pruneLaunchdDoc(doc)
+	job, ok := doc["LaunchDaemons"].(map[string]any)[key].(map[string]any)
+	if !ok {
+		t.Fatalf("%s was removed from LaunchDaemons", label)
+	}
+	if _, ok := job["MachServices"]; !ok {
+		t.Errorf("%s lost its MachServices", label)
+	}
+	if _, ok := job["LaunchEvents"]; ok {
+		t.Errorf("%s kept its LaunchEvents: it would start without being asked", label)
 	}
 }
 
@@ -3318,46 +3421,100 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	if doc["IOGFlags"] != uint64(4) {
 		t.Errorf("IOGFlags = %#v, want 4", doc["IOGFlags"])
 	}
-	// 8.58 made 960x540 @ 2.0x the default on a 1920x1080@160 panel; 10.0 keeps it native.
-	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || ppmm != 10.0 {
-		t.Errorf("target-default-ppmm = %#v, want 10.0", doc["target-default-ppmm"])
+	// The fallback MacBookAir10,1 panel (2560x1600@227) keeps its half-size 2.0x
+	// default, so target-default-ppmm is derived from the panel PPI.
+	if ppmm, ok := doc["target-default-ppmm"].(float64); !ok || math.Abs(ppmm-8.94) > 0.001 {
+		t.Errorf("target-default-ppmm = %#v, want 8.94", doc["target-default-ppmm"])
 	}
+	// Without mac-panel or identity the override follows the default MacBookAir10,1 panel,
+	// 2560x1600, as 12-byte (width, height, 1) entries WindowServer turns into 1x and 2x modes.
 	scales, _ := doc["scale-resolutions"].([]any)
-	if len(scales) != 13 {
-		t.Fatalf("scale-resolutions len = %d, want 13", len(scales))
+	want := [][2]uint32{{2560, 1600}, {2400, 1500}, {2240, 1400}, {2048, 1280}, {1920, 1200}, {1680, 1050}, {1600, 1000}, {1440, 900}, {1280, 800}}
+	if len(scales) != len(want) {
+		t.Fatalf("scale-resolutions len = %d, want %d", len(scales), len(want))
 	}
-	pairs := make([][2]uint32, 0, len(scales))
-	for _, item := range scales {
+	for i, item := range scales {
 		b, ok := item.([]byte)
-		if !ok || len(b) != 8 {
-			t.Fatalf("scale-resolutions entry = %T (len %d), want 8-byte []byte", item, len(b))
+		if !ok || len(b) != 12 {
+			t.Fatalf("scale-resolutions[%d] = %T (len %d), want 12-byte []byte", i, item, len(b))
 		}
-		pairs = append(pairs, [2]uint32{
-			uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]),
-			uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
-		})
+		w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+		h := uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7])
+		flag := uint32(b[8])<<24 | uint32(b[9])<<16 | uint32(b[10])<<8 | uint32(b[11])
+		if w != want[i][0] || h != want[i][1] || flag != 1 {
+			t.Errorf("scale-resolutions[%d] = %dx%d flag %#x, want %dx%d flag 1", i, w, h, flag, want[i][0], want[i][1])
+		}
 	}
-	has := func(w, h uint32) bool {
-		for _, p := range pairs {
-			if p[0] == w && p[1] == h {
-				return true
+
+	// The list follows the booted panel geometry: mac-panel beside the root gets 4:3
+	// resolutions fitting 2560x1920, without other aspects' modes; the identity file is
+	// the fallback (16:9 1920x1080).
+	checkPanel := func(name, macPanel, identity string, wantPPMM float64, want [][2]uint32, reject [][2]uint32) {
+		t.Helper()
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		if err := os.MkdirAll(filepath.Join(root, "System/Library/Caches/idroid"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if macPanel != "" {
+			if err := os.WriteFile(filepath.Join(base, "mac-panel"), []byte(macPanel+"\n"), 0o600); err != nil {
+				t.Fatal(err)
 			}
 		}
-		return false
-	}
-	for _, want := range [][2]uint32{{3840, 2160}, {2880, 1620}, {2560, 1440}, {2560, 1600}, {3440, 1440}, {2340, 1080}, {2400, 1080}} {
-		if !has(want[0], want[1]) {
-			t.Errorf("scale-resolutions missing %dx%d", want[0], want[1])
+		if identity != "" {
+			if err := os.WriteFile(filepath.Join(root, "System/Library/Caches/idroid/identity"), []byte(identity), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := ensureMacDisplayOverride(root); err != nil {
+			t.Fatalf("%s: ensureMacDisplayOverride: %v", name, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(root, "Library/Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-a045"))
+		if err != nil {
+			t.Fatalf("%s: read override: %v", name, err)
+		}
+		var d map[string]any
+		if _, err := plist.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("%s: decode override: %v", name, err)
+		}
+		if ppmm, ok := d["target-default-ppmm"].(float64); !ok || math.Abs(ppmm-wantPPMM) > 0.001 {
+			t.Errorf("%s: target-default-ppmm = %#v, want %v", name, d["target-default-ppmm"], wantPPMM)
+		}
+		arr, _ := d["scale-resolutions"].([]any)
+		if len(arr) != len(want) {
+			t.Fatalf("%s: scale-resolutions len = %d, want %d", name, len(arr), len(want))
+		}
+		for i, item := range arr {
+			b, ok := item.([]byte)
+			if !ok || len(b) != 12 {
+				t.Fatalf("%s: scale-resolutions[%d] = %T (len %d), want 12-byte []byte", name, i, item, len(b))
+			}
+			got := [2]uint32{
+				uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]),
+				uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7]),
+			}
+			if got != want[i] {
+				t.Errorf("%s: scale-resolutions[%d] = %dx%d, want %dx%d", name, i, got[0], got[1], want[i][0], want[i][1])
+			}
+		}
+		for _, r := range reject {
+			for _, item := range arr {
+				b := item.([]byte)
+				w := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3])
+				h := uint32(b[4])<<24 | uint32(b[5])<<16 | uint32(b[6])<<8 | uint32(b[7])
+				if w == r[0] && h == r[1] {
+					t.Errorf("%s: scale-resolutions has foreign-aspect %dx%d", name, w, h)
+				}
+			}
 		}
 	}
-	// Entries 1920px wide or smaller make CoreDisplay pick a scaled default (1280x720 @ 1.0x
-	// or 960x540 @ 2.0x) over the native 1920x1080 @ 1.0x; none may be listed, so that no
-	// HiDPI backing size fits a 1920px-wide or smaller panel.
-	for _, p := range pairs {
-		if p[0] <= 1920 {
-			t.Errorf("scale-resolutions lists %dx%d, which would replace native 1.0x on FHD panels", p[0], p[1])
-		}
-	}
+	checkPanel("mac-panel 4:3", "2560x1920@440", "", 17.32,
+		[][2]uint32{{2560, 1920}, {2400, 1800}, {2304, 1728}, {2240, 1680}, {2048, 1536}, {1920, 1440}, {1600, 1200}, {1440, 1080}, {1280, 960}},
+		[][2]uint32{{1280, 800}, {1920, 1080}, {1280, 720}})
+	checkPanel("identity 16:9", "",
+		"machine=MacBookAir10,1\npanel_width=1920\npanel_height=1080\npanel_ppi=160\n", 12.6,
+		[][2]uint32{{1920, 1080}, {1600, 900}, {1440, 810}, {1280, 720}},
+		[][2]uint32{{1280, 800}, {2560, 1920}})
 
 	// Idempotent rewrite check (mtime must not change).
 	old := time.Now().Add(-time.Hour)
@@ -3382,6 +3539,70 @@ func TestEnsureMacDisplayOverride(t *testing.T) {
 	}
 	if _, err := os.Stat(ovrPath); err != nil {
 		t.Errorf("jobCmd did not create override: %v", err)
+	}
+}
+
+func TestMacDisplayOverrideStartupDefault(t *testing.T) {
+	type mode struct{ lw, lh, pw, ph uint32 }
+	cases := []struct {
+		name                           string
+		w, h, ppi                      uint32
+		wantPPMM                       float64
+		wantLW, wantLH, wantPW, wantPH uint32
+	}{
+		{"Full HD 1920x1080@160", 1920, 1080, 160, 12.6, 1920, 1080, 1920, 1080},
+		{"WUXGA 1920x1200@160", 1920, 1200, 160, 12.6, 1920, 1200, 1920, 1200},
+		{"WXGA 1440x900@144", 1440, 900, 144, 11.34, 1440, 900, 1440, 900},
+		{"HD 1280x720@120", 1280, 720, 120, 9.45, 1280, 720, 1280, 720},
+		{"QHD 2560x1440@220", 2560, 1440, 220, 8.66, 1280, 720, 2560, 1440},
+		{"WQXGA 2560x1600@220", 2560, 1600, 220, 8.66, 1280, 800, 2560, 1600},
+		{"MacBookAir10,1 2560x1600@227", 2560, 1600, 227, 8.94, 1280, 800, 2560, 1600},
+		{"4:3 2560x1920@440", 2560, 1920, 440, 17.32, 1280, 960, 2560, 1920},
+	}
+	for _, c := range cases {
+		ppmm := macTargetDefaultPPMM(c.ppi)
+		if math.Abs(ppmm-c.wantPPMM) > 0.001 {
+			t.Errorf("%s: target-default-ppmm = %v, want %v", c.name, ppmm, c.wantPPMM)
+		}
+		// CoreDisplay chooses the mode whose logical width is closest to the target
+		// points across the panel's physical width. Build the modes each 12-byte
+		// scale-resolutions entry adds (1.0x and its half-size 2.0x mode).
+		target := ppmm / 2 * (float64(c.w) / float64(c.ppi) * 25.4)
+		var modes []mode
+		for _, r := range macScaleResolutions(c.w, c.h) {
+			modes = append(modes, mode{r[0], r[1], r[0], r[1]})
+			modes = append(modes, mode{r[0] / 2, r[1] / 2, r[0], r[1]})
+		}
+		if len(modes) == 0 {
+			t.Fatalf("%s: no generated modes", c.name)
+		}
+		best := math.Inf(1)
+		for _, m := range modes {
+			if d := math.Abs(float64(m.lw) - target); d < best {
+				best = d
+			}
+		}
+		var closest []mode
+		for _, m := range modes {
+			if math.Abs(math.Abs(float64(m.lw)-target)-best) < 1e-6 {
+				closest = append(closest, m)
+			}
+		}
+		found := false
+		for _, m := range closest {
+			if m.lw != c.wantLW || m.lh != c.wantLH {
+				t.Errorf("%s: target %v picks logical %dx%d, want %dx%d", c.name, target, m.lw, m.lh, c.wantLW, c.wantLH)
+			}
+			if m.lw == c.wantLW && m.lh == c.wantLH && m.pw == c.wantPW && m.ph == c.wantPH {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s: target %v does not pick intended mode %dx%d backing %dx%d", c.name, target, c.wantLW, c.wantLH, c.wantPW, c.wantPH)
+		}
+		if c.ppi < 190 && len(closest) != 1 {
+			t.Errorf("%s: native mode is not the unique closest default: %v", c.name, closest)
+		}
 	}
 }
 
@@ -3650,5 +3871,102 @@ func TestRefreshMacLaunchdEnablesMacWifiStack(t *testing.T) {
 	}
 	if job, _ := lds["/System/Library/LaunchDaemons/com.apple.airportd.plist"].(map[string]any); job["LaunchEvents"] == nil {
 		t.Fatal("airportd lost its IO80211Controller LaunchEvents")
+	}
+}
+
+// TestRefreshMacLaunchdKeepsBiometrickitd verifies the upgrade path for roots pruned before
+// the authorization sheet's LocalAuthentication daemon was kept: com.apple.biometrickitd
+// lives only in .orig and must regain its MachServices, still started on demand.
+func TestRefreshMacLaunchdKeepsBiometrickitd(t *testing.T) {
+	if macDisabledDaemons["com.apple.biometrickitd"] {
+		t.Fatal("com.apple.biometrickitd must not be disabled: the authorization sheet needs coreauthd's lookup of it")
+	}
+
+	root := t.TempDir()
+	for _, rel := range []string{
+		"System/Library/xpc",
+		"System/Library/LaunchDaemons",
+		"System/Library/LaunchDaemons.orig",
+	} {
+		if err := os.MkdirAll(filepath.Join(root, rel), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The program is a fixture: pruning keeps a job whose Program is missing, and the real
+	// path is whatever the firmware ships.
+	const program = "/System/Library/CoreServices/biometrickitd"
+	if err := os.MkdirAll(filepath.Join(root, filepath.Dir(program)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, program), []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	job := map[string]any{
+		"Label":       "com.apple.biometrickitd",
+		"Program":     program,
+		"RunAtLoad":   true,
+		"KeepAlive":   map[string]any{"Crashed": true},
+		"MachServices": map[string]any{"com.apple.biometrickitd": true},
+	}
+	raw, err := plist.Marshal(job, plist.XMLFormat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/LaunchDaemons.orig/com.apple.biometrickitd.plist"),
+		raw, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist.orig"),
+		map[string]any{"LaunchDaemons": map[string]any{
+			"/System/Library/LaunchDaemons/com.apple.biometrickitd.plist": job,
+		}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePlist(filepath.Join(root, "System/Library/xpc/launchd.plist"),
+		map[string]any{"LaunchDaemons": map[string]any{}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "System/Library/xpc/.launchd.pruned"),
+		[]byte("mac-12\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := refreshMacLaunchd(root); err != nil {
+		t.Fatalf("refreshMacLaunchd: %v", err)
+	}
+
+	got, err := os.ReadFile(filepath.Join(root, "System/Library/LaunchDaemons/com.apple.biometrickitd.plist"))
+	if err != nil {
+		t.Fatalf("com.apple.biometrickitd.plist not restored: %v", err)
+	}
+	var back map[string]any
+	if _, err := plist.Unmarshal(got, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back["Label"] != "com.apple.biometrickitd" {
+		t.Fatalf("restored job has label %v", back["Label"])
+	}
+	if ms, _ := back["MachServices"].(map[string]any); ms["com.apple.biometrickitd"] != true {
+		t.Fatal("the restored job lost its MachServices: coreauthd's lookup still answers error 3")
+	}
+	if back["RunAtLoad"] != nil || back["KeepAlive"] != nil {
+		t.Fatal("the daemon should stay on demand, not start at boot")
+	}
+
+	rawCache, err := os.ReadFile(filepath.Join(root, "System/Library/xpc/launchd.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc map[string]any
+	if _, err := plist.Unmarshal(rawCache, &doc); err != nil {
+		t.Fatal(err)
+	}
+	lds, _ := doc["LaunchDaemons"].(map[string]any)
+	cached, _ := lds["/System/Library/LaunchDaemons/com.apple.biometrickitd.plist"].(map[string]any)
+	if cached == nil {
+		t.Fatal("com.apple.biometrickitd missing from the launchd.plist cache")
+	}
+	if cached["MachServices"] == nil {
+		t.Fatal("the cached job lost its MachServices")
 	}
 }

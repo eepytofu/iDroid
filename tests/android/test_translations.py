@@ -134,6 +134,12 @@ class TranslationTest(unittest.TestCase):
                 self.write_plurals("values-ru", ("one", text), ("other", "%d"))
                 self.check(error="files: one: unsupported format")
 
+    def test_formatted_default_plural_requires_escaped_percent_in_each_form(self):
+        self.write_plurals("values", ("one", "100%"), ("other", "%d files"))
+        self.check(error="files: one: unsupported format")
+        self.write_plurals("values", ("one", "100%%"), ("other", "%d files"))
+        self.check()
+
     def test_plural_without_arguments_and_escaped_percent(self):
         self.write_plurals("values", ("other", "100% ready"))
         self.write_plurals("values-es", ("other", "100% listo"))

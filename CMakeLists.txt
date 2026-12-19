@@ -27,6 +27,8 @@ add_executable(ikernel
   kernel/commpage.cpp
   kernel/counter.cpp
   kernel/path.cpp
+  kernel/device_id.cpp
+  kernel/rlimit.cpp
   kernel/identity.cpp
   kernel/signals.cpp
   kernel/isa_compat.cpp
@@ -57,6 +59,8 @@ add_executable(ikernel
   kernel/memobj.cpp
   kernel/iokit.cpp
   kernel/battery.cpp
+  kernel/bluetooth.cpp
+  kernel/bluetooth_audio.cpp
   kernel/sensors.cpp
   kernel/torch.cpp
   kernel/wifi.cpp

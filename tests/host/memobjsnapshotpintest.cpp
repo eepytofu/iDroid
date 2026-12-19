@@ -28,7 +28,7 @@ int main() {
     uint64_t size = len, root_id = 0;
     uint32_t port = 0;
     if (memobj::make_entry(&size, src, PROT_READ | 0x200000u, 0, &port) ||
-        ipc::kobject_of(port, &root_id) != mig::Kobj::kMemEntry)
+        entry_of(port, &root_id) != mig::Kobj::kMemEntry)
       fatal("create snapshot pin source");
     ipc::port_deallocate(port);
     if (split) memobj::on_protect(src + len / 2, len / 2, PROT_READ);

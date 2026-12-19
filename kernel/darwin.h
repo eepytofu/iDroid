@@ -44,6 +44,13 @@ inline constexpr int AT_FDCWD_ = -2;
 inline constexpr int AT_EACCESS_ = 0x10;
 inline constexpr int AT_SYMLINK_NOFOLLOW_ = 0x20;
 inline constexpr int AT_REMOVEDIR_ = 0x80;
+// The bits fstatat, and fchmodat and fchownat, take for flags: AT_SYMLINK_NOFOLLOW 0x20,
+// AT_SYMLINK_NOFOLLOW_ANY 0x800, AT_RESOLVE_BENEATH 0x2000 and AT_UNIQUE 0x8000, and of
+// fstatat alone AT_REALDEV 0x200 and AT_FDONLY 0x400. XNU answers EINVAL for any other bit
+// (AT_EACCESS, AT_SYMLINK_FOLLOW and AT_REMOVEDIR are other calls'), before the name is
+// looked at.
+inline constexpr uint32_t AT_STAT_FLAGS_ = 0xae20;
+inline constexpr uint32_t AT_ATTR_FLAGS_ = 0xa820;
 // Apple's rm sends this private flag for directories it may remove without
 // materialising their dataless contents (Darwin AT_REMOVEDIR_DATALESS).
 inline constexpr int AT_REMOVEDIR_DATALESS_ = 0x100;
@@ -97,10 +104,17 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow = t
 // Puts the guest's mode into a host stat result (owner/mode lookups can be skipped when unneeded).
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow = true,
                       bool need_owner = true, bool need_mode = true);
+// The owner and group a file has where none is recorded: the user's home is the user's
+// (mobile:mobile on iOS, darwin:staff on a Mac) and the rest root:wheel.
+struct Owner {
+  uint32_t uid, gid;
+};
+Owner default_owner(const char* host_path, int fd = -1);
 // Guest file owner (kept in an xattr; the host's is the App's). A new file is its creator's.
+// Only default_owner's pair is left unrecorded, and on a Mac only where it is root's; any other
+// pair is recorded, so a file keeps its owner when it moves.
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
-uint32_t default_owner(const char* host_path, int fd = -1);
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
 // Whether mobile may not remove, rename or replace the entry at host_path, which is in an
 // installed app's directory: EACCES_ where the guest's owner and mode of its parent forbid it,

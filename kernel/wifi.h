@@ -80,8 +80,6 @@ struct Command {
 };
 static_assert(sizeof(Command) == 16);
 
-inline constexpr uint8_t kEn0Mac[6] = {0x02, 0xd2, 0x7a, 0x00, 0x00, 0x01};
-
 // Allocates shared arena state; call once before the first fork.
 void init();
 

@@ -19,6 +19,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -390,6 +391,7 @@ constexpr uint32_t kSvcInsn = 0xD4001001u;           // svc #0x80
 constexpr uint32_t kMrsTpidrMask = 0xFFFFFFE0u;
 constexpr uint32_t kMrsTpidrEl0 = 0xD53BD040u;       // mrs xN, tpidr_el0
 constexpr uint32_t kMovFromXzr = 0xAA1F03E0u;        // mov xN, xzr
+constexpr char kCoreCrypto[] = "/usr/lib/system/libcorecrypto.dylib";
 
 bool encode_b(uint64_t from, uint64_t to, uint32_t* out) {
   int64_t delta = static_cast<int64_t>(to - from);
@@ -506,6 +508,18 @@ void patch_pages_words(std::vector<std::pair<uint64_t, uint32_t>>& patches) {
 // fwprep rewrites TPIDRRO_EL0 reads to mov xN, x18. Some callers use x18 as a
 // scratch register across calls into libsystem. Read the current thread's TSD
 // without disturbing the caller's x18, even when it holds a valid address.
+//
+// The prepared instruction is indistinguishable from an ordinary mov. Rely
+// on the platform register convention only in libSystem's component dylibs,
+// in pure __TEXT,__text. Keep corecrypto's self-checked code intact (as in
+// fwprep's codeKeep). Never infer a TSD read from a mov in application code.
+bool is_tsd_library(std::string_view name) {
+  constexpr std::string_view dir = "/usr/lib/system/";
+  if (!name.starts_with(dir) || name == kCoreCrypto) return false;
+  name.remove_prefix(dir.size());
+  return name.starts_with("lib") && name.ends_with(".dylib") && name.find('/') == name.npos;
+}
+
 bool is_tsd_read(uint32_t insn) {
   const uint32_t rd = insn & 31;
   return (insn & 0xFFFFFFE0u) == 0xAA1203E0u && rd != 18 && rd != 31;
@@ -584,7 +598,7 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit") == 0 ||
                    strcmp(name, "/System/Library/Frameworks/IOKit.framework/IOKit") == 0);
     const bool is_pthread = strcmp(name, "/usr/lib/system/libsystem_pthread.dylib") == 0;
-    const bool do_tsd = is_pthread || strcmp(name, "/usr/lib/system/libsystem_platform.dylib") == 0;
+    const bool do_tsd = is_tsd_library(name);
     bool do_tpidr = do_svc || is_pthread ||
                     strcmp(name, "/usr/lib/system/libsystem_malloc.dylib") == 0 ||
                     strcmp(name, "/usr/lib/system/libdispatch.dylib") == 0;
@@ -614,9 +628,11 @@ void patch_shared_cache_fast_svc(std::vector<vm::Range>& tsd_text) {
                 return saddr >= r.lo && saddr < r.hi && ssize <= r.hi - saddr;
               };
               if ((saddr & 3) || !std::any_of(g_exec_maps, g_exec_maps + g_nexec_maps, contains)) continue;
-              // A prepared read is indistinguishable from a plain mov. Restrict
-              // this to pure code in these two libraries, where x18 is reserved.
-              if ((sflags & 0x80000000u) &&
+              const uint64_t seg = rd<uint64_t>(cmds + at + 24);
+              const uint64_t size = rd<uint64_t>(cmds + at + 32);
+              if (saddr >= seg && saddr - seg < size && ssize <= size - (saddr - seg) &&
+                  (sflags & 0x80000000u) &&
+                  !strncmp(reinterpret_cast<const char*>(cmds + at + 8), "__TEXT", 16) &&
                   !strncmp(reinterpret_cast<const char*>(sect), "__text", 16) &&
                   !strncmp(reinterpret_cast<const char*>(sect + 16), "__TEXT", 16))
                 tsd_text.push_back({saddr, saddr + ssize});
@@ -713,7 +729,7 @@ void reserve_pacga_regions() {
   g_pacga_keep = {};
   if (!isa_compat::pacga_stubs()) return;
   // corecrypto's FIPS self-test hashes its own __TEXT (tools/fwprep/cache.go: codeKeep).
-  g_pacga_keep = image_text("/usr/lib/system/libcorecrypto.dylib");
+  g_pacga_keep = image_text(kCoreCrypto);
   for (int i = 0; i < g_nexec_maps && g_npacga_regions < kMaxPacgaRegions; ++i) {
     const uint64_t lo = vm::round_up(g_exec_maps[i].hi);
     if (lo < vm::kSharedRegionBase || lo + kPacgaRegionBytes > vm::kNestingStart) continue;
@@ -834,6 +850,13 @@ void map_shared_cache(const char* guest_dir) {
   std::vector<vm::Range> tsd_text;
   patch_shared_cache_fast_svc(tsd_text);
   make_dynamic_region(guest_dir);
+  {
+    char soft_stamp[path::kMax];
+    if (path::resolve("/System/Library/Caches/idroid/soft-pacga.version", true, soft_stamp) == 0 &&
+        access(soft_stamp, R_OK) == 0) {
+      isa_compat::set_soft_pacga(true);
+    }
+  }
   reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -894,7 +917,8 @@ void patch_pacga(uint64_t site, uint32_t insn) {
     if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) continue;
     uint32_t stub[pacga::kStubBytes / 4], branch;
     const uint64_t at = r.lo + used;
-    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, insn);
+    const uint32_t stub_insn = pacga::decode_soft_pacga(insn);
+    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, stub_insn);
     if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) continue;
     // The stub first, then publish `used`, then the site word: a thread that sees
     // `branch` at `site` also sees the stub in `[r.lo + kRoutineBytes, r.lo + used)`.

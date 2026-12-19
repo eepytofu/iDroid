@@ -29,6 +29,7 @@
 #include "../../kernel/proc.h"
 #include "../../kernel/shm.h"
 #include "../../kernel/signals.h"
+#include "../../kernel/threads.h"
 #include "../../kernel/vm.h"
 
 // Used only by the isolated stale-ticket child, before any helper can run.
@@ -52,6 +53,15 @@ static void* gated_ticket_helper(void*) {
 namespace idroid {
 // signals.cpp's: no thread here is being ended by thread_terminate.
 bool thread_ending() { return false; }
+static void (*g_sig_hook)(ThreadHost*) = nullptr;
+bool guest_signal_has_pending(ThreadHost* th) {
+  const bool pending = th && (__atomic_load_n(&th->pending_sigs, __ATOMIC_ACQUIRE) != 0);
+  if (auto hook = g_sig_hook) {
+    g_sig_hook = nullptr;
+    hook(th);
+  }
+  return pending;
+}
 uint32_t g_log_mask = 0;
 void logf(const char* fmt, ...) {
   va_list ap;
@@ -858,6 +868,736 @@ static bool stale_notification_ticket() {
   }
   int status = 0;
   return waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status);
+}
+
+// Queue limits (MPO_QLIMIT / MACH_PORT_LIMITS_INFO) and MACH_SEND_TIMEOUT / blocking send wakes.
+static void qlimit_and_send_timeout() {
+  struct PortOptions {
+    uint32_t flags;
+    uint32_t qlimit;
+    uint64_t reserved[2];
+  };
+  auto send_once_or_send = [](uint32_t port, uint32_t disp, uint64_t options, uint64_t timeout_ms) {
+    uint8_t msg[24] = {};
+    uint32_t bits = disp;
+    uint32_t size = sizeof msg;
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &size, 4);
+    memcpy(msg + 8, &port, 4);
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1 | options;
+    a.bits = bits;
+    a.send_size = size;
+    a.remote = port;
+    a.id = 0x5151;
+    a.timeout_ms = timeout_ms;
+    a.buf = reinterpret_cast<uint64_t>(msg);
+    return ipc::mach_msg(ctx, a);
+  };
+  auto recv_one = [](uint32_t port) {
+    uint8_t rcv[64 + 68] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs b{};
+    b.options = 2 | 0x100;
+    b.buf = reinterpret_cast<uint64_t>(rcv);
+    b.rcv_size = sizeof rcv;
+    b.rcv_name = port;
+    return ipc::mach_msg(ctx, b);
+  };
+
+  // Invalid MPO_QLIMIT (> 1024) fails before allocating any name or port.
+  {
+    PortOptions bad{};
+    bad.flags = 0x02;  // MPO_QLIMIT
+    bad.qlimit = 1025;
+    int kr = 0;
+    uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&bad), 0, &kr);
+    check(p == 0 && kr == 18 /*KERN_INVALID_VALUE*/, "port_construct rejects qlimit > 1024");
+  }
+
+  // Chromium WaitableEvent pattern: MPO_QLIMIT=1, MPO_INSERT_SEND_RIGHT, non-blocking send.
+  PortOptions opts{};
+  opts.flags = 0x02 | 0x10;  // MPO_QLIMIT | MPO_INSERT_SEND_RIGHT
+  opts.qlimit = 1;
+  int kr = 0;
+  uint32_t p = ipc::port_construct(reinterpret_cast<uint64_t>(&opts), 0x1234, &kr);
+  check(p != 0 && kr == 0, "port_construct with MPO_QLIMIT=1");
+
+  int32_t limits[1] = {-1};
+  uint32_t lcnt = 1;
+  check(ipc::port_get_attributes(p, 1 /*MACH_PORT_LIMITS_INFO*/, reinterpret_cast<uint64_t>(limits),
+                                 reinterpret_cast<uint64_t>(&lcnt)) == 0 &&
+            lcnt == 1 && limits[0] == 1,
+        "port_get_attributes(LIMITS_INFO) reports qlimit=1");
+  int32_t status[10] = {};
+  uint32_t scnt = 10;
+  check(ipc::port_get_attributes(p, 2 /*MACH_PORT_RECEIVE_STATUS*/, reinterpret_cast<uint64_t>(status),
+                                 reinterpret_cast<uint64_t>(&scnt)) == 0 &&
+            scnt == 10 && status[3] == 1,
+        "port_get_attributes(RECEIVE_STATUS) reports qlimit=1");
+
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: first non-blocking send succeeds");
+  uint32_t refs_before = 0;
+  check(ipc::port_get_refs(ipc::current_task(), p, 0 /*SEND*/, &refs_before) == 0 && refs_before == 1,
+        "qlimit=1: send right count before timed-out MOVE_SEND");
+  check(send_once_or_send(p, 17 /*MOVE_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_SEND_TIMED_OUT,
+        "qlimit=1: second non-blocking send returns MACH_SEND_TIMED_OUT");
+  uint32_t refs_after = 0;
+  check(ipc::port_get_refs(ipc::current_task(), p, 0 /*SEND*/, &refs_after) == 0 && refs_after == 1,
+        "qlimit=1: timed-out MOVE_SEND does not consume send right");
+
+  // Send-once always bypasses qlimit on XNU.
+  check(send_once_or_send(p, 21 /*MAKE_SEND_ONCE*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: MAKE_SEND_ONCE bypasses full queue");
+  check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(p) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: drain queued and send-once messages");
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=1: send succeeds again after drain");
+
+  // Malformed complex messages on a full queue fail validation instead of timing out or blocking.
+  {
+    uint8_t bad_small[24] = {};
+    uint32_t cbits = 0x80000000u | 19;  // COMPLEX | COPY_SEND
+    uint32_t csize = sizeof bad_small;
+    memcpy(bad_small, &cbits, 4);
+    memcpy(bad_small + 4, &csize, 4);
+    memcpy(bad_small + 8, &p, 4);
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1 | 0x10;
+    a.bits = cbits;
+    a.send_size = csize;
+    a.remote = p;
+    a.buf = reinterpret_cast<uint64_t>(bad_small);
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_MSG_TOO_SMALL,
+          "qlimit=1: 24-byte complex message on full queue returns MACH_SEND_MSG_TOO_SMALL");
+
+    uint8_t bad_type[24 + 4 + 16] = {};
+    csize = sizeof bad_type;
+    uint32_t one = 1;
+    memcpy(bad_type, &cbits, 4);
+    memcpy(bad_type + 4, &csize, 4);
+    memcpy(bad_type + 8, &p, 4);
+    memcpy(bad_type + 24, &one, 4);
+    bad_type[28 + 11] = 7;  // invalid descriptor type
+    a.send_size = csize;
+    a.buf = reinterpret_cast<uint64_t>(bad_type);
+    check(ipc::mach_msg(ctx, a) == ipc::MACH_SEND_INVALID_TYPE,
+          "qlimit=1: invalid descriptor type on full queue returns MACH_SEND_INVALID_TYPE");
+  }
+
+  // Positive timeout on full queue times out cleanly.
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 20) == ipc::MACH_SEND_TIMED_OUT,
+        "qlimit=1: positive MACH_SEND_TIMEOUT expires when full");
+
+  // Pending MACH_NOTIFY_SEND_POSSIBLE (66): silent while full, fires when queue opens or dies.
+  {
+    uint32_t np = ipc::port_allocate(1), prev = 0;
+    check(np != 0, "send_possible: allocate notify port");
+    check(ipc::port_request_notification(p, 66, 1, np, 21 /*MAKE_SEND_ONCE*/, &prev) == 0 && prev == 0,
+          "send_possible: arm sync=1 on full queue");
+    check(recv_one(np) == ipc::MACH_RCV_TIMED_OUT,
+          "send_possible: stays pending while queue is full");
+    check(recv_one(p) == ipc::MACH_MSG_SUCCESS, "send_possible: receive drains queue");
+    uint8_t nbuf[64 + 68] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs nb{};
+    nb.options = 2 | 0x100;
+    nb.buf = reinterpret_cast<uint64_t>(nbuf);
+    nb.rcv_size = sizeof nbuf;
+    nb.rcv_name = np;
+    uint32_t nid = 0, nval = 0;
+    check(ipc::mach_msg(ctx, nb) == ipc::MACH_MSG_SUCCESS, "send_possible: fired after receive");
+    memcpy(&nid, nbuf + 20, 4);
+    memcpy(&nval, nbuf + 32, 4);
+    check(nid == 66 && nval == p, "send_possible: notification carries msgid 66 and port name");
+
+    // Re-arm on full queue, then raise qlimit to fire.
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS, "send_possible: refill queue");
+    check(ipc::port_request_notification(p, 66, 1, np, 21, &prev) == 0 && prev == 0,
+          "send_possible: re-arm sync=1 on full queue");
+    check(recv_one(np) == ipc::MACH_RCV_TIMED_OUT, "send_possible: silent before qlimit raise");
+    int32_t ql2_tmp = 2;
+    check(ipc::port_set_attributes(p, 1, &ql2_tmp, 1) == 0, "send_possible: raise qlimit to 2");
+    check(ipc::mach_msg(ctx, nb) == ipc::MACH_MSG_SUCCESS, "send_possible: fired after qlimit raise");
+    memcpy(&nid, nbuf + 20, 4);
+    check(nid == 66, "send_possible: qlimit raise notification carries msgid 66");
+
+    // Cancel pending send-possible, then verify DEAD_NAME when destroyed while armed.
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS, "send_possible: fill slot 2");
+    check(ipc::port_request_notification(p, 66, 1, np, 21, &prev) == 0 && prev == 0,
+          "send_possible: arm before cancel");
+    check(ipc::port_request_notification(p, 66, 1, 0, 21, &prev) == 0 && prev != 0,
+          "send_possible: cancel returns previous notify right");
+    check(ipc::port_deallocate(prev) == 0, "send_possible: deallocate cancelled prev");
+    check(ipc::mach_msg(ctx, nb) == ipc::MACH_MSG_SUCCESS,
+          "send_possible: deallocating cancelled send-once delivers SEND_ONCE");
+    memcpy(&nid, nbuf + 20, 4);
+    check(nid == 71 /*MACH_NOTIFY_SEND_ONCE*/, "send_possible: cancelled prev notification is SEND_ONCE (71)");
+    check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(np) == ipc::MACH_RCV_TIMED_OUT,
+          "send_possible: cancelled request does not fire on receive");
+
+    int32_t ql1_tmp = 1;
+    check(ipc::port_set_attributes(p, 1, &ql1_tmp, 1) == 0, "send_possible: restore qlimit=1");
+    check(recv_one(p) == ipc::MACH_MSG_SUCCESS, "send_possible: drain leftover message");
+
+    // sync=0 registration is unarmed until MACH_SEND_NOTIFY sees backpressure; DEAD_NAME (72) never arms.
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS, "send_possible: fill qlimit=1");
+    check(ipc::port_request_notification(p, 66, 0, np, 21, &prev) == 0 && prev == 0,
+          "send_possible: register sync=0 request");
+    check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(np) == ipc::MACH_RCV_TIMED_OUT,
+          "send_possible: unarmed sync=0 does not fire without MACH_SEND_NOTIFY");
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS, "send_possible: refill qlimit=1");
+    check(send_once_or_send(p, 19, 0x10 | 0x80 /*MACH_SEND_TIMEOUT|MACH_SEND_NOTIFY*/, 0) ==
+              ipc::MACH_SEND_TIMED_OUT,
+          "send_possible: MACH_SEND_NOTIFY on full queue arms sync=0 request");
+    check(recv_one(np) == ipc::MACH_RCV_TIMED_OUT, "send_possible: armed request stays silent while full");
+    check(recv_one(p) == ipc::MACH_MSG_SUCCESS, "send_possible: drain after MACH_SEND_NOTIFY");
+    check(ipc::mach_msg(ctx, nb) == ipc::MACH_MSG_SUCCESS, "send_possible: armed request fires after drain");
+    memcpy(&nid, nbuf + 20, 4);
+    memcpy(&nval, nbuf + 32, 4);
+    check(nid == 66 && nval == p, "send_possible: MACH_SEND_NOTIFY notification carries msgid 66 and port name");
+
+    // DEAD_NAME (72) must not be armed as send-possible by MACH_SEND_NOTIFY.
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS, "send_possible: fill before DEAD_NAME check");
+    check(ipc::port_request_notification(p, 72, 0, np, 21, &prev) == 0 && prev == 0,
+          "send_possible: register DEAD_NAME (72)");
+    check(send_once_or_send(p, 19, 0x10 | 0x80, 0) == ipc::MACH_SEND_TIMED_OUT,
+          "send_possible: MACH_SEND_NOTIFY with DEAD_NAME still times out");
+    check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(np) == ipc::MACH_RCV_TIMED_OUT,
+          "send_possible: DEAD_NAME request is not armed as SEND_POSSIBLE");
+    check(ipc::port_request_notification(p, 72, 0, 0, 21, &prev) == 0 && prev != 0 &&
+              ipc::port_deallocate(prev) == 0,
+          "send_possible: disarm DEAD_NAME right");
+    check(recv_one(np) == ipc::MACH_MSG_SUCCESS, "send_possible: drain cancelled DEAD_NAME notify");
+
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS,
+          "send_possible: keep slot 1 filled before qlimit=2");
+    check(ipc::port_destruct(np, 0, 0) == 0, "send_possible: destroy notify port");
+  }
+
+  // port_set_attributes validation and raising qlimit to 2.
+  int32_t bad_ql = 1025;
+  check(ipc::port_set_attributes(p, 1, &bad_ql, 1) == 18 /*KERN_INVALID_VALUE*/,
+        "port_set_attributes rejects qlimit > 1024");
+  bad_ql = -1;
+  check(ipc::port_set_attributes(p, 1, &bad_ql, 1) == 18 /*KERN_INVALID_VALUE*/,
+        "port_set_attributes rejects negative qlimit");
+  check(ipc::port_set_attributes(0xDEADFFFFu, 1, &bad_ql, 1) == 15 /*KERN_INVALID_NAME*/,
+        "port_set_attributes rejects unknown name");
+  int32_t ql2 = 2;
+  check(ipc::port_set_attributes(p, 1, &ql2, 1) == 0, "port_set_attributes sets qlimit=2");
+  lcnt = 1;
+  check(ipc::port_get_attributes(p, 1, reinterpret_cast<uint64_t>(limits),
+                                 reinterpret_cast<uint64_t>(&lcnt)) == 0 &&
+            limits[0] == 2,
+        "port_get_attributes reflects updated qlimit=2");
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=2: second message fits");
+  check(send_once_or_send(p, 19 /*COPY_SEND*/, 0x10 /*MACH_SEND_TIMEOUT*/, 0) == ipc::MACH_SEND_TIMED_OUT,
+        "qlimit=2: third message times out");
+
+  // Blocking sender wakes when receive frees a slot.
+  struct BlockSend {
+    uint32_t port;
+    std::atomic<bool> started{false};
+    std::atomic<bool> done{false};
+    std::atomic<uint64_t> result{UINT64_MAX};
+  } bs{p};
+  pthread_t th;
+  auto blocker = [](void* arg) -> void* {
+    BlockSend* s = static_cast<BlockSend*>(arg);
+    s->started.store(true, std::memory_order_release);
+    uint8_t msg[24] = {};
+    uint32_t bits = 19, size = sizeof msg;
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &size, 4);
+    memcpy(msg + 8, &s->port, 4);
+    trap::Ctx ctx{};
+    ipc::MsgArgs a{};
+    a.options = 1;
+    a.bits = bits;
+    a.send_size = size;
+    a.remote = s->port;
+    a.id = 0x5252;
+    a.buf = reinterpret_cast<uint64_t>(msg);
+    s->result.store(ipc::mach_msg(ctx, a), std::memory_order_release);
+    s->done.store(true, std::memory_order_release);
+    return nullptr;
+  };
+  auto wait_sender_blocked = [](uint32_t port) {
+    for (int i = 0; i < 4000; ++i) {
+      if (ipc::port_send_waiters(ipc::current_task(), port) > 0) return true;
+      struct timespec ts{0, 500000};
+      nanosleep(&ts, nullptr);
+    }
+    return false;
+  };
+  auto wait_sender_done = [](BlockSend& s) {
+    for (int i = 0; i < 4000; ++i) {
+      if (s.done.load(std::memory_order_acquire)) return true;
+      struct timespec ts{0, 500000};
+      nanosleep(&ts, nullptr);
+    }
+    return false;
+  };
+  auto join_or_fatal = [&](pthread_t tid, BlockSend& s, const char* label) {
+    const bool finished = wait_sender_done(s);
+    check(finished, label);
+    if (!finished) fatal("msgtest: %s timed out before pthread_join", label);
+    pthread_join(tid, nullptr);
+  };
+  check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (receive wake)");
+  check(wait_sender_blocked(p), "qlimit: sender entered send_waiters");
+  check(!bs.done.load(std::memory_order_acquire), "qlimit: sender blocks while full");
+  check(recv_one(p) == ipc::MACH_MSG_SUCCESS, "qlimit: receive one frees slot");
+  join_or_fatal(th, bs, "qlimit: blocked sender woke within timeout after receive");
+  check(bs.result.load(std::memory_order_acquire) == ipc::MACH_MSG_SUCCESS,
+        "qlimit: blocked sender completes after receive");
+  check(recv_one(p) == ipc::MACH_MSG_SUCCESS && recv_one(p) == ipc::MACH_MSG_SUCCESS,
+        "qlimit: drain remaining two messages");
+
+  // Blocking sender wakes when port_set_attributes raises qlimit.
+  check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS &&
+            send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_MSG_SUCCESS,
+        "qlimit=2: refill before raise test");
+  bs.started.store(false);
+  bs.done.store(false);
+  bs.result.store(UINT64_MAX);
+  check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (raise wake)");
+  check(wait_sender_blocked(p), "qlimit: raise-test sender entered send_waiters");
+  int32_t ql3 = 3;
+  check(ipc::port_set_attributes(p, 1, &ql3, 1) == 0, "qlimit: raise to 3 wakes blocked sender");
+  join_or_fatal(th, bs, "qlimit: blocked sender woke within timeout after qlimit raise");
+  check(bs.result.load(std::memory_order_acquire) == ipc::MACH_MSG_SUCCESS,
+        "qlimit: blocked sender completes after qlimit raise");
+
+  // Signal interrupts blocked send wait without consuming rights or queuing a message.
+  {
+    struct sigaction sa{}, old_sa{};
+    sa.sa_handler = [](int) {};
+    sa.sa_flags = 0;  // no SA_RESTART so futex wait returns EINTR
+    check(sigaction(SIGUSR1, &sa, &old_sa) == 0, "qlimit: install non-restarting SIGUSR1 handler");
+    bs.started.store(false);
+    bs.done.store(false);
+    bs.result.store(UINT64_MAX);
+    check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (EINTR)");
+    check(wait_sender_blocked(p), "qlimit: EINTR sender entered send_waiters");
+    for (int i = 0; i < 4000 && !bs.done.load(std::memory_order_acquire); ++i) {
+      pthread_kill(th, SIGUSR1);
+      usleep(500);
+    }
+    join_or_fatal(th, bs, "qlimit: interrupted sender returned within timeout");
+    sigaction(SIGUSR1, &old_sa, nullptr);
+    check(bs.result.load(std::memory_order_acquire) == ipc::MACH_SEND_INTERRUPTED,
+          "qlimit: interrupted send returns MACH_SEND_INTERRUPTED");
+    check(send_once_or_send(p, 19, 0x10, 0) == ipc::MACH_SEND_TIMED_OUT,
+          "qlimit: interrupted send did not enqueue onto full queue");
+  }
+
+  // Armed send_possible fires DEAD_NAME (72), not SEND_POSSIBLE (66), when port dies while full.
+  uint32_t np_dead = ipc::port_allocate(1), prev_dead = 0;
+  check(np_dead != 0 && ipc::port_request_notification(p, 66, 1, np_dead, 21, &prev_dead) == 0,
+        "send_possible: arm on full queue before destroy");
+
+  // Blocking sender wakes with MACH_SEND_INVALID_DEST when receive right is destroyed.
+  bs.started.store(false);
+  bs.done.store(false);
+  bs.result.store(UINT64_MAX);
+  check(pthread_create(&th, nullptr, blocker, &bs) == 0, "qlimit: spawn blocked sender (destroy wake)");
+  check(wait_sender_blocked(p), "qlimit: destroy-test sender entered send_waiters");
+  check(ipc::port_destruct(p, 0, 0) == 0, "qlimit: port_destruct while sender blocked");
+  join_or_fatal(th, bs, "qlimit: blocked sender woke within timeout on destroy");
+  check(bs.result.load(std::memory_order_acquire) == ipc::MACH_SEND_INVALID_DEST,
+        "qlimit: blocked sender gets MACH_SEND_INVALID_DEST on destroy");
+  {
+    uint8_t dbuf[64 + 68] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs db{};
+    db.options = 2 | 0x100;
+    db.buf = reinterpret_cast<uint64_t>(dbuf);
+    db.rcv_size = sizeof dbuf;
+    db.rcv_name = np_dead;
+    uint32_t did = 0;
+    check(ipc::mach_msg(ctx, db) == ipc::MACH_MSG_SUCCESS, "send_possible: dead port delivers notification");
+    memcpy(&did, dbuf + 20, 4);
+    check(did == 72 /*MACH_NOTIFY_DEAD_NAME*/, "send_possible: dead port delivers DEAD_NAME (72)");
+    check(ipc::port_destruct(np_dead, 0, 0) == 0, "send_possible: destroy np_dead");
+  }
+  check(ipc::port_deallocate(p) == 0, "qlimit: deallocate remaining dead name");
+
+  // Blocked send never redirects if its name is destroyed and rebound to a replacement port.
+  {
+    const int me = ipc::current_task();
+    const int32_t cpid = 515;
+    uint32_t p1 = ipc::port_allocate(1), p2 = ipc::port_allocate(1);
+    int32_t ql1 = 1;
+    check(p1 && p2 && ipc::port_set_attributes(p1, 1, &ql1, 1) == 0 &&
+              ipc::port_set_attributes(p2, 1, &ql1, 1) == 0,
+          "rebind: setup qlimit=1 p1 and p2");
+    check(send_once_or_send(p1, 20 /*MAKE_SEND*/, 0x10, 0) == ipc::MACH_MSG_SUCCESS, "rebind: fill p1");
+
+    int child = ipc::task_create_for_spawn(cpid, me);
+    uint32_t ctp = child >= 0 ? ipc::task_port_name(child, cpid) : 0;
+    constexpr uint32_t kChildName = 0x5503;
+    check(child >= 0 && ctp != 0 &&
+              ipc::port_insert_right_task(ctp, kChildName, p1, 20 /*MAKE_SEND*/) == 0,
+          "rebind: insert p1 send right into child at kChildName");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+      ipc::become_task(child);
+      uint64_t rr = send_once_or_send(kChildName, 19 /*COPY_SEND*/, 0, 0);
+      _exit(rr == ipc::MACH_SEND_INVALID_DEST ? 0 : 1);
+    }
+    check(pid > 0, "rebind: fork child sender");
+    check(wait_sender_blocked(p1), "rebind: child entered send_waiters on p1");
+    check(ipc::port_destroy(child, kChildName, cpid) == 0, "rebind: drop kChildName in child");
+    check(ipc::port_insert_right_task(ctp, kChildName, p2, 20 /*MAKE_SEND*/) == 0,
+          "rebind: rebind kChildName in child to empty p2");
+    check(recv_one(p1) == ipc::MACH_MSG_SUCCESS, "rebind: draining p1 wakes child");
+
+    int status = 0;
+    check(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "rebind: blocked child rejects rebound name with MACH_SEND_INVALID_DEST");
+    check(recv_one(p2) == ipc::MACH_RCV_TIMED_OUT, "rebind: replacement port p2 stays empty");
+
+    check(ipc::port_deallocate(ctp) == 0, "rebind: release child task port");
+    ipc::task_destroy(child, cpid);
+    check(ipc::port_destruct(p1, 0, 0) == 0 && ipc::port_destruct(p2, 0, 0) == 0,
+          "rebind: cleanup p1 and p2");
+  }
+
+  // Removing an unread IOKit callback (drop_io_callbacks) wakes a blocked sender.
+  {
+    uint32_t wake = ipc::port_allocate(1), reply = ipc::port_allocate(1);
+    int32_t ql1 = 1;
+    check(wake && reply && ipc::port_set_attributes(wake, 1, &ql1, 1) == 0 &&
+              ipc::port_insert_right(wake, wake, 20 /*MAKE_SEND*/) == 0,
+          "io_drop_wake: setup qlimit=1 wake port");
+    uint64_t key = ipc::io_interest_create(wake, 42);
+    check(key != 0, "io_drop_wake: create io_interest");
+    uint8_t reg[24 + 4 + 12] = {};
+    uint32_t rbits = 0x80000000u, rsz = sizeof reg, rid = 0x601, rndesc = 1;
+    memcpy(reg, &rbits, 4);
+    memcpy(reg + 4, &rsz, 4);
+    memcpy(reg + 20, &rid, 4);
+    memcpy(reg + 24, &rndesc, 4);
+    reg[28 + 10] = 17;
+    reg[28 + 11] = 0;
+    check(ipc::kernel_send(reply, 21 /*MAKE_SEND_ONCE*/, reg, sizeof reg, key) == 0,
+          "io_drop_wake: send registration reply");
+    uint8_t rbuf[256 + 68] = {};
+    trap::Ctx ctx{};
+    ipc::MsgArgs rb{};
+    rb.options = 2 | 0x100;
+    rb.buf = reinterpret_cast<uint64_t>(rbuf);
+    rb.rcv_size = sizeof rbuf;
+    rb.rcv_name = reply;
+    check(ipc::mach_msg(ctx, rb) == ipc::MACH_MSG_SUCCESS, "io_drop_wake: receive registration reply");
+    uint32_t notifier_name = 0;
+    memcpy(&notifier_name, rbuf + 28, 4);
+    uint8_t body[16] = {1, 2, 3, 4};
+    check(notifier_name != 0 && ipc::io_interest_notify(key, 53, body, sizeof body),
+          "io_drop_wake: queue unread callback to fill wake port");
+
+    BlockSend ibs{wake};
+    check(pthread_create(&th, nullptr, blocker, &ibs) == 0, "io_drop_wake: spawn blocked sender");
+    check(wait_sender_blocked(wake), "io_drop_wake: sender entered send_waiters");
+    check(ipc::port_deallocate(notifier_name) == 0,
+          "io_drop_wake: release notifier triggers drop_io_callbacks");
+    join_or_fatal(th, ibs, "io_drop_wake: blocked sender woke within timeout");
+    check(ibs.result.load(std::memory_order_acquire) == ipc::MACH_MSG_SUCCESS,
+          "io_drop_wake: blocked sender completes after callback removal");
+    check(recv_one(wake) == ipc::MACH_MSG_SUCCESS, "io_drop_wake: drain sender's message");
+    check(ipc::port_destruct(wake, 0, 0) == 0 && ipc::port_deallocate(wake) == 0 &&
+              ipc::port_destruct(reply, 0, 0) == 0,
+          "io_drop_wake: cleanup");
+  }
+
+  // Pre-sleep guest signal delivery and deadline-expiry + sequence-change boundaries.
+  {
+    uint32_t dp = ipc::port_allocate(1);
+    int32_t ql1 = 1;
+    check(dp != 0 && ipc::port_set_attributes(dp, 1, &ql1, 1) == 0 &&
+              ipc::port_insert_right(dp, dp, 20 /*MAKE_SEND*/) == 0,
+          "wait_boundary: setup qlimit=1 port");
+    check(send_once_or_send(dp, 19 /*COPY_SEND*/, 0x10, 0) == ipc::MACH_MSG_SUCCESS,
+          "wait_boundary: fill queue");
+
+    // 1. Signal arriving after the pre-sleep pending check invalidates send_seq and returns EINTR.
+    ThreadHost th_host{};
+    uint8_t msg[24] = {};
+    uint32_t bits = 19, size = sizeof msg;
+    memcpy(msg, &bits, 4);
+    memcpy(msg + 4, &size, 4);
+    memcpy(msg + 8, &dp, 4);
+    trap::Ctx sctx{nullptr, &th_host};
+    ipc::MsgArgs sa{};
+    sa.options = 1;
+    sa.bits = bits;
+    sa.send_size = size;
+    sa.remote = dp;
+    sa.id = 0x5301;
+    sa.buf = reinterpret_cast<uint64_t>(msg);
+    idroid::g_sig_hook = [](ThreadHost* cur) {
+      check(cur && __atomic_load_n(&cur->location_wait, __ATOMIC_ACQUIRE) != nullptr,
+            "wait_boundary: pre-sleep hook sees published location_wait");
+      __atomic_store_n(&cur->pending_sigs, 1u, __ATOMIC_RELEASE);
+      if (auto* w = __atomic_load_n(&cur->location_wait, __ATOMIC_ACQUIRE)) shm::wake_all(w);
+    };
+    check(ipc::mach_msg(sctx, sa) == ipc::MACH_SEND_INTERRUPTED,
+          "wait_boundary: pre-sleep signal returns MACH_SEND_INTERRUPTED without sleeping");
+    check(th_host.location_wait == nullptr, "wait_boundary: location_wait cleared after signal interrupt");
+
+    // 2. Sequence change (EAGAIN) after deadline expiry must still time out without consuming MOVE_SEND.
+    static uint32_t g_drain_port = 0;
+    static int g_wait_boundary_hits = 0;
+    g_drain_port = dp;
+    g_wait_boundary_hits = 0;
+    th_host.pending_sigs = 0;
+    uint32_t mbits = 17 /*MOVE_SEND*/;
+    memcpy(msg, &mbits, 4);
+    sa.bits = mbits;
+    sa.options = 1 | 0x10 /*MACH_SEND_TIMEOUT*/;
+    sa.timeout_ms = 40;
+    sa.id = 0x5302;
+    threads::t_constrained_worker = true;
+    threads::g_blocking_enter = [](bool*) {
+      ++g_wait_boundary_hits;
+      threads::g_blocking_enter = nullptr;
+      struct timespec ts{0, 50000000};
+      nanosleep(&ts, nullptr);
+      uint8_t rcv[64 + 68] = {};
+      trap::Ctx rctx{};
+      ipc::MsgArgs rb{};
+      rb.options = 2 | 0x100;
+      rb.buf = reinterpret_cast<uint64_t>(rcv);
+      rb.rcv_size = sizeof rcv;
+      rb.rcv_name = g_drain_port;
+      ipc::mach_msg(rctx, rb);
+    };
+    const uint64_t expired_rc = ipc::mach_msg(sctx, sa);
+    threads::g_blocking_enter = nullptr;
+    threads::t_constrained_worker = false;
+    check(g_wait_boundary_hits == 1,
+          "wait_boundary: expired-deadline test entered shm::wait before dequeue");
+    check(expired_rc == ipc::MACH_SEND_TIMED_OUT,
+          "wait_boundary: expired deadline with EAGAIN sequence change returns MACH_SEND_TIMED_OUT");
+    check(th_host.location_wait == nullptr, "wait_boundary: location_wait cleared after expired retry");
+    uint32_t refs = 0;
+    check(ipc::port_get_refs(ipc::current_task(), dp, 0 /*SEND*/, &refs) == 0 && refs == 1,
+          "wait_boundary: expired retry preserves MOVE_SEND right");
+    check(recv_one(dp) == ipc::MACH_RCV_TIMED_OUT,
+          "wait_boundary: expired retry leaves drained queue empty");
+    check(ipc::port_destruct(dp, 0, 0) == 0 && ipc::port_deallocate(dp) == 0,
+          "wait_boundary: cleanup");
+  }
+}
+
+// Host/task/thread exception port storage, atomic swap, spawn inheritance, and cleanup.
+static void exception_ports_lifecycle() {
+  constexpr uint32_t kBadAccess = 1u << 1;  // EXC_MASK_BAD_ACCESS
+  constexpr uint32_t kCrash = 1u << 10;     // EXC_MASK_CRASH
+  constexpr uint32_t kAll = kBadAccess | kCrash;
+  constexpr int32_t kDefCodes = static_cast<int32_t>(0x80000001u);  // EXCEPTION_DEFAULT | MACH_EXCEPTION_CODES
+  constexpr int32_t kStateId = 3;                                   // EXCEPTION_STATE_IDENTITY
+  constexpr int32_t kArm64State = 6;                                // ARM_THREAD_STATE64
+
+  const int me = ipc::current_task();
+  const int32_t mypid = ipc::pid_of_task(me);
+  ipc::ExceptionPorts ep{};
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, 0, &ep) == 0 && ep.count == 0,
+        "exception_ports: zero mask get returns count=0");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kAll && ep.ports[0] == 0 &&
+            ep.behaviors[0] == 0 && ep.flavors[0] == 0,
+        "exception_ports: empty task get returns coalesced null entry");
+
+  uint32_t h1 = ipc::port_allocate(1), h2 = ipc::port_allocate(1);
+  check(h1 && h2, "exception_ports: allocate handler ports");
+
+  // Invalid mask/behavior rejected without mutating state.
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, 0x1, h1, kDefCodes, kArm64State) == 4,
+        "exception_ports: bit 0 mask rejected with KERN_INVALID_ARGUMENT");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, 1u << 14, h1, kDefCodes, kArm64State) == 4,
+        "exception_ports: bit 14 mask rejected with KERN_INVALID_ARGUMENT");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, 1u << 31, h1, kDefCodes, kArm64State) == 4,
+        "exception_ports: bit 31 mask rejected with KERN_INVALID_ARGUMENT");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kAll | (1u << 31), h1, kDefCodes, kArm64State) == 4,
+        "exception_ports: mixed valid/invalid mask rejected with KERN_INVALID_ARGUMENT");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll | (1u << 31), &ep) == 4,
+        "exception_ports: get rejects unsupported high mask bit");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kAll | (1u << 14), h1, kDefCodes, kArm64State, &ep) == 4,
+        "exception_ports: swap rejects unsupported mask bit 14");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, 6, kArm64State) == 4,
+        "exception_ports: invalid behavior 6 rejected with KERN_INVALID_ARGUMENT");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, 0x10000001, kArm64State) == 4,
+        "exception_ports: unknown behavior flag bit rejected with KERN_INVALID_ARGUMENT");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, 4 /*EXCEPTION_IDENTITY_PROTECTED*/, kArm64State) == 4,
+        "exception_ports: EXCEPTION_IDENTITY_PROTECTED without MACH_EXCEPTION_CODES rejected");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0xDEADFFFFu, kDefCodes, kArm64State) == 17,
+        "exception_ports: dead name rejected with KERN_INVALID_RIGHT");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 &&
+            ep.count == 1 && ep.ports[0] == 0,
+        "exception_ports: rejected calls leave handlers unset");
+
+  // EXCEPTION_STATE_IDENTITY_PROTECTED (5) and EXCEPTION_IDENTITY_PROTECTED|MACH_EXCEPTION_CODES (0x80000004).
+  constexpr int32_t kStateIdProt = 5;
+  constexpr int32_t kIdProtCodes = static_cast<int32_t>(0x80000004u);
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, kStateIdProt, kArm64State) == 0 &&
+            ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kBadAccess, &ep) == 0 &&
+            ep.count == 1 && ep.behaviors[0] == kStateIdProt && ep.flavors[0] == kArm64State,
+        "exception_ports: EXCEPTION_STATE_IDENTITY_PROTECTED registered and retrieved");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release protected send right");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1,
+                                 static_cast<int32_t>(0x80000005u), kArm64State) == 0 &&
+            ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kBadAccess, &ep) == 0 &&
+            ep.count == 1 && ep.behaviors[0] == static_cast<int32_t>(0x80000005u),
+        "exception_ports: EXCEPTION_STATE_IDENTITY_PROTECTED | MACH_EXCEPTION_CODES preserved");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release protected+codes send right");
+
+  // Mandatory flag checks also apply when clearing a handler (new_port == 0), while behavior 0 clears normally.
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0,
+                                 4 /*EXCEPTION_IDENTITY_PROTECTED*/, kArm64State) == 4,
+        "exception_ports: null clear with EXCEPTION_IDENTITY_PROTECTED without CODES rejected");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0,
+                                  0x20000001 /*BACKTRACE_PREFERRED|DEFAULT*/, kArm64State, &ep) == 4,
+        "exception_ports: null swap with BACKTRACE_PREFERRED without CODES rejected");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kBadAccess, &ep) == 0 &&
+            ep.count == 1 && ep.ports[0] != 0 &&
+            ep.behaviors[0] == static_cast<int32_t>(0x80000005u),
+        "exception_ports: rejected null clears preserve installed handler");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release preserved send right");
+
+  // Partial swap over partially unset masks returns both previous handlers and unset null entries;
+  // replaying saved entries restores every requested mask (including resetting previously unset bits to null).
+  ipc::ExceptionPorts saved{};
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h1, kIdProtCodes, kArm64State) == 0 &&
+            ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kAll, h2, kStateId, 1, &saved) == 0 &&
+            saved.count == 2,
+        "exception_ports: swap over partially populated mask returns both set and unset entries");
+  bool saw_h1 = false, saw_null = false;
+  for (uint32_t i = 0; i < saved.count; ++i) {
+    if (saved.masks[i] == kBadAccess && saved.ports[i] != 0 && saved.behaviors[i] == kIdProtCodes)
+      saw_h1 = true;
+    if (saved.masks[i] == kCrash && saved.ports[i] == 0 && saved.behaviors[i] == 0 && saved.flavors[i] == 0)
+      saw_null = true;
+  }
+  check(saw_h1 && saw_null, "exception_ports: swap returned h1 on kBadAccess and null on kCrash");
+  for (uint32_t i = 0; i < saved.count; ++i) {
+    check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, saved.masks[i], saved.ports[i],
+                                   saved.behaviors[i], saved.flavors[i]) == 0,
+          "exception_ports: replay saved swap entry");
+    if (saved.ports[i]) check(ipc::port_deallocate(saved.ports[i]) == 0, "exception_ports: release saved send right");
+  }
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: replay restores set and unset entries separately");
+  bool restored_h1 = false, restored_null = false;
+  for (uint32_t i = 0; i < ep.count; ++i) {
+    if (ep.masks[i] == kBadAccess && ep.ports[i] != 0 && ep.behaviors[i] == kIdProtCodes) restored_h1 = true;
+    if (ep.masks[i] == kCrash && ep.ports[i] == 0) restored_null = true;
+    if (ep.ports[i]) check(ipc::port_deallocate(ep.ports[i]) == 0, "exception_ports: release restored get send right");
+  }
+  check(restored_h1 && restored_null, "exception_ports: replay cleared previously unset kCrash back to null");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0, 0, 0) == 0,
+        "exception_ports: clear kBadAccess after replay");
+
+  // Install h1 on two bits via swap; initial swap returns coalesced null entry for kAll.
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kAll, h1, kDefCodes, kArm64State, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kAll && ep.ports[0] == 0 &&
+            ep.behaviors[0] == 0 && ep.flavors[0] == 0,
+        "exception_ports: initial task swap returns coalesced null previous set");
+
+  // Get groups identical (port, behavior, flavor) bits into one entry.
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 1 &&
+            ep.masks[0] == kAll && ep.ports[0] != 0 && ep.behaviors[0] == kDefCodes &&
+            ep.flavors[0] == kArm64State,
+        "exception_ports: task get groups matching bits");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release send right from get");
+
+  // Swap only kBadAccess to h2: returns old h1 for kBadAccess, leaving kCrash on h1.
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, me, mypid, kBadAccess, h2, kStateId, 1, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kBadAccess && ep.ports[0] != 0 &&
+            ep.behaviors[0] == kDefCodes && ep.flavors[0] == kArm64State,
+        "exception_ports: partial swap returns previous handler for replaced mask");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release old send right from swap");
+
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: task get returns 2 distinct entries after partial swap");
+  check(ipc::port_deallocate(ep.ports[0]) == 0 && ipc::port_deallocate(ep.ports[1]) == 0,
+        "exception_ports: release both get send rights");
+
+  // Spawn inherits parent's exception ports; task_destroy drops only the child's refs;
+  // reusing the child's slot with a new PID rejects stale expected_pid operations.
+  const int32_t cpid = 777;
+  int child = ipc::task_create_for_spawn(cpid, me);
+  check(child >= 0, "exception_ports: spawn child inherits handlers");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, child, cpid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: child task has inherited exception handlers");
+  check(ipc::port_deallocate(ep.ports[0]) == 0 && ipc::port_deallocate(ep.ports[1]) == 0,
+        "exception_ports: release child get send rights");
+  ipc::task_destroy(child, cpid);
+  const int32_t npid = 778;
+  int next = ipc::task_create_for_spawn(npid, me);
+  check(next == child, "exception_ports: replacement task reuses destroyed slot");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, next, cpid, kAll, &ep) == 16 && ep.count == 0,
+        "exception_ports: get with stale expected_pid rejects reused slot");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, next, cpid, kBadAccess, 0, 0, 0) == 16,
+        "exception_ports: set with stale expected_pid rejects reused slot");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kTask, next, cpid, kAll, 0, 0, 0, &ep) == 16 && ep.count == 0,
+        "exception_ports: swap with stale expected_pid rejects reused slot");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, next, npid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: reused slot's handlers remain intact for its current PID");
+  check(ipc::port_deallocate(ep.ports[0]) == 0 && ipc::port_deallocate(ep.ports[1]) == 0,
+        "exception_ports: release reused-slot get send rights");
+  ipc::task_destroy(next, npid);
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: parent handlers survive child task_destroy");
+  check(ipc::port_deallocate(ep.ports[0]) == 0 && ipc::port_deallocate(ep.ports[1]) == 0,
+        "exception_ports: release parent get send rights");
+
+  // Null clears kBadAccess; destroying h1's receive right clears kCrash to null on next get.
+  check(ipc::exception_ports_set(ipc::ExcTarget::kTask, me, mypid, kBadAccess, 0, 0, 0) == 0,
+        "exception_ports: null port clears mask");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 && ep.count == 2,
+        "exception_ports: cleared kBadAccess and live kCrash returned after clear");
+  for (uint32_t i = 0; i < ep.count; ++i)
+    if (ep.ports[i]) check(ipc::port_deallocate(ep.ports[i]) == 0, "exception_ports: release get send right");
+  check(ipc::port_destruct(h1, 0, 0) == 0, "exception_ports: destroy h1 receive right");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kTask, me, mypid, kAll, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kAll && ep.ports[0] == 0,
+        "exception_ports: dead handler coalesced into null entry on get");
+  check(ipc::port_destruct(h2, 0, 0) == 0, "exception_ports: destroy h2");
+
+  // Thread and host exception ports.
+  uint32_t h3 = ipc::port_allocate(1);
+  uint32_t th = ipc::kobject_port(mig::Kobj::kThread, 0);
+  check(h3 && th, "exception_ports: allocate thread and handler ports");
+  check(ipc::exception_ports_get(ipc::ExcTarget::kThread, th, -1, kAll, &ep) == 0 && ep.count == 0,
+        "exception_ports: fresh unallocated thread get has count=0");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kThread, th, -1, kBadAccess, h3, kDefCodes, kArm64State, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kBadAccess && ep.ports[0] == 0,
+        "exception_ports: initial thread swap returns coalesced null entry");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kThread, th, -1, kBadAccess, 0, 0, 0, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kBadAccess && ep.ports[0] != 0,
+        "exception_ports: thread swap to null returns previous handler");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release thread swap send right");
+  check(ipc::exception_ports_set(ipc::ExcTarget::kThread, th, -1, kCrash, h3, kDefCodes, kArm64State) == 0,
+        "exception_ports: re-arm thread handler before kobject_destroy");
+  ipc::kobject_destroy(th);
+  check(ipc::port_deallocate(th) == 0, "exception_ports: release dead thread port");
+
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kHost, 0, -1, kCrash, h3, kDefCodes, kArm64State, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kCrash && ep.ports[0] == 0,
+        "exception_ports: initial host swap returns null previous entry");
+  check(ipc::exception_ports_swap(ipc::ExcTarget::kHost, 0, -1, kCrash, 0, 0, 0, &ep) == 0 &&
+            ep.count == 1 && ep.masks[0] == kCrash && ep.ports[0] != 0,
+        "exception_ports: host swap to null returns previous handler");
+  check(ipc::port_deallocate(ep.ports[0]) == 0, "exception_ports: release host swap send right");
+  check(ipc::port_destruct(h3, 0, 0) == 0, "exception_ports: destroy h3");
 }
 
 int main(int argc, char** argv) {
@@ -2975,6 +3715,9 @@ int main(int argc, char** argv) {
     ipc::port_deallocate(a.remote);
     ipc::port_destruct(a.local, 0, 0);
   }
+
+  qlimit_and_send_timeout();
+  exception_ports_lifecycle();
 
   // A full name space or a full port table is an error for the caller, not the end of the process.
   {

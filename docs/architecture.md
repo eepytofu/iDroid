@@ -52,13 +52,14 @@ preparation step, compiled both as `libfwprep.so` for the Android app and as a h
 (`build/host/fwprep`) for computer-side scripts:
 
 1. **Firmware download / import (`SetupActivity`, `FirmwareDownload.java`).** The app
-   downloads the three IPSW members it needs (the device tree, the System volume, and the OS
-   cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
+   downloads the IPSW members it needs (the device tree, the System volume, the OS cryptex
+   and the small App cryptex — ~11 GB) from Apple's CDN via HTTP byte ranges, resumable and verified against
    the ZIP's CRCs, into `files/firmware/` (or reads them directly from a local IPSW on the
    phone).
 2. **Unpacking (`fwprep install`).** Reads the APFS images directly out of the AEA archives
    (using the key from the URL Apple embeds in them) and unpacks the System volume and OS
-   cryptex into the root directory. The AEA reader passes authenticated plaintext buffers
+   cryptex into the root directory, and the App cryptex (Safari's settings pane and its
+   daemons) where `System/Cryptexes/App` points. The AEA reader passes authenticated plaintext buffers
    directly to its cache. It recycles an evicted buffer only after the last reader has
    finished copying from it. The APFS reader keeps parsed nodes with their validated
    blocks and inflates complete zlib chunks directly into the worker's output buffer.
@@ -327,6 +328,217 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   creates its containers, moves it in, and triggers an app database rebuild so it appears on
   the last Home Screen page. Only unencrypted apps run (App Store downloads are encrypted).
 
+### Bluetooth discovery, pairing and GATT
+
+On Android 12 or later with BLE, turn on **Settings → Bluetooth** in the
+iPhone guest. Android asks for **Nearby devices** access on first use. If its
+radio is off, Android asks whether to turn it on. Turning Bluetooth off in
+iOS stops guest scans, the guest's GATT client and guest headset playback. Android's radio and
+other connections stay on.
+The firmware remembers the iOS switch across restarts.
+
+With iPhone14,7 on 24B156, `--bluetooth-socket` publishes the radio module in
+IOKit and selects the firmware's virtual H4 transport only for `bluetoothd`.
+Safe mode and unsupported devices keep the idle VM path. The stock daemon
+handles apps and their iOS permissions. On this build, Settings uses Classic
+Inquiry in addition to LE scanning. A foreground inquiry can deliver real
+BR/EDR sightings to the stock Settings list. The guest gets no direct access
+to Android's controller or list of bonded devices.
+
+Powering off in Settings resets and closes the transport. Reopening it sends
+a one-byte `P` notice on its own connection. Only a foreground notice after
+user input can open a permission prompt. The worker waits for a grant and
+focus before serving a queued scan. If access is denied, the adapter becomes
+unavailable, or the guest boots without access, the panel sends `B` through
+the quick-actions FIFO. On a boot with `kern.idroid.bluetooth`, the installer
+daemon uses the guest's BluetoothManager to request power off. It never
+powers the guest on. No Android setting stores a second power state.
+
+The panel accepts one connection per scan on a private Unix sequenced-packet
+socket. Both ends check the peer UID. A silent connection requests LE reports.
+Each report holds six address bytes in network order, address type, connectable
+flag, signed RSSI and up to 62 bytes of legacy advertising and scan response
+data. Android 12–14 lacks a public address-type API, so these releases use
+the public-address encoding.
+
+An `I` requests Classic discovery. Reports carry the address, Class of Device,
+signed RSSI and UTF-8 name. During a radio search only named devices seen in this search are
+reported, once each. On API 36.1 and later the panel checks the discovery
+transport. Older releases only report the device type, so dual-mode devices
+can be ambiguous. The controller constructs the HCI events locally, including
+the name in Extended Inquiry Result. Inquiry Cancel, Reset, the response
+limit and the guest's deadline all close the inquiry socket.
+
+Android Classic discovery is system-wide. The panel skips it during another
+discovery or a reported A2DP, headset or GATT connection. On API 37+ it also
+checks bonded devices for active links. It stops its own request when Android
+reports a connection. With one active A2DP output on Android 17 or later,
+the panel can instead report just that encrypted output to the guest, with
+a local RSSI placeholder of zero. It waits one inquiry interval so Settings
+can subscribe on its first visit. Closing the socket cancels the wait.
+To test radio discovery, put an accessory in discoverable mode before
+opening **Settings → Bluetooth** with Android idle. Look for its name under
+Devices. Leave and reopen the page for another scan.
+
+On 24B156, opening **Settings → Bluetooth** enables page scan and starts
+Inquiry in either order. When both are active the controller sends a
+one-byte `V` on a separate connection. It sends `D` once the first Inquiry
+completes so the Android dialog cannot interrupt the initial search. Page
+scan ending, reset or power-off closes the connection. With a saved peer
+Settings can cancel Inquiry on exit and leave page scan enabled. This also
+ends the offer, except when `bluetoothd` suspends Inquiry to handle an
+incoming pairing request. A search alone or an idle repeat cannot request
+visibility.
+
+After recent foreground input, with Classic support and an idle adapter,
+the panel requests Nearby devices advertising access if needed and asks
+Android to make the phone discoverable for 45 seconds. Once the user grants
+permission, the panel waits for focus and rechecks the page and adapter.
+Declining leaves the guest switch alone. To test, accept the system prompt
+and look for the Android phone's existing name in another device's Bluetooth
+settings. The phone keeps its Bluetooth identity. Android owns the timeout,
+so visibility can outlast the page or even the guest.
+
+#### Incoming Classic pairing
+
+Keep the guest Bluetooth page open. From another device, select the
+discoverable Android phone and pair. Check the code on both systems before
+accepting. Android and the other device own the physical bond. Only after
+Android reports a new bond can iOS ask to remember this peer. Accept that
+prompt to add the peer to **My Devices**. Expect **Not Connected** once
+the pairing exchange ends. There is no profile or data connection.
+
+The visibility socket survives the temporary loss of focus during the
+system dialogs. A positive activity result starts a bounded listener for
+Bluetooth service broadcasts. It follows one device from unpaired through
+bonding to bonded while the guest page stays open. Pairing must start
+while the phone is discoverable. Android's bond broadcasts do not reliably
+identify which side initiated pairing. A new pairing started by another
+Android app during this window can therefore also prompt iOS to remember
+that device. Check the peer before accepting. A pairing already in progress
+has up to 45 seconds to finish without renewing visibility.
+The panel checks the BR/EDR
+bond on Android 17 and later. On older versions it requires a Classic
+device or evidence of a BR/EDR link during this window. The panel sends
+only this peer's address, Class of Device and name, only in the foreground.
+It never reads a pairing code or approves an Android pairing request.
+
+The virtual controller offers that peer to stock `bluetoothd` through an
+incoming HCI Connection Request and Secure Simple Pairing. The remote name
+can be read even if the peer did not appear during Inquiry. Guest consent
+triggers a `?` on the same socket. The panel rechecks the bond and replies
+`Y` only if it is still valid. Closing the socket or a 30-second timeout
+aborts the exchange. A successful reply lets the controller create a
+random guest-only link key. It allows one second for the daemon to
+save the record before closing the temporary virtual link. A guest
+Disconnect ends it immediately. The physical keys stay with Android and
+the peer. Declining or forgetting the iOS record leaves that bond intact.
+Removing the Android bond later does not erase the guest record.
+
+#### Pair a Classic audio accessory from iOS
+
+Outgoing pairing and audio require Android 17 (API 37) or later. The
+panel needs per-transport bond and encryption information and the actual
+output devices of a playing track. Earlier releases still support
+discovery and the incoming pairing flow above.
+
+1. Put an unpaired Classic A2DP headset in pairing mode with Android idle.
+   Open **Settings → Bluetooth** on the virtual iPhone. Decline phone
+   visibility if prompted. It is optional for outgoing pairing.
+2. Tap the headset under **Other Devices** and confirm any Android pairing
+   prompt for it. Once Android connects the media output, look for
+   **Connected** under **My Devices** and check the iOS audio route.
+3. To reconnect, connect the headset to Android first, then tap its saved
+   row in iOS. If you forgot it only in iOS, reopen the page and tap it
+   under **Other Devices**. Neither operation initiates a new Android bond.
+
+Android selects the physical media route. The panel cannot force a
+disconnected profile to connect. Keep the app in the foreground. Loss of
+focus, a guest disconnect or a lost route ends the virtual link. Forgetting
+the accessory in iOS leaves Android's bond intact.
+
+HCI Create Connection closes the incoming offer and ends the panel's
+inquiry. The controller sends `C` and the selected address on a fresh
+socket. A new Android bond requires a named audio/video device reported
+by the panel's own Classic search within 45 seconds and fresh input after
+the sighting. The panel uses the observed Android device, checks the
+adapter is idle and starts one BR/EDR bond. On success it sends `B` once.
+This replaces the 45-second paging deadline on both sides with a 12-second
+wait for Android to connect the selected A2DP output. Cancelling ends the
+guest request. Android can still finish the physical pairing.
+
+Only the selected device can complete this exchange. With an existing
+Android bond, a tap after the local output report permits a new guest
+association. Otherwise the panel sends `R` and the controller requires
+a positive Link Key Request Reply from the guest. A new guest pairing
+uses Secure Simple Pairing. For both paths the final `?` rechecks the
+BR/EDR bond, encryption and unique A2DP output. The panel sends `A` and
+the physical encryption key size. No Android key material crosses the socket.
+
+On 24B156 the guest audio service and `bluetoothd` exchange A2DP data
+through a Skywalk user pipe. The kernel supports one keyed instance for
+these two services on Bluetooth-enabled boots. The two channels use
+fixed-size packet rings backed by a private sequenced-packet socket.
+The virtual controller reassembles ACL fragments and forwards complete
+L2CAP packets. The panel provides SDP and an AVDTP sink for stereo or
+joint-stereo SBC at 44.1 or 48 kHz. Media requires guest encryption.
+The panel decodes the stream to PCM for an Android `AudioTrack` and checks
+its actual routes before each write. Android controls encoding and
+transmission to the physical headset. This covers media playback only.
+There is no call audio, microphone, AVRCP or LE Audio support.
+
+#### Low energy discovery
+
+To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
+Bluetooth in iOS and start a CoreBluetooth scan from a button. Expect
+`poweredOn` and, with nearby advertisers, `didDiscoverPeripheral` callbacks.
+Turn Bluetooth off in iOS and check for `poweredOff`, then switch it on and
+scan again without rebooting. Check Android's own adapter remains enabled.
+The Settings list shows only eligible accessories. Android can filter some
+beacons under `neverForLocation`.
+
+The same HCI enable request occurs at startup and while idle. To limit radio
+use, the panel serves a request only within two seconds of user input or
+approval after the Home Screen is ready. It ignores requests shorter than
+350 ms and allows three starts per transport per rolling thirty seconds, up
+to ten seconds each. On 24B156 Settings requests 5.12-second inquiries. One
+tap can start both LE and Classic discovery. Idle repeats do not restart the
+radio scan. Losing focus or ending the request stops the scan. A delayed or
+unattended app scan may return no results.
+
+#### Outgoing LE data
+
+A foreground iOS app can connect to one recently seen, connectable BLE
+peripheral that advertises a custom 128-bit primary service. Start a scan
+from a button, stop scanning on the matching result and call CoreBluetooth's
+`connect(_:options:)`. Use `discoverServices` and `discoverCharacteristics`
+to find the service and its values. For a round trip, have a Mac advertise
+the service with `CBPeripheralManager`. Write a challenge with response,
+read a fresh value from the Mac, then subscribe to notifications and send
+each received value back in a write. Check the bytes on both sides. Cancel
+the connection when done, including if the peripheral disappears during
+setup. A new attempt needs a fresh scan.
+
+On 24B156 the daemon uses a one-entry filter accept list and LE Extended
+Create Connection. The controller sends `G`, the address in network order
+and its type over a separate panel socket. The panel selects the actual
+Android scan result from the last foreground scan, valid for 12 seconds
+from scan start. It consumes that scan on selection, skips existing Android
+GATT links and calls `connectGatt` without auto-connect. A `Y` reply requires
+both a physical connection and a matching usable service. If setup fails,
+Android releases its client. The virtual initiation remains cancellable as
+if the peer were out of range. There are no automatic Android retries.
+
+The panel maps the advertised services to a small ATT table on LE handle
+2, separate from the temporary Classic pairing handle. The socket carries
+one ATT packet per message. The bearer uses MTU 23 and supports reads,
+writes with response and notifications (up to 20 bytes per write or
+notification). Characteristic values come from Android GATT callbacks.
+After a reconnect, cached accesses to reassigned handles and repeated
+service/characteristic UUID pairs require fresh discovery.
+The panel drops the client on loss of focus, disconnect, reset, a stalled
+operation or 60 seconds of inactivity. System file transfer is unsupported.
+
 ## Guest networking
 
 Darwin interface ioctls, routing sysctls and IOKit expose an Ethernet interface `en0`
@@ -360,10 +572,16 @@ the app's network access:
   libc lookup can be the first request. If the private UDP listener fails to start,
   the daemon retries it every 10 seconds while continuing to serve DNS-SD over XPC.
 - Once that socket is listening, the daemon publishes `en0`'s IPv4 and DNS service keys
-  in configd's store. Its entitlement allows writes to those two keys. With a gateway,
-  configd can select the primary service. On a direct route, the daemon publishes a
-  supplemental resolver matching the root domain. It checks the link and both keys every
-  10 seconds, including after a configd restart.
+  in configd's store. On iOS it also publishes the real en0 service's enabled proxy
+  settings from `preferences.plist` to `State:/Network/Global/Proxies` for CFNetwork.
+  When the user clears the proxy, `fwprep` mirrors the disabled dictionary to the
+  synthetic service and `idroid-dns` removes the global key. A failed read or invalid
+  service order leaves the previous value in place. The daemon's entitlement allows
+  writes to all three keys. With a gateway, configd can select the primary service. On a
+  direct route, the daemon publishes a supplemental resolver matching the root domain. It
+  checks the link, IPv4, DNS and proxy keys every 10 seconds, including after a configd
+  restart. Proxy publication is independent of IPv4/DNS publication. The macOS daemon
+  leaves proxy management to macOS.
 - Listening sockets accept connections from the device itself only (loopback), so firmware
   services that bind every interface (`lockdownd`, remote pairing) are not exposed on the
   Android device's network.
@@ -416,8 +634,9 @@ and malformed names. A standalone guest does not run the system daemons.
   port after the panel's (`127.0.0.1:27043`). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
-  `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo
-  48 kHz PCM to connected clients only while audio is playing. Everything above the driver
+  `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams stereo 48 kHz
+  PCM (Float32 on iPhone, signed 16-bit on iPad and Mac) to connected clients only while
+  audio is playing. Everything above the driver
   (sessions, routing, volume, mixing) is unmodified iOS.
 
 ## Repository layout

@@ -25,12 +25,16 @@ EXPECTED_HOST_ORDER = [
     "proclifecycle",
     "procsignaltest",
     "waittest",
+    "rlimittest",
     "socktest",
     "netiftest",
     "stattest",
     "xattrtest",
     "pkgspawntest",
     "bundletest",
+    "bluetoothtest",
+    "bluetoothaudiotest",
+    "audiolinktest",
     "torchtest",
     "wifitest",
     "fileporttest",
@@ -42,6 +46,7 @@ EXPECTED_HOST_ORDER = [
     "memobjsnapshotpintest",
     "memobjsharedsnapshottest",
     "identitytest",
+    "deviceidtest",
     "iokittest",
     "scalertest",
     "signtest",
@@ -53,6 +58,8 @@ EXPECTED_HOST_ORDER = [
     "framehinttest",
     "gpulocktest",
     "frametracetest",
+    "framepacetest",
+    "swapimagestest",
     "peerwatchtest",
     "keventidletest",
     "signalkevtest",
@@ -89,10 +96,13 @@ EXPECTED_HOST_ORDER = [
     "coalitionpolicytest",
     "systemeventtest",
     "diskimagetest",
+    "methodreplytest",
     "mmaptailtest",
     "workqueue_pending",
     "sandboxtest",
     "keventactivetest",
+    "fseventsidtest",
+    "vmfixedclaimtest",
     "qosnicetest",
     "workqtest",
     "locktest",
@@ -182,11 +192,12 @@ class HostWrapperTest(unittest.TestCase):
         ran = log_path.read_text(encoding="utf-8").splitlines()
         self.assertEqual(ran, EXPECTED_HOST_ORDER)
 
-    def test_missing_sparse_prebuilt_uses_native_fallback(self):
+    def test_missing_prebuilt_uses_native_fallback(self):
         root, log_path = self.make_workspace()
-        (root / "build" / "host" / "memobjsparsetest").unlink()
+        for name in ("memobjsparsetest", "tsdtest"):
+            (root / "build" / "host" / name).unlink()
         compiler = root / "native-compiler"
-        program = f"#!/bin/sh\nprintf '%s\\n' memobjsparsetest >> {shlex.quote(str(log_path))}\n"
+        program = f'#!/bin/sh\nprintf "%s\\n" "${{0##*/}}" >> {shlex.quote(str(log_path))}\n'
         write_executable(compiler, "#!/bin/sh\n"
                          "while [ \"$#\" -gt 0 ]; do\n"
                          "  if [ \"$1\" = -o ]; then shift; output=$1; break; fi\n"

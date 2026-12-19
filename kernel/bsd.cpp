@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "avc.h"
+#include "bluetooth.h"
 #include "video_surface.h"
 #include "bsd_aio.h"
 #include "bsd_lock.h"
@@ -47,6 +48,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "diskimage.h"
+#include "fsevents.h"
 #include "fileport.h"
 #include "gpu.h"
 #include "iosurface.h"
@@ -64,6 +66,7 @@
 #include "lock.h"
 #include "memobj.h"
 #include "path.h"
+#include "rlimit.h"
 #include "sandbox.h"
 #include "shm.h"
 #include "signals.h"
@@ -927,6 +930,13 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if ((lflags & O_ACCMODE) != O_RDWR || !folder_provider()) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "folder.sock", 0);
   }
+  if (bluetooth::socket_path &&
+      (!strcmp(host_path, bluetooth::kCommands) || !strcmp(host_path, bluetooth::kEvents))) {
+    bool commands = !strcmp(host_path, bluetooth::kCommands);
+    if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
+      return Sys::fail(d::EACCES_);
+    return host(bluetooth::open_endpoint(commands, lflags));
+  }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-camera-stream")) return open_camera(lflags, 5);
   if (!strcmp(host_path, "/dev/idroid-camera-front-stream")) return open_camera(lflags, 7);
@@ -1177,9 +1187,9 @@ Sys do_mmap(const uint64_t* a) {
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
-  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::is_free(addr, len))) {
+  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::claim_if_free(addr, len))) {
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
-    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint));
+    addr = vm::allocate(len, heap ? vm::kHeapRangeLo : (addr ? addr : vm::kAllocHint), vm::kPage, heap);
     if (!addr) return Sys::fail(d::ENOMEM_);
   }
   // JavaScriptCore remaps MAP_JIT pages into a writable alias. A private
@@ -1247,27 +1257,11 @@ Sys do_mmap(const uint64_t* a) {
       }
     }
   }
-  vm::mark(addr, len, true);
+  if (flags & d::MAP_FIXED_) vm::mark(addr, len, true);
   memobj::bump_maps_gen(addr, addr + len);
   ILOG(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", (unsigned long long)addr,
        (unsigned long long)len, prot, flags, fd, (unsigned long long)off);
   return Sys::ok(addr);
-}
-
-// Darwin rlimit resource numbers -> Linux.
-int rlimit_resource(uint64_t r) {
-  switch (r & 0xFFF) {
-    case 0: return RLIMIT_CPU;
-    case 1: return RLIMIT_FSIZE;
-    case 2: return RLIMIT_DATA;
-    case 3: return RLIMIT_STACK;
-    case 4: return RLIMIT_CORE;
-    case 5: return RLIMIT_AS;
-    case 6: return RLIMIT_MEMLOCK;
-    case 7: return RLIMIT_NPROC;
-    case 8: return RLIMIT_NOFILE;
-    default: return -1;
-  }
 }
 
 int fcntl_flags_from_linux(int l) {
@@ -1283,6 +1277,7 @@ Sys duplicated(int from, int to, bool clofork = false) {
   if (to >= 0) {
     kevent::fd_duplicated(from, to);
     necp_duplicated(from, to, clofork);
+    fsevents::fd_duplicated(from, to);
     dev_synth_duplicated(from, to);
   }
   return host(to);
@@ -1442,8 +1437,17 @@ Sys do_fcntl(const uint64_t* a) {
     case 45:   // F_RDAHEAD
     case 51:   // F_FULLFSYNC
     case 85:   // F_BARRIERFSYNC
-    case 101:  // F_SPECULATIVE_READ
+    case 101: { // F_SPECULATIVE_READ
+      // Hints about a file's own reading and writing: accepted and not acted on, but of a
+      // file only. XNU answers EBADF for a descriptor that is not open and for one that is
+      // no file's (a pipe, a socket).
+      struct stat st;
+      if (fstat(fd, &st) != 0) return Sys::fail(d::EBADF_);
+      if (S_ISSOCK(st.st_mode) || (S_ISFIFO(st.st_mode) && anonymous_pipe(fd))) return Sys::fail(d::EBADF_);
+      // The two that name a range to read ahead are EINVAL of a directory, which has none.
+      if ((cmd == 44 || cmd == 101) && S_ISDIR(st.st_mode)) return Sys::fail(d::EINVAL_);
       return Sys::ok();
+    }
     case 68: { // F_SETSTATICCONTENT: advisory storage hint used by CoreMedia's FigFile cache
       struct stat st;
       if (fstat(fd, &st) != 0) return Sys::fail(d::err(errno));
@@ -2867,6 +2871,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (fd >= 0) {
         if (int err = kevent::fd_closed(fd)) return Sys::fail(err);
         net_fd_closed(fd);
+        fsevents::forget(fd);  // the number can be another file's again
         dev_synth_drop(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
@@ -3057,6 +3062,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_fstatat64: {
       char hp[path::kMax];
+      if (static_cast<uint32_t>(a[3]) & ~d::AT_STAT_FLAGS_) return Sys::fail(d::EINVAL_);
       bool follow = !(a[3] & d::AT_SYMLINK_NOFOLLOW_);
       struct stat st;
       bool have_st = false;
@@ -3068,9 +3074,25 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     }
     case B_access: case B_faccessat: {
       char hp[path::kMax];
-      int e = n == B_access ? path::resolve(gstr(a[0]), true, hp)
-                            : at_path(static_cast<int64_t>(a[0]), a[1], true, hp);
+      // faccessat's flags: AT_EACCESS, and AT_SYMLINK_NOFOLLOW, which asks about a
+      // link itself and not what it names (a link that names nothing is there). XNU takes
+      // AT_SYMLINK_NOFOLLOW_ANY (0x800), AT_RESOLVE_BENEATH (0x2000) and AT_UNIQUE (0x8000)
+      // as well; any other bit is EINVAL before the path is looked at.
+      const uint32_t aflags = n == B_faccessat ? static_cast<uint32_t>(a[3]) : 0;
+      if (aflags & ~(d::AT_EACCESS_ | d::AT_SYMLINK_NOFOLLOW_ | 0x800u | 0x2000u | 0x8000u)) return Sys::fail(d::EINVAL_);
+      // A name that ends in a slash asks for the directory it names: a last link is
+      // followed whatever the flags say, and what is found has to be a directory. The
+      // resolver drops the slash, so it is looked for here.
+      const char* asked = gstr(n == B_access ? a[0] : a[1]);
+      if (!asked) return Sys::fail(d::EFAULT_);  // as the resolvers answer no name at all
+      const size_t asked_len = strlen(asked);
+      const bool as_dir = asked_len > 1 && asked[asked_len - 1] == '/';
+      const bool link_itself = (aflags & d::AT_SYMLINK_NOFOLLOW_) && !as_dir;
+      int e = n == B_access ? path::resolve(asked, true, hp)
+                            : at_path(static_cast<int64_t>(a[0]), a[1], !link_itself, hp);
       if (e) return Sys::fail(e);
+      struct stat lst;
+      if (as_dir && stat(hp, &lst) == 0 && !S_ISDIR(lst.st_mode)) return Sys::fail(d::ENOTDIR_);
       bool raw;
       uint32_t rdev;
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
@@ -3081,6 +3103,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if ((amode & W_OK) && d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
       if (sandbox::host_path_denied(hp, (amode & W_OK) != 0)) return Sys::fail(d::EPERM_);
       const bool use_eff = n == B_faccessat && (a[3] & d::AT_EACCESS_);
+      // The link itself was asked about: it is there, and a link's own mode refuses nobody.
+      if (link_itself && lstat(hp, &lst) == 0 && S_ISLNK(lst.st_mode)) return Sys::ok();
       int r = access_guest(hp, amode, use_eff);
       return r ? Sys::fail(r) : Sys::ok();
     }
@@ -3139,8 +3163,14 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         return host(ioctl(fd, 0x5413, gp<void>(a[2])));
       if (req == 0x80087467u)  // TIOCSWINSZ
         return host(ioctl(fd, 0x5414, gp<void>(a[2])));
-      if (req == 0x20007454u)  // TIOCPTYGRANT
-        return Sys::ok();
+      if (req == 0x20007454u) {  // TIOCPTYGRANT: a pty's master alone has it, as it alone
+        unsigned int ptn = 0;      // answers Linux's TIOCGPTN.
+        if (ioctl(fd, 0x80045430u, &ptn) == 0) return Sys::ok();
+        // Of anything else that is open the host's refusal varies (an app's policy says
+        // EACCES, and EBADF of a descriptor opened with O_SYMLINK, which is O_PATH here):
+        // ENOTTY for all of it, and EBADF only for what is not open.
+        return Sys::fail(fcntl(fd, F_GETFD) < 0 ? d::EBADF_ : d::ENOTTY_);
+      }
       if (req == 0x20007452u) {  // TIOCPTYUNLK -> Linux TIOCSPTLCK(0)
         int unlock = 0;
         return host(ioctl(fd, 0x40045431u, &unlock));
@@ -3215,6 +3245,13 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (g_fsevents_n < 8) g_fsevents_wr[g_fsevents_n++] = pfd[1];
           int32_t rfd = pfd[0];
           memcpy(gp<uint8_t>(out_fd_ptr), &rfd, 4);
+          fsevents::note(rfd);  // the descriptor the guest reads events from is a watcher
+          return Sys::ok();
+        }
+        case fsevents::kGetCurrentId: {  // FSEVENTS_GET_CURRENT_ID: the id of the descriptor's last event
+          // Only the descriptors FSEVENTS_CLONE handed out are watchers, so every other
+          // descriptor keeps the ENOTTY it had before.
+          if (int e = fsevents::current_id(static_cast<int>(a[0]), a[2], copy_out)) return Sys::fail(e);
           return Sys::ok();
         }
         case 0x8004667eu: {  // FIONBIO
@@ -3277,14 +3314,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           }
         }
       }
+      // A request nothing here answers is ENOTTY of an open descriptor only: one that is
+      // not open is EBADF whatever is asked of it, and is nothing missing.
+      if (fcntl(fd, F_GETFD) < 0) return Sys::fail(d::EBADF_);
       ILOG(kMissing, "ioctl %#llx", (unsigned long long)a[1]);
       return Sys::fail(d::ENOTTY_);
     }
 
     case B_mmap: return do_mmap(a);
     case B_munmap: {
+      // A length of nothing is EINVAL, as an address off a page is: XNU unmaps no empty range.
       uint64_t addr = a[0], len = vm::round_up(a[1]);
-      if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
+      if (!a[1] || (addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
       vm::release(addr, len);
       return Sys::ok();
     }
@@ -3394,7 +3435,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_getegid: return Sys::ok(proc::cred().egid);
     case B_issetugid: return Sys::ok(proc::cred().sugid ? 1 : 0);
     case B_thread_selfid: return Sys::ok(static_cast<uint64_t>(gettid()));
-    case B_getentropy: return getrandom(gp<void>(a[0]), a[1], 0) < 0 ? Sys::fail(d::EIO_) : Sys::ok();
+    case B_getentropy: {
+      // getentropy(2) gives at most 256 bytes a call: more is EINVAL, before the buffer is
+      // looked at. The bytes go through copy_out, so a buffer that is not the guest's is
+      // EFAULT, and none at all is asked of nothing.
+      const size_t len = a[1];
+      if (len > 256) return Sys::fail(d::EINVAL_);
+      if (!len) return Sys::ok();
+      uint8_t bytes[256];
+      if (getrandom(bytes, len, 0) != static_cast<ssize_t>(len)) return Sys::fail(d::EIO_);
+      return copy_out(a[0], bytes, len) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    }
     case B_getitimer:
     case B_setitimer: {
       // Darwin arm64 timeval has 32-bit microseconds followed by padding.
@@ -3445,26 +3496,50 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       return Sys::ok(0, 0);
     }
     case B_getrlimit: case B_setrlimit: {
-      int r = rlimit_resource(a[0]);
+      // Darwin's resource number: _RLIMIT_POSIX_FLAG is bit 12, and the rest is one of
+      // RLIM_NLIMITS (XNU's getrlimit and dosetrlimit).
+      unsigned which = static_cast<unsigned>(a[0]) & ~0x1000u;
+      int r = rlimit::host_resource(which);
       if (r < 0) return Sys::fail(d::EINVAL_);
       struct rlimit rl;
       // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
       // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
       // the hard limit in an unprivileged process would permanently break them.
-      static std::atomic<uint64_t> g_nofile_cur{~0ull}, g_nofile_max{~0ull};
+      static std::atomic<uint64_t> g_nofile_cur{rlimit::kInfinity},
+          g_nofile_max{rlimit::kInfinity};
+      // No limit is RLIM_INFINITY on both sides, which Darwin spells INT64_MAX and Linux
+      // ~0: as Linux's, a guest reads a limit of -1 (V8 CHECKs RLIMIT_DATA's is not).
+      constexpr uint64_t kDarwinInfinity = 0x7fffffffffffffffull;
       if (n == B_setrlimit) {
         memcpy(&rl, gp<uint8_t>(a[1]), 16);
+        struct rlimit old;
+        uint64_t remembered = g_nofile_max.load(std::memory_order_relaxed);
+        if (r == RLIMIT_NOFILE && remembered != rlimit::kInfinity) {
+          old.rlim_max = remembered;
+        } else if (getrlimit(r, &old) != 0) {
+          return Sys::fail(d::err(errno));
+        }
+        // A soft limit above the hard one is EINVAL; raising the hard limit (or the soft
+        // one above it) is the superuser's, EPERM (XNU dosetrlimit).
+        switch (rlimit::check_set(rl.rlim_cur, rl.rlim_max, old.rlim_max,
+                                  proc::cred().euid == 0)) {
+          case rlimit::SetResult::kOk: break;
+          case rlimit::SetResult::kInvalid: return Sys::fail(d::EINVAL_);
+          case rlimit::SetResult::kPerm: return Sys::fail(d::EPERM_);
+        }
         if (r == RLIMIT_NOFILE) {
           g_nofile_cur.store(rl.rlim_cur, std::memory_order_relaxed);
           g_nofile_max.store(rl.rlim_max, std::memory_order_relaxed);
           return Sys::ok();
         }
+        if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = RLIM_INFINITY;
+        if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = RLIM_INFINITY;
         setrlimit(r, &rl);  // best effort
         return Sys::ok();
       }
       if (r == RLIMIT_NOFILE) {
         uint64_t cur = g_nofile_cur.load(std::memory_order_relaxed);
-        if (cur != ~0ull) {
+        if (cur != rlimit::kInfinity) {
           rl.rlim_cur = cur;
           rl.rlim_max = g_nofile_max.load(std::memory_order_relaxed);
           memcpy(gp<uint8_t>(a[1]), &rl, 16);
@@ -3472,6 +3547,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         }
       }
       if (getrlimit(r, &rl) != 0) return Sys::fail(d::err(errno));
+      if (rl.rlim_cur >= kDarwinInfinity) rl.rlim_cur = kDarwinInfinity;
+      if (rl.rlim_max >= kDarwinInfinity) rl.rlim_max = kDarwinInfinity;
       memcpy(gp<uint8_t>(a[1]), &rl, 16);
       return Sys::ok();
     }
@@ -3682,7 +3759,23 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       }
       if (policy && strcmp(policy, "Sandbox") == 0) return Sys::ok();
       if (policy && strcmp(policy, "Quarantine") == 0) {
+        if (d::g_macos_ssv && call >= 80 && call <= 83) return quarantine_file(call, a[2]);
         if (call == 87) return Sys::ok();  // qtn_proc_apply_to_self
+        if (call == 180) {
+          // responsibility_get_pid_responsible_for_pid (libquarantine): {pid, u64* responsible
+          // pid, u64* its unique id, 0, 0}. xpcproxy's setter (181) keeps nothing here, so
+          // every process answers for itself, as an app LaunchServices started does; its
+          // unique id is its pid, as proc_info's. Chromium PCHECKs the answer
+          // (base/process/process_info_mac.mm): with ENOATTR, Electron apps end at launch.
+          uint64_t args[3] = {};
+          if (!copy_in(args, a[2], sizeof args)) return Sys::fail(d::EFAULT_);
+          if (args[0] == 0 || args[0] > INT32_MAX) return Sys::fail(d::ESRCH_);
+          proc::Cred cr{};
+          if (!proc::cred_of_pid(static_cast<int32_t>(args[0]), &cr)) return Sys::fail(d::ESRCH_);
+          if (args[1] && !copy_out(args[1], &args[0], 8)) return Sys::fail(d::EFAULT_);
+          if (args[2] && !copy_out(args[2], &args[0], 8)) return Sys::fail(d::EFAULT_);
+          return Sys::ok();
+        }
         if (call == 182) {
           // Process responsibility query (libquarantine responsibility_get_*).
           // macOS tccd calls this on every request to resolve the responsible audit token
@@ -3754,15 +3847,19 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         uint8_t* data = gp<uint8_t>(a[3]);
         memcpy(&threads::g_reg.tsd_offset, data + 24, 4);
         memcpy(&threads::g_reg.mach_thread_self_offset, data + 32, 4);
-        // main_qos: the main thread's QoS as a pthread priority. A thread without one is
-        // given the legacy class when it registers (qos_class_main() is then
-        // QOS_CLASS_DEFAULT, never unspecified). XNU starts an app's main thread at
-        // user-interactive instead; spawn's process type is not kept here to tell.
-        uint64_t main_qos = 1u << (8 + 4 - 1) | 0xff, hint = 0x16f000000ull;
+        // main_qos: the main thread's QoS as a pthread priority (1 << (8 + class - 1), the
+        // relative priority 0xff). As XNU starts it: user-interactive (class 6) where the
+        // process was spawned as an app, otherwise the legacy class (4: qos_class_main() is then
+        // QOS_CLASS_DEFAULT, never unspecified).
+        const bool app = proc::spawned_as_app();
+        uint64_t main_qos = 1u << (8 + (app ? 6 : 4) - 1) | 0xff, hint = 0x16f000000ull;
         memcpy(data + 16, &main_qos, 8);
         memcpy(data + 40, &hint, 8);   // stack_addr_hint
         uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
         memcpy(data + 48, &policy, 4);
+        // An app's main thread draws its frames: the GPU's host gives it the frame's
+        // performance hint (gpu.h).
+        if (app) gpu::frame_thread();
       }
       // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
       // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
@@ -3927,7 +4024,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           struct stat st;
           int rc = (lflags & O_NOFOLLOW) ? lstat(host, &st) : stat(host, &st);
           if (rc != 0) return errno == ENOENT || errno == ENOTDIR;
-          return static_cast<uint64_t>(st.st_ino) != ino || volume_dev(host) != fsid;
+          return static_cast<uint64_t>(st.st_ino) != ino || !identity_matches(fsid, host);
         };
         const bool want_write =
             (lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND)) != 0;
@@ -3961,7 +4058,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // come from a call that answers with one of this kernel's own (stat's st_dev,
         // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
         struct stat got;
-        if (fstat(fd, &got) != 0 || volume_dev(host) != fsid ||
+        if (fstat(fd, &got) != 0 || (root ? volume_dev(host) != fsid : !identity_matches(fsid, host)) ||
             (root ? !S_ISDIR(got.st_mode) || !fd_guest_path(fd, local) || strcmp(local, root) != 0
                   : static_cast<uint64_t>(got.st_ino) != ino)) {
           close(fd);
@@ -4011,7 +4108,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         char hp[path::kMax];
         struct stat st;
         return path::resolve(candidate, false, hp) == 0 && lstat(hp, &st) == 0 &&
-               volume_dev(hp) == dev && static_cast<uint64_t>(st.st_ino) == a[3];
+               identity_matches(dev, hp) && static_cast<uint64_t>(st.st_ino) == a[3];
       };
       char cached[path::kMax], local[path::kMax];
       // APFS object 2 names the mount itself. Don't walk its contents.
