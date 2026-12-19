@@ -851,10 +851,10 @@ index da5f194f5e077414e904b4349ea6722a48fde49b..0e3e194790219e29762da8ba517ef4db
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 26c57163571475daa2da9078a88cb220c55f0849..0fb715f825fb4802bef3b83723cc28fb0eb16015 100644
+index 7566298dccd6a18f99e7f34f7a85aec6331f4943..70451c4746eb6ba795031b0e789c9e6cd6b8b15d 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -961,6 +961,9 @@ labels! {
+@@ -965,6 +965,9 @@ labels! {
      SetPools = "set_pools",
      SetPoolsLoop = "set_pools_loop",
      SetPoolsThreads = "set_pools_threads",
@@ -1318,7 +1318,7 @@ index 7a1bee26e0765a55c255a911b6e4e14083e9d0fa..68aa2a8d98d58a3fbd889100414bde1b
 +    }
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab4d29aa35 100644
+index bffb1de1803195357c9261feab154eafbb2378a3..8a719b13c6d7614bb319506d5f4a52b9ff14f176 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
 @@ -422,6 +422,8 @@ enum Body {
@@ -1340,7 +1340,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab
          // A view's id and image are its parent's, which it keeps.
          if self.view.is_none() {
              if let Some(named) =
-@@ -2622,8 +2627,19 @@ impl Device {
+@@ -2605,8 +2610,19 @@ impl Device {
          // use in the command stream moves it from undefined, after every command before it, and
          // no upload does.
          // A second plane lies past it in the range, and moves with it, to its own home layout.
@@ -1360,7 +1360,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab
                  own: Homed {
                      image,
                      home,
-@@ -2800,7 +2816,7 @@ impl Device {
+@@ -2783,7 +2799,7 @@ impl Device {
              unit: plan.unit,
              index,
              word,
@@ -1369,7 +1369,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab
              heap: heap_id,
              place,
              named,
-@@ -7071,6 +7087,38 @@ impl TextureInner {
+@@ -7064,6 +7080,38 @@ impl TextureInner {
          self.place.as_ref()
      }
  
@@ -1408,7 +1408,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab
      /// Its image: its own, or a view's parent's; `None` for a texture buffer.
      fn image_of(&self) -> Option<&Arc<Image>> {
          match &self.body {
-@@ -9363,11 +9411,11 @@ pub(crate) trait TextureObject {
+@@ -9369,11 +9417,11 @@ pub(crate) trait TextureObject {
      }
  
      /// Whether cross-pass shadow subresource reuse within one command buffer is sound for this
@@ -1424,7 +1424,7 @@ index 69a98f1098a39600e8403da92ef0e63f56ef7ffc..7fd1eec99374a7f48e64d4a053d50eab
      }
  
      /// Whether it reads through a swizzle other than each channel's own.
-@@ -10826,6 +10874,7 @@ impl Device {
+@@ -10832,6 +10880,7 @@ impl Device {
              descriptor: d,
              body: Body::Texels(Texels {
                  view,

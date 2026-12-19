@@ -25,6 +25,7 @@ EXPECTED_HOST_ORDER = [
     "proclifecycle",
     "procsignaltest",
     "waittest",
+    "rlimittest",
     "socktest",
     "netiftest",
     "stattest",
@@ -100,6 +101,8 @@ EXPECTED_HOST_ORDER = [
     "workqueue_pending",
     "sandboxtest",
     "keventactivetest",
+    "fseventsidtest",
+    "vmfixedclaimtest",
     "workqtest",
     "locktest",
 ]

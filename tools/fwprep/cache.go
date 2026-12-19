@@ -1401,10 +1401,17 @@ var pacgaImages = []string{
 	"/usr/lib/libobjc.A.dylib",
 	"/usr/lib/system/libsystem_trace.dylib",
 	"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+	"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation",
 	"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+	"/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
 	"/System/Library/Frameworks/Foundation.framework/Foundation",
+	"/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
 	"/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+	"/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/JavaScriptCore",
 }
+
+// pacgaProbe is injectable for tests of jobCmd's SoftPacga refresh path.
+var pacgaProbe = pacgaByCore
 
 // An iPhone's, iPad's or watch's cache whose PACGA were left, for want of the knowledge that this
 // host's cores do not agree on it, has them rewritten before a boot (`fwprep job`): by an older
@@ -1415,12 +1422,12 @@ var pacgaImages = []string{
 const softPacgaVersion = "1\n"
 
 func refreshSoftPacga(root string, cores func() []coreCode) error {
-	if isMac(root) {
-		return nil
-	}
 	dir := ""
-	for _, rel := range []string{"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
-		"System/Library/Caches/com.apple.dyld"} {
+	for _, rel := range []string{
+		"System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld",
+		"private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld",
+		"System/Library/Caches/com.apple.dyld",
+	} {
 		d := filepath.Join(root, rel)
 		if _, err := os.Stat(filepath.Join(d, "dyld_shared_cache_arm64e")); err == nil {
 			dir = d

@@ -536,8 +536,12 @@ uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* d
   return flags;
 }
 
-// Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
-uint32_t default_owner(const char* host_path, int fd) {
+// Without a recorded owner: the user's home is the user's, the rest root:wheel. On iOS that is
+// mobile:mobile (501:501). On a Mac a user's primary group is staff (20): fwprep provisions
+// darwin as 501:20 (its passwd line and dslocal record), and XNU reports /Users/darwin so.
+Owner default_owner(const char* host_path, int fd) {
+  constexpr uint32_t kUser = 501, kStaff = 20;
+  const Owner user{kUser, g_macos_ssv ? kStaff : kUser};
   char buf[4096];
   // A descriptor, or a file named through one (/proc/self/fd/N): where it is says whose.
   const bool through_fd = host_path && strncmp(host_path, "/proc/self/fd/", 14) == 0;
@@ -545,7 +549,7 @@ uint32_t default_owner(const char* host_path, int fd) {
     char link[64];
     if (!through_fd) path::format_proc_self_fd(link, sizeof link, fd);
     ssize_t n = readlink(through_fd ? host_path : link, buf, sizeof buf - 1);
-    if (n <= 0) return 0;
+    if (n <= 0) return {0, 0};
     buf[n] = 0;
     host_path = buf;
   }
@@ -553,14 +557,14 @@ uint32_t default_owner(const char* host_path, int fd) {
   const char* p = (rl > 1 && strncmp(host_path, path::root(), rl) == 0) ? host_path + rl : host_path;
   for (const char* s = strchr(p, '/'); s; s = strchr(s + 1, '/')) {
     if (s[1] == 'p' && strncmp(s, "/private/var/", 13) == 0) {
-      if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return 501;
-      if (strncmp(s + 13, "jb/var/mobile", 13) == 0 && (s[26] == 0 || s[26] == '/')) return 501;
+      if (strncmp(s + 13, "mobile", 6) == 0 && (s[19] == 0 || s[19] == '/')) return user;
+      if (strncmp(s + 13, "jb/var/mobile", 13) == 0 && (s[26] == 0 || s[26] == '/')) return user;
     } else if (s[1] == 'U' && strncmp(s, "/Users/", 7) == 0 && s[7] != 0 &&
                strncmp(s + 7, "Shared", 6) != 0) {
-      return 501;
+      return user;
     }
   }
-  return 0;
+  return {0, 0};
 }
 
 // Whether host_path is under the installed apps' directory: at the start of the guest's path,
@@ -602,9 +606,14 @@ int app_bundle_denies_rename(const char* from, const char* to, uint32_t euid, ui
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_read_only_host_path(host_path) : is_read_only_fd(fd)) return EROFS_;
   uint32_t v[2] = {uid, gid};
-  uint32_t def = default_owner(host_path, fd);
+  // Only a pair apply_guest_mode reports where nothing is recorded may go unrecorded, and on a
+  // Mac only root's. XNU keeps a file's owner across a rename, and darwin's files move out of
+  // the home (Finder, mv) to where the default is root's: they are recorded, as they were while
+  // the home defaulted to 501:501. On iOS mobile's are not: its apps' files stay in its home,
+  // and they are most of what is written.
+  const Owner def = default_owner(host_path, fd);
   int r;
-  if (uid == def && gid == def) {
+  if (uid == def.uid && gid == def.gid && (uid == 0 || !g_macos_ssv)) {
     if (is_new) return 0;
     r = fd >= 0 ? fremovexattr(fd, kOwnerAttr)
                 : (follow ? removexattr(host_path, kOwnerAttr) : lremovexattr(host_path, kOwnerAttr));
@@ -668,7 +677,9 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_uid = own[0];
       st.st_gid = own[1];
     } else {
-      st.st_uid = st.st_gid = default_owner(host_path, fd);
+      const Owner def = default_owner(host_path, fd);
+      st.st_uid = def.uid;
+      st.st_gid = def.gid;
     }
   }
   if (!need_mode || S_ISLNK(st.st_mode)) return;

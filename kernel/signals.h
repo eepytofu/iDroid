@@ -66,7 +66,8 @@ struct ThreadHost {
   // refuses it (KERN_DENIED). A thread of no pthread (thread_create_running's) and the main
   // thread can be ended.
   int32_t pthread_made;
-  // Published only while waiting for a location; signal wakes do not publish fixes.
+  // Published during interruptible kernel futex waits (location wait and blocked Mach sends)
+  // so signal delivery winning the race before FUTEX_WAIT invalidates the expected sequence.
   std::atomic<uint32_t>* location_wait;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);

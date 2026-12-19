@@ -587,7 +587,10 @@ bool retain(int i, bool* is_immutable = nullptr) {
   return true;
 }
 
-uint32_t port_for(int i) { return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i)); }
+uint32_t port_for(int i, int prot = 7) {
+  return ipc::kobject_port(mig::Kobj::kMemEntry,
+                           static_cast<uint64_t>(i) | static_cast<uint64_t>(~prot & 7) << 32);
+}
 
 void reclaim_dead_remote() {
   if (!g) return;
@@ -1683,7 +1686,8 @@ bool region(uint64_t at, Region* out) {
 
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
-void port_gone(uint64_t index) {
+void port_gone(uint64_t data) {
+  const uint64_t index = entry_index(data);
   if (!g || index == 0 || index >= kEntries) return;
   drop_ref(static_cast<int>(index));
 }
@@ -2088,13 +2092,18 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   ensure_table();
   uint64_t len = vm::round_up(*size);
   if (!len) return 4;
+  int prot = static_cast<int>(permission & 7);
   if (parent) {
-    uint64_t pidx = 0;
-    if (ipc::kobject_of(parent, &pidx) != mig::Kobj::kMemEntry) return 4;
-    int idx = new_view(static_cast<int>(pidx), vm::round_down(offset), len, /*imm_filter=*/-1);
+    uint64_t pdata = 0;
+    if (ipc::kobject_of(parent, &pdata) != mig::Kobj::kMemEntry) return 4;
+    // VM_PROT_IS_MASK: as much of what is asked as the parent gives (XNU's
+    // mach_make_memory_entry); otherwise more than the parent gives is refused.
+    if (permission & 0x40 /*VM_PROT_IS_MASK*/) prot &= entry_prot(pdata);
+    if (prot & ~entry_prot(pdata)) return 2;  // KERN_PROTECTION_FAILURE
+    int idx = new_view(static_cast<int>(entry_index(pdata)), vm::round_down(offset), len, /*imm_filter=*/-1);
     if (idx < 0) return 4;
     *size = len;
-    *name = port_for(idx);
+    *name = port_for(idx, prot);
     return 0;
   }
 
@@ -2123,7 +2132,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         int idx = new_view(lm.entry_id, lm.file_off, len, /*imm_filter=*/1);
         if (idx > 0) {
           *size = len;
-          *name = port_for(idx);
+          *name = port_for(idx, prot);
           ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d (+%#llx) as %d",
                (unsigned long long)offset, lm.entry_id, (unsigned long long)lm.file_off, idx);
           return 0;
@@ -2136,7 +2145,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/0);
         if (idx > 0) {
           *size = len;
-          *name = port_for(idx);
+          *name = port_for(idx, prot);
           ILOG(kVm, "memory entry from %#llx: shares entry %d (+%#llx) as %d",
                (unsigned long long)offset, lm.entry_id, (unsigned long long)sub_off, idx);
           return 0;
@@ -2209,7 +2218,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         int idx = new_view(shared_id, base_off, len, /*imm_filter=*/0);
         if (idx > 0) {
           *size = len;
-          *name = port_for(idx);
+          *name = port_for(idx, prot);
           ILOG(kVm, "memory entry from %#llx: shares mapped entry %d (+%#llx) as %d",
                (unsigned long long)offset, shared_id, (unsigned long long)base_off, idx);
           return 0;
@@ -2336,13 +2345,14 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 
   close(fd);
   *size = len;
-  *name = port_for(idx);  // takes over the reference the entry was made with
+  *name = port_for(idx, prot);  // takes over the reference the entry was made with
   ILOG(kVm, "memory entry %d: %#llx bytes (flags %#x) from %#llx", idx, (unsigned long long)len, permission,
        (unsigned long long)offset);
   return 0;
 }
 
-Ledger ledger_of(uint64_t index) {
+Ledger ledger_of(uint64_t data) {
+  const uint64_t index = entry_index(data);
   ensure_table();
   shm::Hold h(g->lock);
   if (index == 0 || index >= kEntries || !g->entries[index].used) return Ledger::kNone;
@@ -2404,7 +2414,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) { close(fd); return kr; }
-  int prot = cur_prot ? cur_prot : PROT_READ;
+  int prot = (cur_prot & kExactProt) ? (cur_prot & 7) : (cur_prot ? cur_prot : PROT_READ);
   // A copy=true mapping of a mutable (!e.immutable) entry must not share page-cache pages
   // with MAP_SHARED writers (Linux MAP_PRIVATE on a file observes MAP_SHARED writes to
   // clean RX pages); materialize copy=true executable snapshots into anonymous pages up front,
@@ -2608,7 +2618,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
-  const int eff_prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+  const int eff_prot = (cur_prot & kExactProt) ? (cur_prot & 7) : cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
   if (!copy && !imm && (eff_prot & PROT_EXEC)) {
     int pfd = fd_for(file_id, /*rdonly=*/!(eff_prot & PROT_WRITE));
     if (pfd < 0) {
@@ -2707,6 +2717,7 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
     ipc::port_deallocate(mport);
     return 4;
   }
+  idx = entry_index(idx);
   uint64_t addr = *addr_io;
   kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, prot);
   // Release our temporary port (map_entry_remote retained idx for the pending slot).

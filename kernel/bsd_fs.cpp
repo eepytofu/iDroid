@@ -567,8 +567,11 @@ size_t local_ino_slot(int32_t fsid, uint64_t ino) {
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptCmnExtended = 0x20, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
 // Darwin bsd/sys/attr.h: ATTR_CMNEXT_* share the fork bitmap.
-constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtNoFirmlinkPath = 0x20,
+constexpr uint32_t kCmnExtRelPath = 0x4, kCmnExtLinkId = 0x10, kCmnExtNoFirmlinkPath = 0x20,
                    kCmnExtRealDev = 0x40, kCmnExtRealFsid = 0x80;
+constexpr uint32_t kCmnExtKnown = kCmnExtRelPath | kCmnExtLinkId | kCmnExtNoFirmlinkPath |
+                                  kCmnExtRealDev | kCmnExtRealFsid;
+constexpr uint32_t kCmnExtValidMask = 0x1FFC, kForkValidMask = 0x3;
 
 // The caller holds the inode stripe. Older Data trees may already have
 // UF_TRACKED set without an ID. Allocate once, even on the first lookup.
@@ -586,11 +589,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, bool listed = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
-  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
-  const uint32_t ext = al[5] & (kCmnExtRelPath | kCmnExtNoFirmlinkPath | kCmnExtRealDev | kCmnExtRealFsid);
-  if (ext && !(options & kFsoptCmnExtended)) return Sys::fail(d::EINVAL_);
+  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
+  const bool use_fork = (options & kFsoptCmnExtended) != 0;
+  const uint32_t ext = use_fork ? fork & kCmnExtKnown : 0;
+  if ((!use_fork && (fork & kCmnExtValidMask)) || (use_fork && (fork & kForkValidMask)))
+    return Sys::fail(d::EINVAL_);
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
-       vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
+       vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
@@ -624,9 +629,11 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
                        0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x10000000 | 0x20000000 | 0x40000000;
-  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known))) {
-    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x", guest_path,
-         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown);
+  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) ||
+                    (vol & ~vol_known) || (use_fork && (fork & ~kCmnExtKnown)))) {
+    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x", guest_path,
+         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown,
+         use_fork ? fork & ~kCmnExtKnown : 0);
     return Sys::fail(d::EINVAL_);
   }
   bool is_dir = S_ISDIR(st.st_mode);
@@ -650,6 +657,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   for (int b = 0; b < 14; ++b)
     if (rf & (1u << b)) fixed += kFile[b];
   if (ext & kCmnExtRelPath) fixed += 8;
+  if (ext & kCmnExtLinkId) fixed += 8;
   if (ext & kCmnExtNoFirmlinkPath) fixed += 8;
   if (ext & kCmnExtRealDev) fixed += 4;
   if (ext & kCmnExtRealFsid) fixed += 8;
@@ -871,6 +879,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
     if (len > path::kMax) return Sys::fail(d::ENAMETOOLONG_);
     o.ref(rel, static_cast<uint32_t>(len));
   }
+  if (ext & kCmnExtLinkId) o.put64(st.st_ino);
   if (ext & kCmnExtNoFirmlinkPath) {
     const char* prefix = firmlink_mount(guest_path);
     // A valid guest path can grow past MAXPATHLEN when expanded.
@@ -2928,6 +2937,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       if ((e = fd_guest_path(dfd, dir_guest))) { *out = Sys::fail(e); return true; }
       if (a[4] & 0x40) {  // FSOPT_LIST_SNAPSHOT (fs_snapshot_list): volumes here have none
         *out = Sys::ok(0);
+        return true;
+      }
+      // XNU accepts bulk listings only with the required attributes and no volume
+      // group; check the whole attrlist before reading entries, whose offset moves.
+      uint32_t al[6];
+      if (!copy_in(al, a[1], sizeof al)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      constexpr uint32_t kRequired = 0x1u /*ATTR_CMN_NAME*/ | 0x80000000u /*RETURNED_ATTRS*/;
+      if (al[2] || (al[1] & kRequired) != kRequired || (al[5] & kForkValidMask)) {
+        *out = Sys::fail(d::EINVAL_);
         return true;
       }
       char dir_host[path::kMax];

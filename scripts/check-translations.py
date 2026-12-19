@@ -53,6 +53,9 @@ def plural_arguments(node, *, expect_format=False):
             raise ValueError(f'{quantity}: {e}') from e
     if 'other' not in forms:
         raise ValueError('missing plural quantity: other')
+    # The caller formats every quantity when the plural takes arguments.
+    if not expect_format and any(forms.values()):
+        return plural_arguments(node, expect_format=True)
     return forms
 
 

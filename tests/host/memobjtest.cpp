@@ -153,6 +153,14 @@ static void check(bool ok, const char* msg) {
   }
 }
 
+// A memory entry's port keeps the protections the entry does not give above the entry's
+// index (memobj.h entry_index): the entry a port names, as the kernel reads it.
+static mig::Kobj entry_of(uint32_t port, uint64_t* id) {
+  const mig::Kobj kind = ipc::kobject_of(port, id);
+  if (id) *id = memobj::entry_index(*id);
+  return kind;
+}
+
 // Check the real VMA's backing identity and relative file offset, not just bytes.
 static bool maps_snapshot(uint64_t addr, uint64_t id, uint64_t offset) {
   char path[512];
@@ -193,7 +201,7 @@ static uint32_t make_4page_entry(uint8_t base_tag, uint64_t* entry_id_out) {
   vm::release(reinterpret_cast<uint64_t>(src), len);
   if (kr != 0) fatal("make_entry failed: %d", kr);
   uint64_t eid = 0;
-  if (ipc::kobject_of(port, &eid) != mig::Kobj::kMemEntry) fatal("bad entry port");
+  if (entry_of(port, &eid) != mig::Kobj::kMemEntry) fatal("bad entry port");
   *entry_id_out = eid;
   return port;
 }
@@ -743,7 +751,7 @@ int main() {
           "sub-range: make full shared entry");
 
     uint64_t full_eid = 0;
-    ipc::kobject_of(full_port, &full_eid);
+    entry_of(full_port, &full_eid);
     uint64_t mapped_peer = peer_va;
     check(memobj::map_entry(full_eid, &mapped_peer, full_len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
           "sub-range: map full entry in peer");
@@ -756,7 +764,7 @@ int main() {
           "sub-range: make interior shared view");
 
     uint64_t sub_eid = 0;
-    ipc::kobject_of(sub_port, &sub_eid);
+    entry_of(sub_port, &sub_eid);
     uint64_t r1 = ring1_va, r2 = ring2_va;
     check(memobj::map_entry(sub_eid, &r1, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0 &&
               memobj::map_entry(sub_eid, &r2, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
@@ -782,7 +790,7 @@ int main() {
               child_port != 0,
           "sub-range: make parent-based child entry with offset");
     uint64_t child_eid = 0;
-    ipc::kobject_of(child_port, &child_eid);
+    entry_of(child_port, &child_eid);
     uint64_t cva = child_va;
     check(memobj::map_entry(child_eid, &cva, vm::kPage, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
           "sub-range: map parent-based child entry");
@@ -888,7 +896,7 @@ int main() {
 
     if (mkr == 0) {
       uint64_t eid = 0;
-      ipc::kobject_of(eport, &eid);
+      entry_of(eport, &eid);
 
       uint64_t rx_va = code_rx, rw_va = code_rw, cp_va = code_cp;
       int kr_rx = memobj::map_entry(eid, &rx_va, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_EXEC);
@@ -960,7 +968,7 @@ int main() {
     check(memobj::make_entry(&rw_esz, rw_src, PROT_READ | PROT_WRITE, 0, &rw_eport) == 0 && rw_eport != 0,
           "exec entry from RW: make_entry succeeds");
     uint64_t rw_eid = 0;
-    ipc::kobject_of(rw_eport, &rw_eid);
+    entry_of(rw_eport, &rw_eid);
 
     uint64_t loc_cp = rw_loc_cp;
     check(memobj::map_entry(rw_eid, &loc_cp, vm::kPage, 0, 0, 0, /*copy=*/true, PROT_READ | PROT_EXEC) == 0 &&
@@ -1020,7 +1028,7 @@ int main() {
         if (memobj::make_entry(&msz, msrc, PROT_READ | PROT_WRITE, 0, &mport) != 0)
           fatal("make_entry 4page mutable exec race failed");
         uint64_t meid = 0;
-        ipc::kobject_of(mport, &meid);
+        entry_of(mport, &meid);
         uint64_t rcp4 = 0;
         if (memobj::map_entry_remote(1, meid, &rcp4, 4 * vm::kPage, 0, 0, 0, /*copy=*/true,
                                      PROT_READ | PROT_EXEC) != 0 ||
@@ -1093,7 +1101,7 @@ int main() {
           "multi-VMA make_entry: page 0 stays executable and page 1 stays writable");
     if (mix_kr == 0) {
       uint64_t mix_eid = 0;
-      ipc::kobject_of(mix_port, &mix_eid);
+      entry_of(mix_port, &mix_eid);
       uint64_t mp = mix_peer;
       check(memobj::map_entry(mix_eid, &mp, 2 * vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ | PROT_WRITE) == 0,
             "multi-VMA make_entry: map two-page entry RW in peer");
@@ -1274,7 +1282,7 @@ int main() {
     uint64_t entry_size = len, first_id = 0;
     uint32_t first_port = 0;
     if (memobj::make_entry(&entry_size, dst1, PROT_READ | 0x200000u, 0, &first_port) ||
-        ipc::kobject_of(first_port, &first_id) != mig::Kobj::kMemEntry)
+        entry_of(first_port, &first_id) != mig::Kobj::kMemEntry)
       fatal("name first split snapshot failed");
     // Split src's logical protection so the second copy misses find_local_covering while src stays
     // host PROT_READ across the full range.
@@ -1284,7 +1292,7 @@ int main() {
     uint64_t second_id = 0;
     uint32_t second_port = 0;
     if (memobj::make_entry(&entry_size, dst2, PROT_READ | 0x200000u, 0, &second_port) ||
-        ipc::kobject_of(second_port, &second_id) != mig::Kobj::kMemEntry)
+        entry_of(second_port, &second_id) != mig::Kobj::kMemEntry)
       fatal("name second split snapshot failed");
     check(second_id == first_id, "split CoW vm_copy reuses the immutable backing");
     ipc::port_deallocate(first_port);
@@ -1322,12 +1330,12 @@ int main() {
     uint64_t size = len, first_id = 0, second_id = 0;
     uint32_t first = 0, second = 0;
     if (memobj::make_entry(&size, src, PROT_READ | PROT_WRITE | 0x200000u, 0, &first) ||
-        ipc::kobject_of(first, &first_id) != mig::Kobj::kMemEntry)
+        entry_of(first, &first_id) != mig::Kobj::kMemEntry)
       fatal("create split entry source failed");
     memobj::on_protect(src + len / 2, len / 2, PROT_READ);
     size = len;
     if (memobj::make_entry(&size, src, PROT_READ | 0x200000u, 0, &second) ||
-        ipc::kobject_of(second, &second_id) != mig::Kobj::kMemEntry)
+        entry_of(second, &second_id) != mig::Kobj::kMemEntry)
       fatal("repeat split entry failed");
     check(first_id == second_id, "split VM_COPY entry reuses the immutable backing");
     check((memobj::logical_prot(src, PROT_READ) & PROT_WRITE) &&
@@ -1353,7 +1361,7 @@ int main() {
     uint64_t size = len, id = 0;
     uint32_t first = 0, sub = 0;
     if (memobj::make_entry(&size, src, PROT_READ | 0x200000u, 0, &first) ||
-        ipc::kobject_of(first, &id) != mig::Kobj::kMemEntry)
+        entry_of(first, &id) != mig::Kobj::kMemEntry)
       fatal("name snapshot sub-range root failed");
     // Splitting the earlier range second exercises swap-on-erase table ordering.
     memobj::on_protect(src + 5 * vm::kPage, vm::kPage, PROT_READ);
@@ -1364,7 +1372,7 @@ int main() {
     size = span;
     uint64_t sub_id = 0, mapped = peer;
     if (memobj::make_entry(&size, src + off, PROT_READ | 0x200000u, 0, &sub) ||
-        ipc::kobject_of(sub, &sub_id) != mig::Kobj::kMemEntry)
+        entry_of(sub, &sub_id) != mig::Kobj::kMemEntry)
       fatal("name snapshot sub-range failed");
     check(memobj::map_entry(sub_id, &mapped, span, 0, 0, 0, true, PROT_READ) == 0 && maps_snapshot(peer, id, off) &&
               memcmp(reinterpret_cast<void*>(src + off), reinterpret_cast<void*>(peer), span) == 0,
@@ -1391,7 +1399,7 @@ int main() {
       uint64_t size = len, root_id = 0, aux_id = 0;
       uint32_t root = 0, other = 0, result = 0;
       if (memobj::make_entry(&size, src, PROT_READ | 0x200000u, 0, &root) ||
-          ipc::kobject_of(root, &root_id) != mig::Kobj::kMemEntry)
+          entry_of(root, &root_id) != mig::Kobj::kMemEntry)
         fatal("name snapshot rejection root failed");
       if (variant == 0) {
         vm::release(src + half, vm::kPage);
@@ -1404,7 +1412,7 @@ int main() {
         size = len;
         const uint32_t permission = PROT_READ | (variant == 1 ? 0x200000u : 0);
         if (memobj::make_entry(&size, aux, permission, 0, &other) ||
-            ipc::kobject_of(other, &aux_id) != mig::Kobj::kMemEntry)
+            entry_of(other, &aux_id) != mig::Kobj::kMemEntry)
           fatal("name alternate snapshot object failed");
         uint64_t at = src + half;
         if (memobj::map_entry(aux_id, &at, half, 0, 0, 0, variant == 1,
@@ -1422,7 +1430,7 @@ int main() {
       if (!entry && memobj::vm_copy(src, len, dst)) fatal("copy rejected snapshot span failed");
       uint64_t result_id = 0;
       if (memobj::make_entry(&size, entry ? src : dst, PROT_READ | 0x200000u, 0, &result) ||
-          ipc::kobject_of(result, &result_id) != mig::Kobj::kMemEntry)
+          entry_of(result, &result_id) != mig::Kobj::kMemEntry)
         fatal("name copied snapshot span failed");
       if (entry) {
         uint64_t at = dst;
@@ -1459,7 +1467,7 @@ int main() {
               entry_port != 0,
           "handoff: make_entry succeeds");
     uint64_t eid = 0;
-    ipc::kobject_of(entry_port, &eid);
+    entry_of(entry_port, &eid);
     char backing_path[path::kMax + 64];
     snprintf(backing_path, sizeof backing_path, "%s/mem-%llu", path::shm_dir(),
              static_cast<unsigned long long>(eid));
@@ -1505,7 +1513,7 @@ int main() {
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != MAP_FAILED) {
           if (memobj::make_entry(&tsz, tva, PROT_READ | PROT_WRITE, 0, &tport) == 0 && tport != 0) {
             uint64_t teid = 0;
-            ipc::kobject_of(tport, &teid);
+            entry_of(tport, &teid);
             tmp_eids.push_back(teid);
           }
           vm::release(tva, tsz);
@@ -1535,7 +1543,7 @@ int main() {
                 re_port != 0,
             "handoff: reacquire backing via make_entry during collection succeeds");
       uint64_t re_eid = 0;
-      ipc::kobject_of(re_port, &re_eid);
+      entry_of(re_port, &re_eid);
       check(re_eid == eid, "handoff: make_entry(owner_va) reacquired original eid");
       check(memobj::map_entry(re_eid, &peer_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
             "handoff: map_entry succeeds on reacquired backing");
@@ -1565,7 +1573,7 @@ int main() {
               reopen_port != 0,
           "handoff: backing remains registered and reopenable after missed-map collection");
     uint64_t reopen_eid = 0;
-    ipc::kobject_of(reopen_port, &reopen_eid);
+    entry_of(reopen_port, &reopen_eid);
     check(reopen_eid == eid, "handoff: reopen via peer_va returned original eid");
     uint64_t peer2_va = 0x402700000ull;
     check(memobj::map_entry(reopen_eid, &peer2_va, len, 0, 0, 0, false, PROT_READ | PROT_WRITE) == 0,
@@ -2289,6 +2297,36 @@ int main() {
     }
 
     ipc::port_deallocate(flush_port);
+  }
+
+  // An exact protection of none (kExactProt with nothing else: what mach_vm_map leaves when
+  // VM_PROT_IS_MASK cuts a request down to nothing) maps an entry with no access; a plain 0
+  // is still the helper's default, readable.
+  {
+    uint64_t len = vm::kPage, eid = 0;
+    uint32_t port = 0;
+    if (memobj::make_entry(&len, 0, PROT_READ | PROT_WRITE | 0x020000u /*NAMED_CREATE*/, 0, &port) ||
+        entry_of(port, &eid) != mig::Kobj::kMemEntry)
+      fatal("create exact-protection entry");
+    uint64_t none = 0x403000000ull, dflt = 0x403100000ull;
+    check(memobj::map_entry(eid, &none, vm::kPage, 0, 0, 0, false, memobj::kExactProt) == 0,
+          "map an entry with an exact protection of none");
+    check(memobj::map_entry(eid, &dflt, vm::kPage, 0, 0, 0, false, 0) == 0, "map an entry with the default protection");
+    bool faulted[2] = {false, false};
+    for (int i = 0; i < 2; ++i) {
+      g_jmp_armed = 1;
+      if (sigsetjmp(g_jmp, 1) == 0) {
+        (void)*reinterpret_cast<volatile uint8_t*>(i ? dflt : none);
+      } else {
+        faulted[i] = true;
+      }
+      g_jmp_armed = 0;
+    }
+    check(faulted[0], "reading a mapping with an exact protection of none faults");
+    check(!faulted[1], "a mapping with the default protection reads");
+    vm::release(none, vm::kPage);
+    vm::release(dflt, vm::kPage);
+    ipc::port_deallocate(port);
   }
 
   cleanup_dir(path::g_shm_dir);

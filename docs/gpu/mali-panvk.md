@@ -16,7 +16,14 @@ the user chooses PanVK over a working vendor driver.
    took the device are remembered for the same package and system. The driver runs with
    `PAN_I_WANT_A_BROKEN_VULKAN_DRIVER=1` and, at the small floor, `M2V_SMALL_FLOOR=1`
    (512-thread compute workgroups and optional `shaderOutputLayer`;
-   `shaderOutputViewportIndex` is already optional in `metal2vulkan`'s floor). Tested with
+   `shaderOutputViewportIndex` is already optional in `metal2vulkan`'s floor). When PanVK
+   precedes the system driver in the attempt order (explicit PanVK, or a remembered PanVK
+   winner), its small-floor attempt runs before the system driver's small-floor and
+   adapter fallbacks, so a Mali-G78 refused at the normal floor for lacking
+   `shaderOutputLayer` and offering 512-thread instead of 1024-thread compute workgroups
+   still gets its full-GPU attempt. Explicit System and fresh Auto selections keep the
+   existing fallback order, with the phone adapter ahead of PanVK's small floor. Tested
+   with
    `JimVulkan/mali-panvk` `mali-panvk-27.0.0-devel-r10` (Mesa 27 over stock `/dev/mali0`
    `mali_kbase`); the package builds `mali-panvk-27.0.0-devel-r11` (Mesa 27.0.0-devel-f434375),
    pinned in `gpu/sources.lock`.

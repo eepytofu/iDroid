@@ -190,6 +190,8 @@ struct SocketMeta {
   std::atomic<bool> is_icmp_v4{false};
   std::atomic<bool> is_icmp_v6{false};
   std::atomic<bool> hdrincl{false};
+  // A Darwin AF_MULTIPATH socket, carried by a dual-stack TCP socket (open_socket).
+  std::atomic<bool> multipath{false};
   // SO_SNDBUF, SO_RCVBUF as the guest set them (0: never set; socket_buffer).
   std::atomic<int32_t> buf_size[2]{};
   // Allocated only for ICMPv4/ICMPv6 sockets; guarded by g_meta_lock (also held across fork).
@@ -259,6 +261,11 @@ bool is_icmp_v4_fd(int fd) {
 bool is_icmp_v6_fd(int fd) {
   auto m = socket_meta(fd, false);
   return m && m->is_icmp_v6.load(std::memory_order_acquire);
+}
+
+bool is_multipath_fd(int fd) {
+  auto m = socket_meta(fd, false);
+  return m && m->multipath.load(std::memory_order_acquire);
 }
 
 void icmp_set_hdrincl(int fd, bool on) {
@@ -1857,6 +1864,31 @@ struct Address {
   }
 };
 
+// An IPv4 address as the dual-stack socket of an AF_MULTIPATH one takes it, and back.
+void map_ipv4(Address& a) {
+  sockaddr_in in = reinterpret_cast<const sockaddr_in&>(a.storage);
+  sockaddr_in6 in6{};
+  in6.sin6_family = AF_INET6;
+  in6.sin6_port = in.sin_port;
+  in6.sin6_addr.s6_addr[10] = in6.sin6_addr.s6_addr[11] = 0xff;
+  memcpy(&in6.sin6_addr.s6_addr[12], &in.sin_addr, 4);
+  memcpy(&a.storage, &in6, sizeof in6);
+  a.len = sizeof in6;
+}
+
+void unmap_ipv4(Address& a) {
+  if (a.storage.ss_family != AF_INET6) return;
+  sockaddr_in6 in6 = reinterpret_cast<const sockaddr_in6&>(a.storage);
+  if (!IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr)) return;
+  sockaddr_in in{};
+  in.sin_family = AF_INET;
+  in.sin_port = in6.sin6_port;
+  memcpy(&in.sin_addr, &in6.sin6_addr.s6_addr[12], 4);
+  memset(&a.storage, 0, sizeof a.storage);
+  memcpy(&a.storage, &in, sizeof in);
+  a.len = sizeof in;
+}
+
 // A datagram socket's bind, connect or send to `dst` on a private loopback port (lo_convert):
 // makes the socket one where needed and dst its local name (an AF_UNIX address, lo_routed).
 // *done: the bind is made. Returns 0 or a Darwin errno.
@@ -2472,6 +2504,21 @@ Sys open_socket(int domain, int type, int protocol) {
     }
     if (fd >= 0 && type == SOCK_STREAM) kevent::socket_waiting(fd);
     return host(fd);
+  }
+  // AF_MULTIPATH: MPTCP, which assistantd's Siri server connection insists on (it never falls
+  // back to TCP). One TCP subflow is all the host gives: a dual-stack socket, as the
+  // destination's family is known only at connectx, which maps an IPv4 one into IPv6.
+  if (domain == 39) {
+    if (type != SOCK_STREAM) return Sys::fail(d::err(EPROTOTYPE));
+    if (protocol && protocol != IPPROTO_TCP) return Sys::fail(d::EPROTONOSUPPORT_);
+    int fd = socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd < 0) return host(fd);
+    int off = 0;
+    setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off);
+    set_inert_ctl(fd, false);
+    if (auto m = meta_install_fresh(fd, true)) m->multipath.store(true, std::memory_order_release);
+    kevent::socket_waiting(fd);
+    return Sys::ok(fd);
   }
   // Local sockets: their addresses are paths under the root (Address).
   if (domain == 1) {
@@ -3196,6 +3243,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // TCP_RXT_FINDROP, TCP_SENDMOREACKS, TCP_ENABLE_ECN, TCP_FASTOPEN, TCP_NOTSENT_LOWAT extras
       case 4: case 8: case 0x20: case 0x80: case 0x81: case 0x100:
       case 0x103: case 0x104: case 0x105: case 0x108: case 0x202: case 0x203:
+        if (!get) return Sys::ok();
+        policy = true;
+        break;
+      // The MPTCP options (MPTCP_SERVICE_TYPE 0x213 and up, which Network.framework sets on
+      // assistantd's Siri connection): an AF_MULTIPATH socket's, whose one subflow has no use
+      // for them.
+      case 0x213: case 0x214: case 0x215: case 0x216: case 0x217: case 0x218: case 0x219: case 0x21a:
+        if (!is_multipath_fd(fd)) { known = false; break; }
         if (!get) return Sys::ok();
         policy = true;
         break;
@@ -4018,6 +4073,8 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
+bool net_multipath(int fd) { return is_multipath_fd(fd); }
+
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;
   sockaddr_un local{}, peer{};
@@ -4434,6 +4491,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
+      if (!e && dst.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(dst);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
       if (!e && dst.storage.ss_family == AF_INET &&
@@ -4446,6 +4504,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       }
       if (!e && ep.src) {
         e = src.read(ep.src, ep.src_len, true);
+        if (!e && src.storage.ss_family == AF_INET && is_multipath_fd(fd)) map_ipv4(src);
         bool done = false;
         if (!e) e = lo_route(fd, src, true, &done);
         if (!e && !done && bind(fd, src.ptr(), src.len) < 0) e = d::err(errno);
@@ -4533,6 +4592,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       } else {
         r = n == B_getpeername ? getpeername(fd, addr.ptr(), &addr.len)
                               : getsockname(fd, addr.ptr(), &addr.len);
+        if (r >= 0 && is_multipath_fd(fd)) unmap_ipv4(addr);
       }
       if (r >= 0 && dst) addr.write(gp<void>(dst), gp<uint32_t>(len));
       *out = host(r);

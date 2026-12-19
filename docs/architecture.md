@@ -634,8 +634,9 @@ and malformed names. A standalone guest does not run the system daemons.
   port after the panel's (`127.0.0.1:27043`). The driver in iOS's audio server
   (`guest/audio/idroid_audio.c`: an `AudioServerPlugIn` exposing an output device named
   `Speaker`, matching the firmware's built-in speaker routing) writes each mixed cycle to
-  `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams 16-bit stereo
-  48 kHz PCM to connected clients only while audio is playing. Everything above the driver
+  `/dev/idroid-audio` (a synthetic device exposed by `ikernel`), which streams stereo 48 kHz
+  PCM (Float32 on iPhone, signed 16-bit on iPad and Mac) to connected clients only while
+  audio is playing. Everything above the driver
   (sessions, routing, volume, mixing) is unmodified iOS.
 
 ## Repository layout

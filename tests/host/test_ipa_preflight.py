@@ -19,11 +19,13 @@ INSTALL = Path(__file__).resolve().parents[2] / "scripts/install-ipa.sh"
 # (mach_header_64, load_command and encryption_info_command[_64]).
 ARM64 = 0x0100000C
 ARM = 12
+MH_EXECUTE = 2
+MH_DYLIB = 6
 
 
-def thin(cryptid=0, cmd=0x2C):
+def thin(cryptid=0, cmd=0x2C, *, filetype=MH_EXECUTE):
     command = struct.pack("<6I", cmd, 24, 0, 0, cryptid, 0)
-    return struct.pack("<8I", 0xFEEDFACF, ARM64, 0, 2, 1, len(command), 0, 0) + command
+    return struct.pack("<8I", 0xFEEDFACF, ARM64, 0, filetype, 1, len(command), 0, 0) + command
 
 
 def fat(*slices):
@@ -330,6 +332,18 @@ class Staging(Installer):
         result = self.preflight("--extract", self.root)
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertFalse((self.root / "Payload").exists())
+
+    def test_dynamic_library_is_not_extracted_as_app_executable(self):
+        dylib = thin(filetype=MH_DYLIB)
+        for kind, executable in (("thin", dylib), ("fat", fat((ARM64, dylib)))):
+            with self.subTest(kind=kind):
+                out = self.root / kind
+                out.mkdir()
+                self.write_ipa(executable=executable)
+                result = self.preflight("--extract", out)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("invalid Mach-O file type for the app executable", result.stderr)
+                self.assertFalse((out / "Payload").exists())
 
 
 class Preflight(unittest.TestCase):

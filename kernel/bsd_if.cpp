@@ -442,6 +442,21 @@ Sys interface_list(uint64_t arg) {
 }
 
 bool net_loopback(const sockaddr_storage& addr);
+bool net_multipath(int fd);
+
+// An AF_MULTIPATH socket's dual-stack host socket names an IPv4 peer in IPv6: as IPv4 again.
+static void unmap_ipv4(sockaddr_storage& sa, socklen_t& len) {
+  if (sa.ss_family != AF_INET6) return;
+  sockaddr_in6 in6 = reinterpret_cast<const sockaddr_in6&>(sa);
+  if (!IN6_IS_ADDR_V4MAPPED(&in6.sin6_addr)) return;
+  sockaddr_in in{};
+  in.sin_family = AF_INET;
+  in.sin_port = in6.sin6_port;
+  memcpy(&in.sin_addr, &in6.sin6_addr.s6_addr[12], 4);
+  sa = {};
+  memcpy(&sa, &in, sizeof in);
+  len = sizeof in;
+}
 
 // SIOCGCONNINFO64 (XNU bsd/sys/socket_private.h, so_cinforeq64). Only
 // describe established Internet peers. Linux exposes a pending error through
@@ -467,6 +482,10 @@ Sys connection_info(int fd, uint64_t arg) {
   pollfd pending{fd, 0, 0};
   if (poll(&pending, 1, 0) < 0) return Sys::fail(d::err(errno));
   if (pending.revents & POLLERR) return Sys::fail(d::ENOTSUP_);
+  if (net_multipath(fd)) {
+    unmap_ipv4(src, slen);
+    unmap_ipv4(dst, dlen);
+  }
   req.flags = 0x2 | 0x80;  // CIF_CONNECTED | CIF_PREFERRED
   req.index = net_loopback(dst) ? 1 : 4;
   req.error = 0;

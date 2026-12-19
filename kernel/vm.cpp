@@ -266,13 +266,25 @@ bool is_free(uint64_t addr, uint64_t len) {
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
+bool claim_if_free(uint64_t addr, uint64_t len) {
+  if ((addr & (kPage - 1)) || len > UINT64_MAX - (kPage - 1)) return false;
+  uint64_t rlen = round_up(len);
+  if (!range_in_guest(addr, rlen)) return false;
+  Guard g;
+  uint64_t p = (addr - kGuestLo) / kPage, n = rlen / kPage;
+  if (n == 0) return true;
+  if (first_used_in_range(p, n) != UINT64_MAX) return false;
+  set_range(p, n, true);
+  return true;
+}
+
 uint64_t mapped_bytes() {
   constexpr uint64_t kNestingPages = (kNestingEnd - kNestingStart) / kPage;
   uint64_t used = g_used_pages.load(std::memory_order_relaxed);
   return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
 }
 
-uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
+uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align, bool heap) {
   if (len == 0 || len > UINT64_MAX - (kPage - 1)) return 0;
   uint64_t n = round_up(len) / kPage;
   uint64_t top = (g_guest_hi - kGuestLo) / kPage;
@@ -287,7 +299,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
     return rem ? x + (step - rem) : x;
   };
   Guard g;
-  auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
+  auto search_any = [&](uint64_t from, uint64_t to) -> uint64_t {
     uint64_t p = align_up(from);
     while (p <= to && n <= to - p) {
       uint64_t w = p >> 6;
@@ -313,6 +325,22 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
       p = align_up(next_p);
     }
     return UINT64_MAX;
+  };
+  // The heap range is the heap-tagged allocations' (map_anon gives them no other): anything
+  // else goes there last, once no other free range will do. Electron's V8 asks for 16 GiB
+  // and more with a hint outside the guest range; placed in the heap range, it left no room
+  // for malloc, and every later heap-tagged vm_allocate failed (KERN_NO_SPACE). Whether a
+  // request is a heap one is the caller's to say: a heap-tagged request may come with any
+  // hint inside the heap range (map_anon keeps the caller's).
+  const bool avoid_heap = !heap;
+  constexpr uint64_t kHeapLoPage = (kHeapRangeLo - kGuestLo) / kPage;
+  constexpr uint64_t kHeapHiPage = (kHeapRangeHi - kGuestLo) / kPage;
+  auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
+    if (!avoid_heap) return search_any(from, to);
+    uint64_t r = UINT64_MAX;
+    if (from < kHeapLoPage) r = search_any(from, to < kHeapLoPage ? to : kHeapLoPage);
+    if (r == UINT64_MAX && to > kHeapHiPage) r = search_any(from > kHeapHiPage ? from : kHeapHiPage, to);
+    return r;
   };
   uint64_t h = hint < kGuestLo ? 0 : (round_down(hint) - kGuestLo) / kPage;
   if (h > top) h = top;
@@ -342,6 +370,7 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   }
   if (r == UINT64_MAX && pref_hi < top) r = search(pref_hi, top);
   if (r == UINT64_MAX && h) r = search(0, h + n < top ? h + n : top);
+  if (r == UINT64_MAX && avoid_heap) r = search_any(0, top);
   if (r == UINT64_MAX) return 0;
   if (cur) {
     uint64_t end_p = (r - kGuestLo) / kPage + n;
@@ -385,32 +414,35 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
       if (align >= g_guest_hi) return 3;  // KERN_NO_SPACE
     }
   }
+  bool claimed = false;
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
     bool heap = is_heap_tag(flags >> 24);
     uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
     uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
-    addr = allocate(len, hint, align);
+    addr = allocate(len, hint, align, heap);
     if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
       mark(addr, len, false);
       addr = 0;
     }
     if (!addr) return 3;  // KERN_NO_SPACE
+    claimed = true;
   } else if (addr < kGuestLo || (addr & (kPage - 1)) || (addr & mask)) {
     return 1;  // KERN_INVALID_ADDRESS
   } else if (!range_in_guest(addr, len)) {
     return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-  } else if (!(flags & 0x4000) && !is_free(addr, len)) {
-    return 3;
+  } else if (!(flags & 0x4000)) {
+    if (!claim_if_free(addr, len)) return 3;
+    claimed = true;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
   int lflags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED;
   if (len >= (256ull << 20)) lflags |= MAP_NORESERVE;
   if (mmap(reinterpret_cast<void*>(addr), len, prot, lflags, -1, 0) == MAP_FAILED) {
-    if (flags & 1) mark(addr, len, false);
+    if (claimed) mark(addr, len, false);
     return 3;
   }
-  mark(addr, len, true);
+  if (!claimed) mark(addr, len, true);
   memobj::bump_maps_gen(addr, addr + len);
   *addr_io = addr;
   ILOG(kVm, "vm_map anon %#llx+%#llx flags %#x prot %d", (unsigned long long)addr,

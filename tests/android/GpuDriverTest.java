@@ -21,11 +21,34 @@ public class GpuDriverTest {
         checkAttempt(phone.get(0), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
         checkAttempt(phone.get(2), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
-        // Native Vulkan 1.3+ small-floor system drivers get full GPU before the 1.1/1.2 adapter.
+        // When PanVK follows System, keep the existing adapter and services order.
         checkAttempt(phone.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
         checkAttempt(phone.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         checkAttempt(phone.get(5), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
         checkAttempt(phone.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        // An explicit PanVK choice reaches its small-floor full-GPU attempt before the
+        // system driver's small-floor and adapter fallbacks (Mali-G78 / Exynos 2100).
+        List<Gpu.Attempt> panvkFirst = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
+        checkAttempt(panvkFirst.get(0), Gpu.Driver.PANVK, false, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkFirst.get(1), Gpu.Driver.SYSTEM, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirst.get(2), Gpu.Driver.TURNIP, false, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirst.get(3), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkFirst.get(4), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirst.get(5), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(panvkFirst.get(6), Gpu.Driver.TURNIP, true, false, Gpu.Probe.SERVICES);
+        if (panvkFirst.size() != 7) throw new AssertionError("unexpected attempts with PanVK first");
+        List<Gpu.Attempt> panvkFirstPad = Gpu.attempts(Device.PAD,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP), true, false);
+        if (panvkFirstPad.size() != 6) throw new AssertionError("unexpected iPad attempts with PanVK first");
+        checkAttempt(panvkFirstPad.get(3), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        checkAttempt(panvkFirstPad.get(4), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(panvkFirstPad.get(5), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        List<Gpu.Attempt> panvkFirstAppsOnly = Gpu.attempts(Device.PHONE,
+                Arrays.asList(Gpu.Driver.PANVK, Gpu.Driver.SYSTEM), true, true);
+        if (panvkFirstAppsOnly.size() != 5) throw new AssertionError("unexpected apps-only attempts with PanVK");
+        checkAttempt(panvkFirstAppsOnly.get(2), Gpu.Driver.PANVK, true, false, Gpu.Probe.APPS);
+        checkAttempt(panvkFirstAppsOnly.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
         // A package without the shim still tries the native small floor on Vulkan 1.3+ drivers.
         List<Gpu.Attempt> bare = Gpu.attempts(Device.PHONE, system, false, false);
         if (bare.size() != 2) throw new AssertionError("unexpected attempt without shim");
@@ -165,6 +188,20 @@ public class GpuDriverTest {
                 Arrays.asList("panvk", "current"), "current")
                 .equals(Arrays.asList(Gpu.Driver.SYSTEM, Gpu.Driver.TURNIP, Gpu.Driver.PANVK)))
             throw new AssertionError("chosen system");
+        // Explicit System and fresh Auto retain the adapter fallback before PanVK's small floor.
+        List<Gpu.Attempt> systemChosen = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.SYSTEM, false,
+                        Arrays.asList("panvk", "current"), "current"), true, false);
+        if (systemChosen.size() != 7) throw new AssertionError("unexpected chosen-System attempts");
+        checkAttempt(systemChosen.get(3), Gpu.Driver.SYSTEM, true, false, Gpu.Probe.YES);
+        checkAttempt(systemChosen.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(systemChosen.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
+        List<Gpu.Attempt> freshAuto = Gpu.attempts(Device.PHONE,
+                Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, false,
+                        java.util.Collections.emptyList(), "current"), true, false);
+        if (freshAuto.size() != 7) throw new AssertionError("unexpected fresh-Auto attempts");
+        checkAttempt(freshAuto.get(4), Gpu.Driver.SYSTEM, true, true, Gpu.Probe.APPS);
+        checkAttempt(freshAuto.get(6), Gpu.Driver.PANVK, true, false, Gpu.Probe.EXPERIMENTAL);
         if (!Gpu.orderDrivers(bundled, Gpu.DriverMode.AUTO, true,
                 java.util.Collections.emptyList(), "current")
                 .equals(Arrays.asList(Gpu.Driver.TURNIP, Gpu.Driver.SYSTEM, Gpu.Driver.PANVK)))

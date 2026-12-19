@@ -417,13 +417,23 @@ final class Gpu {
             Probe mode = driver == Driver.PANVK ? Probe.EXPERIMENTAL : Probe.YES;
             order.add(new Attempt(driver, false, false, appsOnly ? Probe.APPS : mode));
         }
-        // Native Vulkan 1.3+ drivers that pass the small floor (lacking only shaderOutputLayer
-        // or 1024-thread compute workgroups, e.g. Mali-G57/G68) run full GPU composition without
-        // the adapter (BGR10_XR blends without dualSrcBlend fall back to shader blends, and
-        // options() caps their refresh rate at 60 Hz). Vulkan 1.1/1.2 drivers fail this unadapted
-        // probe and fall through to --adapt below (Probe.APPS).
-        if ((device == Device.PHONE || device == Device.PAD) && drivers.contains(Driver.SYSTEM))
-            order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
+        // A native Vulkan 1.3+ driver passes the unadapted small floor without the adapter
+        // (BGR10_XR blends without dualSrcBlend fall back to shader blends, and options() caps
+        // its refresh rate at 60 Hz). PanVK's small floor is the full-GPU attempt for a driver
+        // that only lacks shaderOutputLayer or 1024-thread compute workgroups (e.g. Mali-G78).
+        // Promote it ahead of the system small floor and adapter fallback only when PanVK
+        // precedes System (explicit or remembered PanVK); explicit System and fresh Auto keep
+        // the system adapter first.
+        boolean panvkBeforeSystem = drivers.indexOf(Driver.PANVK) >= 0
+                && drivers.indexOf(Driver.PANVK) < drivers.indexOf(Driver.SYSTEM);
+        if (device != Device.WATCH) {
+            for (Driver driver : drivers) {
+                if (driver == Driver.SYSTEM && (device == Device.PHONE || device == Device.PAD))
+                    order.add(new Attempt(Driver.SYSTEM, true, false, appsOnly ? Probe.APPS : Probe.YES));
+                else if (driver == Driver.PANVK && panvkBeforeSystem)
+                    order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
+            }
+        }
         // Try the system driver with the 1.3 adapter for Vulkan 1.1/1.2 devices before
         // settling for lower-tier fallbacks. Start with apps only; the probe log says
         // whether the adapter can bridge ordered attachment access for the compositor.
@@ -432,9 +442,10 @@ final class Gpu {
         for (Driver driver : drivers) {
             if (device == Device.WATCH)
                 order.add(new Attempt(driver, true, false, Probe.APPS));
-            else if (driver == Driver.PANVK)
-                order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
-            else if (device == Device.PHONE && driver != Driver.SYSTEM)
+            else if (driver == Driver.PANVK) {
+                if (!panvkBeforeSystem)
+                    order.add(new Attempt(driver, true, false, appsOnly ? Probe.APPS : Probe.EXPERIMENTAL));
+            } else if (device == Device.PHONE && driver != Driver.SYSTEM)
                 order.add(new Attempt(driver, true, false, Probe.SERVICES));
         }
         if (shim && device != Device.PHONE)

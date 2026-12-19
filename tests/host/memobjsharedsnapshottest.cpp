@@ -77,7 +77,7 @@ static void* observe_shared(void*) {
   uint32_t port = 0;
   const int entry_result = memobj::make_entry(&size, kSource, PROT_READ | 0x200000u, 0, &port);
   bool mapped = false;
-  if (!entry_result && ipc::kobject_of(port, &entry_id) == mig::Kobj::kMemEntry) {
+  if (!entry_result && entry_of(port, &entry_id) == mig::Kobj::kMemEntry) {
     uint64_t view = kView;
     mapped = !memobj::map_entry(entry_id, &view, kLength, 0, 0, 0, true, PROT_READ);
   }
@@ -182,10 +182,10 @@ int main() {
                    "preserves the owner's source bytes");
       if (before) {
         uint64_t shared_id = 0, copy_id = 0, view = kView;
-        bool copy_ok = !g_copy_result && ipc::kobject_of(g_copy_port, &copy_id) == mig::Kobj::kMemEntry &&
+        bool copy_ok = !g_copy_result && entry_of(g_copy_port, &copy_id) == mig::Kobj::kMemEntry &&
             !memobj::map_entry(copy_id, &view, kLength, 0, 0, 0, true, PROT_READ);
         check_shared(copy_ok, "VM_COPY completes across the pre-mmap boundary");
-        int fd = ipc::kobject_of(shared_port, &shared_id) == mig::Kobj::kMemEntry
+        int fd = entry_of(shared_port, &shared_id) == mig::Kobj::kMemEntry
             ? memobj::fd_for(static_cast<int>(shared_id), false) : -1;
         const uint8_t byte = 0xb3;
         bool written = fd >= 0 && pwrite(fd, &byte, 1, 0) == 1;
