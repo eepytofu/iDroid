@@ -40,10 +40,10 @@ index 7b64e1cb9c037674444030fa92d8f45f079daa68..0f08ee8266d01306553bc4cc979cae92
  | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
  | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..fdb71c6c7c4846d9730be4c86a5020c85dbe97ee 100644
+index eb535015471e67b605537844cc0b8217b8562145..f981de00ac4f705d65e3fe100897d4c05d951ab6 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -876,9 +876,16 @@ impl Device {
+@@ -885,9 +885,16 @@ impl Device {
          // One queue on every device, however many the family offers: the consumer presents on
          // the queue the runtime renders on.
          let priorities = [1.0_f32];
@@ -61,7 +61,7 @@ index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..fdb71c6c7c4846d9730be4c86a5020c8
          // Every structure of the floor's features goes in the chain: a structure added to
          // `floor::Features` fails to compile here until it is chained.
          // SAFETY: as for the floor check.
-@@ -1032,8 +1039,19 @@ impl Device {
+@@ -1041,8 +1048,19 @@ impl Device {
          // SAFETY: `info` and everything it points to live through the call; the floor checked
          // that the device offers every feature and extension of its own it enables, and
          // `extension::choose` that it offers each of the consumer's and its features.
