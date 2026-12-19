@@ -313,6 +313,39 @@ int main() {
           "default-range allocate wraps into [kGuestLo, kAllocHint) before kDefaultRangeEnd+");
     if (wrapped) vm::mark(wrapped, vm::kPage, false);
     vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
+
+    // A large reservation without a heap tag, asked for at an address beyond the guest range
+    // (Electron's V8: 16 GiB at 1 TiB), stays out of the heap range, which malloc's next
+    // heap-tagged vm_allocate still finds room in.
+    // Below the heap range, the app's own mappings leave no 16 GiB free: take every free GiB.
+    constexpr uint64_t kGiB = 1ull << 30, kCage = 16 * kGiB;
+    std::vector<uint64_t> taken;
+    for (uint64_t a = vm::kGuestLo; a < vm::kHeapRangeLo; a += kGiB)
+      if (vm::is_free(a, kGiB)) {
+        vm::mark(a, kGiB, true);
+        taken.push_back(a);
+      }
+    const uint64_t cage = vm::allocate(kCage, 0x10000000000ull, vm::kPage);
+    for (uint64_t a : taken) vm::mark(a, kGiB, false);
+    check(cage != 0 && (cage + kCage <= vm::kHeapRangeLo || cage >= vm::kHeapRangeHi),
+          "a large untagged reservation is placed outside the heap range");
+    uint64_t heap_addr = 0;
+    check(vm::map_anon(&heap_addr, 0x970000, 0, 1 | (43u << 24) /* ANYWHERE, VM_MEMORY_... heap */,
+                       PROT_READ | PROT_WRITE) == 0 &&
+              heap_addr >= vm::kHeapRangeLo && heap_addr + 0x970000 <= vm::kHeapRangeHi,
+          "a heap-tagged allocation after it lands in the heap range");
+    if (heap_addr) vm::deallocate(heap_addr, 0x970000);
+    // A heap-tagged request with its own hint inside the heap range (not its base) is a heap
+    // request all the same: it is placed there, not refused for having spilled out.
+    uint64_t hinted = vm::kHeapRangeLo + 64 * vm::kPage;
+    while (!vm::is_free(hinted, 0x970000) && hinted + 0x970000 < vm::kHeapRangeHi) hinted += 0x1000000;
+    const uint64_t hint = hinted;
+    check(vm::map_anon(&hinted, 0x970000, 0, 1 | (43u << 24), PROT_READ | PROT_WRITE) == 0 &&
+              hinted >= vm::kHeapRangeLo && hinted + 0x970000 <= vm::kHeapRangeHi,
+          "a heap-tagged allocation hinted inside the heap range lands there");
+    if (hinted != hint && hinted) printf("  (hinted %#llx, placed %#llx)\n", (unsigned long long)hint, (unsigned long long)hinted);
+    if (hinted) vm::deallocate(hinted, 0x970000);
+    if (cage) vm::mark(cage, kCage, false);
   }
 
   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");

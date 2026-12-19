@@ -592,6 +592,12 @@ var macCoreDaemons = map[string]bool{
 // Safari repeatedly fails to connect to com.apple.softwareupdated and logs
 // each failed scan to install.log even while showing a static local page.
 // Telemetry (analyticsd, SubmitDiagInfo, replayd) stays cut: the pane does not wait for it.
+// com.apple.biometrickitd is kept too: SecurityAgent's authorization sheet asks coreauthd
+// for a LocalAuthentication context, and coreauthd looks the daemon up through launchd.
+// With the job cut, that lookup answers error 3 (No such process) and the sheet never gets
+// a context, so the password it is given is never verified and the sheet only shakes
+// (issue #3317, twelve "Unable to get LA context" entries in the guest's unified log).
+// It stays on demand like the rest of this list: launchd spawns it when a client asks.
 var macDisabledDaemons = map[string]bool{
 	"com.apple.DumpPanic":                        true,
 	"com.apple.DumpPanicRecoveryOS":              true,
@@ -644,7 +650,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.postfix.master":                   true,
 	"com.apple.postfix.newaliases":               true,
 	"com.apple.findmymacd":                       true,
-	"com.apple.biometrickitd":                    true,
 	"com.apple.fairplaydeviceidentityd":          true,
 	"com.apple.usbmuxd":                          true,
 	"com.apple.AirPlayXPCHelper":                 true,
@@ -827,7 +832,7 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
-const macLaunchdPruneVersion = "mac-12\n"
+const macLaunchdPruneVersion = "mac-13\n"
 
 // enableMacMenuBarHost enables the macOS 27 MenuBarAgent.  Its LaunchAgent carries a
 // feature-flag Disabled condition for MenuBarQFA; with the flag off launchd keeps the job

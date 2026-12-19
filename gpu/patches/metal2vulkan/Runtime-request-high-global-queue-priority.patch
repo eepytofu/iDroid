@@ -27,7 +27,7 @@ Signed-off-by: eepytofu <100450669+eepytofu@users.noreply.github.com>
  5 files changed, 203 insertions(+), 10 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
-index 7b64e1cb9c037674444030fa92d8f45f079daa68..0f08ee8266d01306553bc4cc979cae9289347d02 100644
+index 53578e41af297ccc48b16b0304a40e24cefa6b40..21067ee17ef8246052490c87f909d19ad952ffa6 100644
 --- a/crates/metal2vulkan-runtime/README.md
 +++ b/crates/metal2vulkan-runtime/README.md
 @@ -8351,6 +8351,8 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
@@ -40,7 +40,7 @@ index 7b64e1cb9c037674444030fa92d8f45f079daa68..0f08ee8266d01306553bc4cc979cae92
  | `VK_KHR_shader_maximal_reconvergence` | device, where listed | SIMD groups that reconverge as Metal's do |
  | `VK_KHR_shader_subgroup_uniform_control_flow` | device, where listed | SIMD groups' reconvergence where maximal reconvergence is not offered |
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index eb535015471e67b605537844cc0b8217b8562145..f981de00ac4f705d65e3fe100897d4c05d951ab6 100644
+index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..f8eb2cb0ec5a0be4e893a4a7bcc858225c704b5d 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
 @@ -885,9 +885,16 @@ impl Device {
@@ -84,7 +84,7 @@ index eb535015471e67b605537844cc0b8217b8562145..f981de00ac4f705d65e3fe100897d4c0
          // where a test records them (`tests::layouts`).
          // SAFETY: the device was made from `vk_instance` with `info` just now, and nothing has
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8772b6b5a 100644
+index f1affea99ed24dee9b2fb47f385a820d554a416c..f2e209910403418bde91b3c30e5966976765d8df 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -46,6 +46,15 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
@@ -103,7 +103,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
  /// The device extensions device creation enables where the device lists them: the SIMD groups'
  /// reconvergence modes, each for the optional features of its own, quad control and the fragment
  /// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` where the device
-@@ -1309,6 +1318,10 @@ pub(crate) struct Queried {
+@@ -1312,6 +1321,10 @@ pub(crate) struct Queried {
      /// The time domains each of [`CALIBRATED_TIMESTAMP_EXTENSIONS`] reports by its own query, in
      /// that order, read where the device lists it.
      pub(crate) time_domains: [Vec<vk::TimeDomainKHR>; 2],
@@ -114,7 +114,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
      /// The generated commands' properties, read where the device lists
      /// `VK_EXT_device_generated_commands`.
      pub(crate) generated_commands: crate::dgc::DgcProperties,
-@@ -1588,6 +1601,10 @@ pub struct Capabilities {
+@@ -1591,6 +1604,10 @@ pub struct Capabilities {
      pub constant_views: bool,
      pub(crate) second_planes: bool,
      pub(crate) fetch_elements: u32,
@@ -125,7 +125,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
  }
  
  impl Capabilities {
-@@ -1631,6 +1648,7 @@ impl std::fmt::Debug for Capabilities {
+@@ -1634,6 +1651,7 @@ impl std::fmt::Debug for Capabilities {
              .field("queue_family", &self.queue_family)
              .field("indirect_commands", &self.indirect_commands)
              .field("constant_views", &self.constant_views)
@@ -133,7 +133,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
              .finish_non_exhaustive()
      }
  }
-@@ -1717,6 +1735,7 @@ unsafe fn query(
+@@ -1720,6 +1738,7 @@ unsafe fn query(
              families: Vec::new(),
              memory: vk::PhysicalDeviceMemoryProperties::default(),
              time_domains: Default::default(),
@@ -141,7 +141,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
              generated_commands: crate::dgc::DgcProperties::default(),
              tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
              pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
-@@ -1791,6 +1810,8 @@ unsafe fn query(
+@@ -1794,6 +1813,8 @@ unsafe fn query(
          let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
          let mesh_listed = listed(ash::ext::mesh_shader::NAME);
          let unified_layouts_listed = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name));
@@ -150,7 +150,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
  
          let Features {
              core,
-@@ -1823,6 +1844,7 @@ unsafe fn query(
+@@ -1826,6 +1847,7 @@ unsafe fn query(
              unified_layouts,
              graphics_pipeline_library,
          } = &mut queried.features;
@@ -158,7 +158,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
          let mut features = vk::PhysicalDeviceFeatures2::default()
              .push_next(&mut *vulkan11)
              .push_next(&mut *vulkan12)
-@@ -1902,6 +1924,9 @@ unsafe fn query(
+@@ -1905,6 +1927,9 @@ unsafe fn query(
          if library_listed {
              features = features.push_next(&mut *graphics_pipeline_library);
          }
@@ -168,7 +168,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
          instance.get_physical_device_features2(physical, &mut features);
          *core = features.features;
          vulkan11.p_next = std::ptr::null_mut();
-@@ -1934,6 +1959,25 @@ unsafe fn query(
+@@ -1937,6 +1962,25 @@ unsafe fn query(
          graphics_pipeline_library.p_next = std::ptr::null_mut();
  
          queried.families = instance.get_physical_device_queue_family_properties(physical);
@@ -194,7 +194,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
          queried.memory = instance.get_physical_device_memory_properties(physical);
          // Each calibration extension's own query, where the device lists it (Vulkan resolves a
          // listed device extension's instance commands); a device whose domains cannot be listed
-@@ -2149,6 +2193,16 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2152,6 +2196,16 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
      let second_planes = sampled_budget_fits(device, 4 * TEXTURES, colors);
      let constant_views = kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS);
      let fetch_elements = fetch_elements(device, &features, second_planes, constant_views);
@@ -211,7 +211,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
      Ok(Capabilities {
          float16: features.vulkan12.shader_float16 == vk::TRUE,
          storage_read_without_format: features.core.shader_storage_image_read_without_format
-@@ -2211,6 +2265,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2214,6 +2268,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
                      })
                      .map(|(extension, _)| extension),
              )
@@ -219,7 +219,7 @@ index db98fca6860abde682c437b76edd390149323b6d..bccbf8b5fe283cd461f912a00afdada8
              .collect(),
          queue_family,
          memory: device.memory,
-@@ -2218,6 +2273,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+@@ -2221,6 +2276,7 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
          constant_views,
          second_planes,
          fetch_elements,
@@ -280,7 +280,7 @@ index 4934778ec7ddd2d2bd9a701ed7ff91b7178c449b..736f79216df78704bd84c22775e04f53
              expected.push(swapchain);
          }
 diff --git a/crates/metal2vulkan-runtime/src/tests/floor.rs b/crates/metal2vulkan-runtime/src/tests/floor.rs
-index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..a3c60db71920f8fbd7ecc23e755da5797c900b73 100644
+index 44b21500f9cb751c7aa9163c43dc4ba056b35c9b..bfe378a6b60f065272e79c9d2cd1a4181838d85b 100644
 --- a/crates/metal2vulkan-runtime/src/tests/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/floor.rs
 @@ -9,13 +9,13 @@ use crate::floor::{
@@ -304,7 +304,7 @@ index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..a3c60db71920f8fbd7ecc23e755da579
  };
  use ash::vk;
  use std::collections::BTreeSet;
-@@ -156,6 +156,7 @@ pub(super) fn at_the_floor() -> Queried {
+@@ -155,6 +155,7 @@ pub(super) fn at_the_floor() -> Queried {
          }],
          memory: memory(&[DEVICE_LOCAL, SHARED_MEMORY, RING_MEMORY]),
          time_domains: Default::default(),
@@ -312,7 +312,7 @@ index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..a3c60db71920f8fbd7ecc23e755da579
          generated_commands: crate::dgc::DgcProperties::default(),
          tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
          pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
-@@ -2405,6 +2406,12 @@ fn the_readme_states_the_floor() {
+@@ -2408,6 +2409,12 @@ fn the_readme_states_the_floor() {
                  "device, the first listed whose query holds both time domains",
              )
          }))
@@ -325,7 +325,7 @@ index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..a3c60db71920f8fbd7ecc23e755da579
          .chain(
              OPTIONAL_EXTENSIONS
                  .iter()
-@@ -2462,6 +2469,7 @@ fn the_readme_states_the_floor() {
+@@ -2465,6 +2472,7 @@ fn the_readme_states_the_floor() {
          .collect();
      let created: BTreeSet<String> = crate::floor::creation_extensions()
          .chain(CALIBRATED_TIMESTAMP_EXTENSIONS)
@@ -333,7 +333,7 @@ index 2fc42f453a4ac3a1af43b54c9638b5df55b405a5..a3c60db71920f8fbd7ecc23e755da579
          .map(|name| name.to_string_lossy().into_owned())
          .collect();
      let placed: BTreeSet<String> = (code.iter())
-@@ -3041,6 +3049,74 @@ fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains
+@@ -3044,6 +3052,74 @@ fn clock_calibration_takes_the_khr_then_the_ext_whose_query_reports_both_domains
      assert!(chosen(&device).is_empty());
  }
  

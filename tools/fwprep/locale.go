@@ -26,7 +26,7 @@ type localeSettings struct {
 	Locale    string   `json:"locale,omitempty"`
 	Languages []string `json:"languages,omitempty"`
 	Hour24    string   `json:"hour24,omitempty"` // "yes", "no", "": not said
-	Dark      string   `json:"dark,omitempty"`   // "yes", "no", "": not said
+	Dark      string   `json:"dark,omitempty"`   // "yes", "no", "auto": by the time of day, "": not said
 	// Accessibility, from Android's display and accessibility settings.
 	TextSize     string `json:"textsize,omitempty"`     // a UIContentSizeCategory name; "": not said
 	ReduceMotion string `json:"reducemotion,omitempty"` // "yes", "no", "": not said
@@ -70,6 +70,9 @@ func (s localeSettings) valid() error {
 	}
 	if s.TextSize != "" && !textSizes[s.TextSize] {
 		return fmt.Errorf("text size %q", s.TextSize)
+	}
+	if s.Dark == "auto" {
+		s.Dark = "" // checked with the rest without its third value
 	}
 	for _, v := range []string{s.Hour24, s.Dark, s.ReduceMotion, s.BoldText, s.ReduceTransparency} {
 		if v != "" && v != "yes" && v != "no" {
@@ -150,14 +153,31 @@ func applyLocale(root string, want localeSettings) error {
 		}
 	}
 	if want.Dark != "" && want.Dark != last.Dark {
-		// UIKit's appearance setting (Settings > Display & Brightness): 1 light, 2 dark.
-		mode := 1
-		if want.Dark == "yes" {
+		// UIKit's appearance setting (Settings > Display & Brightness): 1 light, 2 dark,
+		// Automatic from 100 (the one last chosen kept as MostRecentAutomaticMode).
+		stylePath := filepath.Join(prefs, "com.apple.uikitservices.userInterfaceStyleMode.plist")
+		var mode any
+		switch want.Dark {
+		case "no":
+			mode = 1
+		case "yes":
 			mode = 2
+		default: // auto: an Automatic already there stays, with whatever schedule it has
+			style := map[string]any{}
+			if raw, err := os.ReadFile(stylePath); err == nil {
+				plist.Unmarshal(raw, &style) // one that cannot be read: mergePlist says so
+			}
+			if m, ok := style["UserInterfaceStyleMode"].(uint64); !ok || m == 1 || m == 2 {
+				mode = uint64(100)
+				if m, ok := style["MostRecentAutomaticMode"].(uint64); ok {
+					mode = m
+				}
+			}
 		}
-		if err := mergePlist(filepath.Join(prefs, "com.apple.uikitservices.userInterfaceStyleMode.plist"),
-			map[string]any{"UserInterfaceStyleMode": mode}); err != nil {
-			return err
+		if mode != nil {
+			if err := mergePlist(stylePath, map[string]any{"UserInterfaceStyleMode": mode}); err != nil {
+				return err
+			}
 		}
 	}
 	if want.TextSize != "" && want.TextSize != last.TextSize {
@@ -229,7 +249,7 @@ func localeCmd(args []string) error {
 	fl.StringVar(&s.Locale, "locale", "", "ICU locale, e.g. en_US")
 	langs := fl.String("languages", "", "BCP 47 languages, most wanted first, comma-separated")
 	fl.StringVar(&s.Hour24, "hour24", "", "yes or no: the clock's format; empty: leave it")
-	fl.StringVar(&s.Dark, "dark", "", "yes or no: dark appearance; empty: leave it")
+	fl.StringVar(&s.Dark, "dark", "", "yes, no or auto: dark appearance, or iOS's Automatic; empty: leave it")
 	fl.StringVar(&s.TextSize, "textsize", "", "UIContentSizeCategory name, e.g. UICTContentSizeCategoryXL; empty: leave it")
 	fl.StringVar(&s.ReduceMotion, "reducemotion", "", "yes or no: Reduce Motion; empty: leave it")
 	fl.StringVar(&s.BoldText, "boldtext", "", "yes or no: Bold Text; empty: leave it")

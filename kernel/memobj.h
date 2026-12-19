@@ -18,8 +18,16 @@ namespace idroid::memobj {
 // Creates the shared table (first process, before any fork).
 void init();
 
+// A memory entry port's kobject data: the entry's index, and above it the protections the
+// port does not give, as XNU's named entry keeps a protection of its own: an entry made read
+// only of a writable object, by its parent or from a mapping of it, is the same object here.
+// Nothing set there gives all three, as every port made without a protection does.
+inline uint64_t entry_index(uint64_t data) { return data & 0xffffffffu; }
+inline int entry_prot(uint64_t data) { return 7 & ~static_cast<int>(data >> 32); }
+
 // mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
-// send right name in *name.
+// send right name in *name. Its protection is permission's; a view of a parent may not
+// have more than the parent's (KERN_PROTECTION_FAILURE).
 int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
 
 // Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
@@ -36,7 +44,12 @@ void port_gone(uint64_t index);
 void dead_counters(int32_t* entries, int64_t* bytes);
 uint64_t backing_file_size(uint64_t index);
 
-// mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
+// cur_prot of map_entry and map_entry_remote: 0 is the helper's default (read locally, read
+// and write remotely) unless kExactProt is set with it; with it, the low bits are the
+// protection as given, none included.
+inline constexpr int kExactProt = 0x100;
+// mach_vm_map of a memory entry (by its index, entry_index of the kobject data; the caller
+// checks the protections against entry_prot). Returns a kern_return_t.
 int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
               uint64_t offset, bool copy, int cur_prot);
 // Cross-task mach_vm_map / mach_vm_remap into another guest task (mapped lazily on first access).

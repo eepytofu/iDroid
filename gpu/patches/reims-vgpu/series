@@ -54,3 +54,8 @@ Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch
 graphics-show-a-present-once-its-writers-are-submitt.patch
 Texture-descriptor-checks-name-the-texture-type-only.patch
 copied-cache-clean-chunks-in-CPU-base-when-Shared-re.patch
+bundle-fail-disabled-viewport-transforms-before-subm.patch
+test-distinguish-the-supported-viewport-transform-fr.patch
+bundle-store-y-inverted-colour-attachments-bottom-up.patch
+bundle-resolve-OpenGL-ES-s-multisampled-drawables-la.patch
+bundle-retain-command-buffer-handlers-via-_Block_cop.patch

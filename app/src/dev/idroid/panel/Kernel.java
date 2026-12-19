@@ -534,12 +534,14 @@ final class Kernel {
     /** Whether ikernel.args leaves the app's own panel socket enabled. */
     private static boolean panelEnabled(java.util.List<String> extra, String expected) {
         String socket = expected;
-        for (int i = 0; i + 1 < extra.size(); ) {
+        for (int i = 0; i < extra.size(); ) {
             String option = extra.get(i++);
             if (!option.startsWith("-")) break;
-            if (BootStats.optionWidth(option) == 1) continue;
-            String value = extra.get(i++);
-            if ("--panel-socket".equals(option)) socket = value;
+            int width = BootStats.optionWidth(option);
+            if (width == 1) continue;
+            if (i + width - 1 > extra.size()) break;
+            if (width == 2 && "--panel-socket".equals(option)) socket = extra.get(i);
+            i += width - 1;
         }
         return expected.equals(socket);
     }
@@ -911,16 +913,18 @@ final class Kernel {
      */
     static String resolveBootSerial(String defaultSerial, String savedSerial, java.util.List<String> extra) {
         String effective = savedSerial != null ? savedSerial : defaultSerial;
-        for (int i = 0; i < extra.size(); i++) {
-            String arg = extra.get(i);
+        for (int i = 0; i < extra.size(); ) {
+            String arg = extra.get(i++);
             if (!arg.startsWith("-")) break;
-            if ("--serial".equals(arg) && i + 1 < extra.size()) {
-                String v = extra.get(++i);
+            int width = BootStats.optionWidth(arg);
+            if (width == 1) continue;
+            if (i + width - 1 > extra.size()) break;
+            if (width == 2 && "--serial".equals(arg)) {
+                String v = extra.get(i);
                 if (v.length() > 63) v = v.substring(0, 63);  // kernel/iokit.cpp g_serial_override[64]
                 effective = v.isEmpty() ? defaultSerial : v;
-            } else if (BootStats.optionWidth(arg) != 1 && i + 1 < extra.size()) {
-                i++;  // skip this option's value
             }
+            i += width - 1;
         }
         return effective;
     }

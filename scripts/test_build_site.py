@@ -4,10 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location("build_site", Path(__file__).resolve().parent / "build-site.py")
 site = importlib.util.module_from_spec(spec)
@@ -85,6 +88,39 @@ class Notes(unittest.TestCase):
 
     def test_notes_in_english_alone(self):
         self.assertEqual(site.halves("<p>Only English</p>"), ("<p>Only English</p>", None))
+
+
+class SiteBuild(unittest.TestCase):
+    def test_release_without_notes_keeps_its_page(self):
+        release_url = "https://github.com/tiann/iDroid/releases"
+        apk_url = f"{release_url}/download/v0.10/iDroid.apk"
+        releases = [
+            {"tag_name": "v0.10", "published_at": "2026-12-17T10:00:00Z",
+             "html_url": f"{release_url}/tag/v0.10", "body_html": None,
+             "assets": [{"name": "iDroid.apk", "browser_download_url": apk_url,
+                         "size": 125_000_000, "digest": "sha256:" + "a" * 64}]},
+            {"tag_name": "v0.9", "published_at": "2026-11-17T10:00:00Z",
+             "html_url": f"{release_url}/tag/v0.9",
+             "body_html": "<p>Faster startup</p><hr><p>启动速度更快</p>"},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            fixture = Path(d) / "releases.json"
+            fixture.write_text(json.dumps(releases), encoding="utf-8")
+            out = Path(d) / "site"
+            with patch.object(site, "git_date", return_value="2026-12-17"), patch.object(
+                sys, "argv", ["build-site.py", "--releases", str(fixture), "--out", str(out)]
+            ):
+                site.main()
+
+            page = (out / "releases/0.10/index.html").read_text(encoding="utf-8")
+            self.assertIn(f'href="{apk_url}"', page)
+            self.assertIn(f'href="{release_url}/tag/v0.10"', page)
+            self.assertFalse((out / "zh/releases/0.10/index.html").exists())
+            for path in ("download", "releases", "zh/download", "zh/releases"):
+                page = (out / path / "index.html").read_text(encoding="utf-8")
+                self.assertIn('href="/releases/0.10/"', page, path)
+            chinese = (out / "zh/releases/0.9/index.html").read_text(encoding="utf-8")
+            self.assertIn("启动速度更快", chinese)
 
 
 if __name__ == "__main__":

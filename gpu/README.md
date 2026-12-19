@@ -164,13 +164,16 @@ scripts/build-gpu.sh lib bundle host shim
 
 For a phone or iPad, setup and boot try each driver at the normal floor first (unless
 `files/gpu-driver` remembers an earlier `adapt` or `small` winner for the current package
-and system build). If none qualifies, the app next tries the system driver with
-`M2V_SMALL_FLOOR=1` and no `--adapt`: native Vulkan 1.3+ drivers that only lack
-`shaderOutputLayer` or 1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify
-for full GPU composition (capped at 60 Hz), while Vulkan 1.1/1.2 drivers fail the version
-check and fall through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`, which keeps
-`backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the same
-standard-gamut PNG snapshots in adapted mode as in services-only mode.
+and system build). If none qualifies, the system driver next tries `M2V_SMALL_FLOOR=1`
+without `--adapt`: native Vulkan 1.3+ drivers that only lack `shaderOutputLayer` or
+1024-thread compute workgroups (such as ARM Mali-G57/G68) qualify for full GPU composition
+(capped at 60 Hz). When PanVK precedes the system driver in the attempt order (explicit
+PanVK, or a remembered PanVK winner), PanVK's `M2V_SMALL_FLOOR=1` attempt is promoted
+ahead of the system small floor and, on phones, ahead of the `--adapt` fallback, so such a
+choice reaches its full-GPU attempt (such as on ARM Mali-G78). A system driver that fails
+the unadapted small floor falls through to `M2V_SMALL_FLOOR=1` with `gpu-host --adapt`,
+which keeps `backboardd` on the CPU (`--gpu-not backboardd`). The CPU compositor needs the
+same standard-gamut PNG snapshots in adapted mode as in services-only mode.
 
 On Vulkan 1.1 and 1.2, the adapter implements the Vulkan 1.3 operations used by
 metal2vulkan through extensions or equivalent older commands. Device creation

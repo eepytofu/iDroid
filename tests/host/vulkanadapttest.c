@@ -235,8 +235,15 @@ static PFN_vkVoidFunction VKAPI_CALL stub_gipa(VkInstance inst, const char* name
 }
 
 static uint32_t stub_pd_api;
+static uint32_t stub_pd_vendor, stub_pd_driver;
+static const char* stub_pd_name;
 static VkResult stub_enum_result = VK_SUCCESS;
 static int stub_incomplete_list_once = 0;
+static PFN_vkVoidFunction VKAPI_CALL stub_gdpa(VkDevice dev, const char* name) {
+    (void)dev;
+    (void)name;
+    return dummy_next_fn;
+}
 static VkResult VKAPI_CALL stub_enum_pd(VkInstance inst, uint32_t* count, VkPhysicalDevice* out) {
     if (stub_enum_result != VK_SUCCESS) return stub_enum_result;
     if (!out) {
@@ -256,6 +263,9 @@ static void VKAPI_CALL stub_pd_props(VkPhysicalDevice pd, VkPhysicalDeviceProper
     (void)pd;
     memset(props, 0, sizeof *props);
     props->apiVersion = stub_pd_api;
+    props->vendorID = stub_pd_vendor;
+    props->driverVersion = stub_pd_driver;
+    if (stub_pd_name) strcpy(props->deviceName, stub_pd_name);
 }
 static VkResult VKAPI_CALL stub_enum_dev_exts(VkPhysicalDevice pd, const char* layer, uint32_t* n,
                                               VkExtensionProperties* exts) {
@@ -349,6 +359,54 @@ int main(void) {
     other_vendor.vendorID = 0x5143;
     assert(verified_arm_int64_driver(&other_vendor) == 0);
     puts("Vulkan adapter: verified ARM int64 driver filter passed");
+
+    VkPhysicalDeviceProperties ok_maleoon = {.vendorID = 0x19e5, .driverVersion = 0xfc9172c4u};
+    strcpy(ok_maleoon.deviceName, "Maleoon 920");
+    assert(verified_maleoon_driver(&ok_maleoon) == 1);
+    VkPhysicalDeviceProperties other_m_gpu = ok_maleoon;
+    strcpy(other_m_gpu.deviceName, "Maleoon 910");
+    assert(verified_maleoon_driver(&other_m_gpu) == 0);
+    VkPhysicalDeviceProperties other_m_drv = ok_maleoon;
+    other_m_drv.driverVersion = 0xfc9172c5u;
+    assert(verified_maleoon_driver(&other_m_drv) == 0);
+    VkPhysicalDeviceProperties other_m_vendor = ok_maleoon;
+    other_m_vendor.vendorID = 0x13B5;
+    assert(verified_maleoon_driver(&other_m_vendor) == 0);
+
+    // Maleoon SPIR-V *ArrayDynamicIndexing capability strip: removes caps 28..31 only in the
+    // capability section, preserves other caps and module body, and returns NULL when unneeded.
+    {
+        const uint32_t clean_spv[] = {
+            0x07230203u, 0x00010500u, 0, 10, 0,
+            (2u << 16) | 17u, 1u,   // OpCapability Shader
+            (2u << 16) | 17u, 11u,  // OpCapability Int64
+            (3u << 16) | 14u, 0u, 1u, // OpMemoryModel Logical GLSL450
+        };
+        size_t out_n = 0;
+        assert(strip_dyn_index_caps_spirv(clean_spv, sizeof clean_spv / 4, &out_n) == NULL);
+
+        const uint32_t dirty_spv[] = {
+            0x07230203u, 0x00010500u, 0, 10, 0,
+            (2u << 16) | 17u, 1u,   // OpCapability Shader (keep)
+            (2u << 16) | 17u, 28u,  // UniformBufferArrayDynamicIndexing (strip)
+            (2u << 16) | 17u, 29u,  // SampledImageArrayDynamicIndexing (strip)
+            (2u << 16) | 17u, 11u,  // Int64 (keep)
+            (2u << 16) | 17u, 30u,  // StorageBufferArrayDynamicIndexing (strip)
+            (2u << 16) | 17u, 31u,  // StorageImageArrayDynamicIndexing (strip)
+            (3u << 16) | 14u, 0u, 1u, // OpMemoryModel
+            // Body word that happens to look like OpCapability 28 must stay untouched.
+            (2u << 16) | 17u, 28u,
+        };
+        uint32_t* stripped = strip_dyn_index_caps_spirv(dirty_spv, sizeof dirty_spv / 4, &out_n);
+        assert(stripped != NULL);
+        assert(out_n == sizeof dirty_spv / 4 - 8);
+        assert(stripped[5] == ((2u << 16) | 17u) && stripped[6] == 1u);
+        assert(stripped[7] == ((2u << 16) | 17u) && stripped[8] == 11u);
+        assert(stripped[9] == ((3u << 16) | 14u));
+        assert(stripped[12] == ((2u << 16) | 17u) && stripped[13] == 28u);
+        free(stripped);
+    }
+    puts("Vulkan adapter: Maleoon 920 driver filter and SPIR-V cap strip passed");
 
     // Deferred pipeline compilation failure: suppress draws and propagate via EndCommandBuffer.
     {
@@ -501,6 +559,48 @@ int main(void) {
         stub_pd_api = VK_API_VERSION_1_3;
         assert(GetInstanceProcAddr(failed_probe->handle, "vkQueueSubmit2") == dummy_next_fn);
         assert(__atomic_load_n(&failed_probe->has_adapted, __ATOMIC_RELAXED) == 0);
+
+        // Maleoon 920 (Vulkan 1.3): both instance-level and device-level vkCreateShaderModule
+        // lookups receive the device-aware wrapper, while unrelated 1.3 functions and unaffected
+        // 1.3 devices pass straight through to the driver.
+        stub_pd_api = VK_API_VERSION_1_3;
+        stub_pd_vendor = 0x19e5;
+        stub_pd_driver = 0xfc9172c4u;
+        stub_pd_name = "Maleoon 920";
+        Instance* maleoon_in = calloc(1, sizeof *maleoon_in);
+        maleoon_in->handle = (VkInstance)(uintptr_t)0x3004;
+        maleoon_in->gipa = stub_gipa;
+        maleoon_in->has_adapted = -1;
+        maleoon_in->EnumeratePhysicalDevices = stub_enum_pd;
+        maleoon_in->GetPhysicalDeviceProperties = stub_pd_props;
+        maleoon_in->EnumerateDeviceExtensionProperties = stub_enum_dev_exts;
+        map_put(&instances, H(maleoon_in->handle), maleoon_in);
+        assert(GetInstanceProcAddr(maleoon_in->handle, "vkCreateShaderModule") ==
+               (PFN_vkVoidFunction)CreateShaderModule);
+        assert(GetInstanceProcAddr(maleoon_in->handle, "vkQueueSubmit2") == dummy_next_fn);
+        assert(__atomic_load_n(&maleoon_in->has_adapted, __ATOMIC_RELAXED) == 0);
+        assert(__atomic_load_n(&maleoon_in->has_maleoon_caps, __ATOMIC_RELAXED) == 1);
+
+        // Unaffected Vulkan 1.3 instance must pass vkCreateShaderModule straight through.
+        assert(GetInstanceProcAddr(unadapted->handle, "vkCreateShaderModule") == dummy_next_fn);
+
+        // Device-level lookup matches on Maleoon 920 and passes through on unaffected 1.3 devices.
+        Physical maleoon_phys = {.instance = maleoon_in, .adapted = 0, .strip_dyn_index_caps = 1};
+        Device maleoon_dev = {.handle = (VkDevice)(uintptr_t)0x4001, .physical = &maleoon_phys, .gdpa = stub_gdpa};
+        Physical other_phys = {.instance = unadapted, .adapted = 0, .strip_dyn_index_caps = 0};
+        Device other_dev = {.handle = (VkDevice)(uintptr_t)0x4002, .physical = &other_phys, .gdpa = stub_gdpa};
+        map_put(&devices, H(maleoon_dev.handle), &maleoon_dev);
+        map_put(&devices, H(other_dev.handle), &other_dev);
+        assert(GetDeviceProcAddr(maleoon_dev.handle, "vkCreateShaderModule") ==
+               (PFN_vkVoidFunction)CreateShaderModule);
+        assert(GetDeviceProcAddr(other_dev.handle, "vkCreateShaderModule") == dummy_next_fn);
+        map_take(&devices, H(maleoon_dev.handle));
+        map_take(&devices, H(other_dev.handle));
+        map_take(&instances, H(maleoon_in->handle));
+        free(maleoon_in);
+        stub_pd_vendor = 0;
+        stub_pd_driver = 0;
+        stub_pd_name = NULL;
 
         map_take(&instances, H(failed_probe->handle));
         free(failed_probe);
