@@ -17,12 +17,12 @@
     <string name="welcome_body">iDroid menjalankan iOS, sistem operasi untuk iPhone, di dalam aplikasi ini.</string>
     <string name="welcome_note">Firmware diunduh dari server Apple dan disiapkan sekali saja; Anda dapat meninggalkan aplikasi selama proses ini. Firmware adalah perangkat lunak milik Apple: dengan mengunduhnya, Anda setuju menggunakannya sesuai lisensi Apple.</string>
     <string name="welcome_start">Mulai</string>
-    <string name="welcome_choose">Pilih sistem yang ingin dijalankan. Sistem lainnya dapat ditambahkan nanti melalui Pengaturan.</string>
+    <string name="welcome_choose">Pilih sistem yang ingin dijalankan. Sistem lainnya dapat ditambahkan nanti di Pengaturan.</string>
     <string name="welcome_download">Unduhan %1$s</string>
     <string name="welcome_installed">terinstal</string>
 
     <string name="device_title">Perangkat ini</string>
-    <string name="device_body">iOS berjalan langsung di prosesor perangkat ini. Sistem ini memerlukan:</string>
+    <string name="device_body">iOS berjalan langsung di prosesor perangkat ini. Yang diperlukan:</string>
     <string name="device_cpu">Prosesor</string>
     <string name="device_cpu_ok">ARM 64-bit dengan instruksi yang digunakan iOS</string>
     <string name="device_cpu_emulated">Tanpa %1$s: dijalankan lewat perangkat lunak. iOS mungkin mulai lebih lambat.</string>
@@ -55,7 +55,7 @@
     <string name="gpu_camera_unavailable">Kamera iPhone memerlukan akselerasi GPU dan tidak akan tersedia.</string>
     <string name="gpu_apps_device">GPU dapat merender aplikasi; komposisi layar dilakukan oleh prosesor.</string>
     <string name="gpu_no_host">Build aplikasi ini tidak menyertakan dukungan GPU: iOS akan merender di prosesor.</string>
-    <string name="gpu_old_android">Render perangkat keras memerlukan Android 11 atau lebih baru. iOS akan merender di CPU.</string>
+    <string name="gpu_old_android">Rendering perangkat keras memerlukan Android 11 atau lebih baru. iOS akan merender di CPU.</string>
     <string name="gpu_refused">GPU tidak dapat merender untuk iOS: iOS akan merender di prosesor (lebih lambat).</string>
     <string name="gpu_detail_missing">Detail pemeriksaan GPU tidak tercatat.</string>
     <string name="gpu_copy">Salin</string>
@@ -70,13 +70,13 @@
     <string name="phantom_not_needed">Versi Android ini tidak memiliki batas tersebut.</string>
     <string name="phantom_how_settings">Aktifkan <b>Nonaktifkan pembatasan proses turunan</b> di Opsi pengembang, lalu kembali ke sini.</string>
     <string name="phantom_how_devoptions">Opsi pengembang tersembunyi. Buka <b>Tentang ponsel</b> dan ketuk <b>Nomor build</b> (pada beberapa ponsel: versi OS) tujuh kali, lalu kembali ke sini.</string>
-    <string name="phantom_how_adb">Pada versi Android ini, batas hanya dapat dicabut dari komputer melalui ADB (dengan Debugging USB aktif). Jalankan:</string>
-    <string name="phantom_how_adb_fallback">Jika ponsel Anda tidak memiliki tombol tersebut, cabut batasnya dari komputer melalui ADB:</string>
+    <string name="phantom_how_adb">Pada versi Android ini, batas hanya dapat dicabut dari komputer lewat ADB (dengan Debugging USB aktif). Jalankan:</string>
+    <string name="phantom_how_adb_fallback">Jika ponsel Anda tidak memiliki tombol tersebut, cabut batasnya dari komputer lewat ADB:</string>
     <string name="phantom_open_devoptions">Buka Opsi pengembang</string>
     <string name="phantom_open_about">Buka Tentang ponsel</string>
     <string name="phantom_copy">Salin perintah</string>
     <string name="phantom_copied">Disalin</string>
-    <string name="phantom_did_adb">Sudah lewat ADB</string>
+    <string name="phantom_did_adb">Sudah saya lakukan lewat ADB</string>
     <string name="phantom_adb_xiaomi">Pada ponsel Xiaomi, Redmi, dan POCO, aktifkan dulu <b>Debugging USB (Setelan keamanan)</b> di Opsi pengembang: tanpanya perintah terakhir akan ditolak.</string>
     <string name="phantom_adb_note">Aplikasi tidak dapat membaca batas yang diatur lewat ADB. Mulai ulang perangkat dapat meresetnya; jika iOS berhenti setelah ponsel dimulai ulang, jalankan perintahnya lagi.</string>
     <string name="battery_item">Pengoptimalan baterai</string>
@@ -109,7 +109,7 @@
     <string name="install_system">Mengekstrak sistem</string>
     <string name="install_cryptex">Mengekstrak cache bersama</string>
     <string name="install_cache">Menyiapkan cache bersama</string>
-    <string name="install_registry">Memetakan perangkat keras</string>
+    <string name="install_registry">Mendeskripsikan perangkat keras</string>
     <string name="install_data">Membuat volume data</string>
     <string name="install_start">Siapkan</string>
     <string name="install_failed">Persiapan gagal: %1$s</string>
@@ -173,14 +173,14 @@
     <string name="ipa_no_ios">Siapkan iOS di iDroid terlebih dahulu.</string>
     <string name="ipa_storage_full">Penyimpanan penuh saat mengekstrak IPA. Kosongkan ruang lalu coba lagi.</string>
     <string name="ipa_no_space">Penyimpanan tidak cukup: diperlukan %1$s, tersedia %2$s.</string>
-    <string name="ipa_phone_only">Aplikasi hanya dapat diinstal di iPhone atau iPad: beralihlah ke salah satunya di Pengaturan terlebih dahulu.</string>
+    <string name="ipa_phone_only">Aplikasi hanya dapat diinstal di iPhone atau iPad: beralih dulu ke salah satunya di Pengaturan.</string>
     <string name="ipa_read_failed">Tidak dapat membaca %1$s.</string>
 
     <string name="pad_zoom_guest">Gunakan dua jari di iPadOS</string>
     <string name="pad_zoom_panel">Gunakan dua jari untuk memperbesar layar iPad</string>
     <string name="settings_pad_zoom">Zoom panel</string>
-    <string name="settings_pad_zoom_on">Dua jari memperbesar dan menggeser layar iPad. Matikan untuk memberikan cubit ke iPadOS</string>
-    <string name="settings_pad_zoom_off">Dua jari diteruskan ke iPadOS sebagai cubit. Nyalakan untuk memperbesar dan menggeser layar iPad</string>
+    <string name="settings_pad_zoom_on">Dua jari untuk memperbesar dan menggeser layar iPad. Nonaktifkan agar gestur cubit diteruskan ke iPadOS</string>
+    <string name="settings_pad_zoom_off">Dua jari diteruskan ke iPadOS sebagai gestur cubit. Aktifkan untuk memperbesar dan menggeser layar iPad</string>
 
     <string name="local_open">Buka IPSW lokal</string>
     <string name="local_install">Menyiapkan dari IPSW lokal</string>
@@ -203,7 +203,7 @@
     <string name="settings_language_note">Antarmuka iDroid menggunakan bahasa ini.</string>
     <string name="settings_language_guest">Bahasa sistem tamu</string>
     <string name="settings_language_guest_system">Ikuti Android</string>
-    <string name="settings_language_guest_note">Sistem tamu akan menggunakan bahasa ini saat dimulai berikutnya.</string>
+    <string name="settings_language_guest_note">Sistem tamu akan menggunakan bahasa ini saat dimulai lagi.</string>
     <string name="settings_appearance">Tampilan</string>
     <string name="settings_theme">Tema</string>
     <string name="theme_system">Ikuti sistem</string>
@@ -218,7 +218,7 @@
     <string name="settings_cat_about">Tentang dan pembaruan</string>
     <string name="settings_advanced">Lanjutan</string>
     <string name="settings_download_connections">Koneksi unduhan firmware</string>
-    <string name="settings_download_connections_help">Server Apple membatasi kecepatan tiap koneksi, sehingga firmware diunduh melalui beberapa rentang sekaligus. Gunakan satu koneksi jika jaringan memblokir atau memperlambat unduhan paralel. Makin sedikit koneksi, makin hemat CPU, memori, dan baterai, tetapi unduhan bisa lebih lambat. Perubahan berlaku saat unduhan berikutnya dimulai; jika unduhan sedang berjalan, jeda lalu lanjutkan.</string>
+    <string name="settings_download_connections_help">Server Apple membatasi kecepatan tiap koneksi, sehingga firmware diunduh dalam beberapa bagian sekaligus. Gunakan satu koneksi jika jaringan memblokir atau memperlambat unduhan paralel. Makin sedikit koneksi, makin hemat CPU, memori, dan baterai, tetapi unduhan bisa lebih lambat. Perubahan berlaku saat unduhan berikutnya dimulai; jika unduhan sedang berjalan, jeda lalu lanjutkan.</string>
     <string name="settings_download_connections_one">1 koneksi</string>
     <string name="settings_download_connections_many">%1$d koneksi</string>
     <string name="settings_device_current">sedang berjalan</string>
@@ -234,10 +234,10 @@
     <string name="location_allowed">Diizinkan. Setiap aplikasi di sistem tamu juga memerlukan izin.</string>
     <string name="location_denied">Nonaktif. Untuk memakai lokasi di Peta, ketuk di sini dan buka Izin → Lokasi, lalu izinkan saat menggunakan iDroid.</string>
     <string name="settings_audio_effects">Efek audio sistem</string>
-    <string name="settings_audio_effects_on">Arahkan audio sistem tamu melalui mixer normal agar perangkat dapat menerapkan efek sistem (misalnya Dolby Atmos / audio spasial, jika didukung perangkat dan headphone Anda), yang dapat meningkatkan kualitas suara. Nonaktifkan jika sinkronisasi haptik terasa tidak pas.</string>
+    <string name="settings_audio_effects_on">Arahkan audio sistem tamu lewat mixer normal agar perangkat dapat menerapkan efek sistem (misalnya Dolby Atmos / audio spasial, jika didukung perangkat dan headphone Anda), yang dapat meningkatkan kualitas suara. Nonaktifkan jika sinkronisasi haptik terasa tidak pas.</string>
     <string name="settings_audio_effects_off">Jalur latensi rendah (bawaan), menjaga nada dering dan getaran tetap sinkron</string>
     <string name="settings_camera">Kamera iPhone</string>
-    <string name="settings_camera_detail">Nonaktifkan untuk mengurangi penggunaan memori dan GPU saat kamera tidak diperlukan. Berlaku saat iOS dimulai berikutnya.</string>
+    <string name="settings_camera_detail">Nonaktifkan untuk mengurangi penggunaan memori dan GPU saat kamera tidak diperlukan. Berlaku saat iOS dimulai lagi.</string>
     <string name="bluetooth_permission_off">Untuk menemukan perangkat Bluetooth di iOS, izinkan akses Perangkat di sekitar di izin aplikasi iDroid pada Android, lalu aktifkan kembali Bluetooth di iOS.</string>
     <string name="camera_permission_off">Izinkan akses kamera untuk iDroid di Pengaturan aplikasi Android.</string>
     <string name="camera_wide">Utamakan ultralebar</string>
@@ -258,7 +258,7 @@
     <string name="settings_serial_saved">Nomor seri disimpan. Mulai ulang %1$s untuk menerapkannya.</string>
     <string name="settings_serial_failed">Tidak dapat menyimpan nomor seri: %1$s</string>
     <string name="settings_serial_restart">Mulai ulang %1$s sekarang?</string>
-    <string name="settings_serial_restart_detail">Nomor seri baru berlaku saat %1$s dimulai berikutnya. Memulai ulang sekarang akan mematikan sesi yang sedang berjalan.</string>
+    <string name="settings_serial_restart_detail">Nomor seri baru berlaku saat %1$s dimulai lagi. Memulai ulang sekarang akan mematikan sesi yang sedang berjalan.</string>
     <string name="settings_serial_restart_now">Mulai ulang</string>
     <string name="settings_device_busy">Firmware sedang diunduh atau diinstal. Jeda atau tunggu hingga selesai terlebih dahulu.</string>
     <string name="settings_delete_system">Hapus sistem</string>
@@ -285,6 +285,9 @@
     <string name="settings_mac_top_handle">Tab tarik pintasan atas</string>
     <string name="settings_mac_top_handle_detail">Tampilkan tab tarik bilah pintasan di bagian tengah atas bilah menu. Jika tab ini dan tombol keyboard mengambang sama-sama disembunyikan, aktifkan kembali salah satunya di Pengaturan untuk membuka keyboard di layar.</string>
     <string name="mac_bar_handle_desc">Buka bilah kontrol Mac</string>
+    <string name="settings_mac_resolution">Resolusi layar</string>
+    <string name="settings_mac_resolution_auto_detail">Otomatis (%1$s)</string>
+    <string name="settings_mac_resolution_desktop_override">Digantikan oleh Desktop di komputer</string>
     <string name="settings_refresh">Kecepatan refresh</string>
     <string name="settings_refresh_auto">Otomatis</string>
     <string name="settings_refresh_auto_detail">Otomatis: merender mengikuti kecepatan refresh layar ini</string>
@@ -356,7 +359,7 @@
     <string name="diag_none">Belum ada boot lokal yang tercatat pada sesi aplikasi ini.</string>
     <string name="diag_ended">Berakhir</string>
     <string name="diag_host">RAM tersedia  %1$d / %2$d MiB\nStatus termal Android  %3$s</string>
-    <string name="diag_boot">Waktu boot  %1$s\nProses dimulai  %2$s\nPanel terhubung  %3$s\nFrame pertama terdeteksi  %4$s\nSinyal Layar Utama siap  %5$s\nRender diminta  %9$s\n\nSejak frame terakhir  %6$s\nSampel terakhir  %7$s fps (%8$s lalu)\nLayar Android  %10$s Hz\n\nDiukur saat panel terlihat. Konten statis bisa saja tidak diperbarui sama sekali.</string>
+    <string name="diag_boot">Waktu boot  %1$s\nProses dimulai  %2$s\nPanel terhubung  %3$s\nFrame pertama terdeteksi  %4$s\nSinyal Layar Utama siap  %5$s\nRendering diminta  %9$s\n\nSejak frame terakhir  %6$s\nSampel terakhir  %7$s fps (%8$s lalu)\nLayar Android  %10$s Hz\n\nDiukur saat panel terlihat. Konten statis bisa saja tidak diperbarui sama sekali.</string>
     <string-array name="diag_heat"><item>Normal</item><item>Ringan</item><item>Sedang</item><item>Parah</item><item>Kritis</item><item>Darurat</item><item>Mati</item></string-array>
 
     <string name="exit_title">Kegagalan sistem tamu terakhir</string>
@@ -382,21 +385,21 @@
     <string name="settings_sileo_detail">Unduh dan instal alat CLI Procursus, dpkg/apt, dan Sileo di /var/jb</string>
     <string name="settings_sileo_confirm">Aktifkan Sileo?</string>
     <string name="settings_sileo_enable">Aktifkan</string>
-    <string name="settings_sileo_warning">Hanya untuk keperluan edukasi. Sileo nonaktif secara bawaan. Sileo dan bootstrap Procursus bukan bagian dari iDroid: jika diaktifkan, keduanya akan diunduh (sekitar 23 MB) dari proyek masing-masing (github.com/Sileo dan apt.procurs.us) dengan lisensinya sendiri, lalu diinstal saat dimulai berikutnya. Mengaktifkannya kembali akan memakai lingkungan yang sudah ada tanpa memulihkan paket yang telah dihapus. Hanya instal paket yang Anda percayai. Paket dapat menjalankan skrip dan mengubah file sistem tamu.\n\nInjeksi tweak memerlukan opsi terpisah yang diaktifkan secara manual dan injektor yang terinstal. Paket dan ikon yang sudah terinstal tetap ada saat Sileo dinonaktifkan.</string>
+    <string name="settings_sileo_warning">Hanya untuk keperluan edukasi. Sileo nonaktif secara bawaan. Sileo dan bootstrap Procursus bukan bagian dari iDroid: jika diaktifkan, keduanya akan diunduh (sekitar 23 MB) dari proyek masing-masing (github.com/Sileo dan apt.procurs.us) dengan lisensinya sendiri, lalu diinstal saat dimulai lagi. Mengaktifkannya kembali akan memakai lingkungan yang sudah ada tanpa memulihkan paket yang telah dihapus. Hanya instal paket yang Anda percayai. Paket dapat menjalankan skrip dan mengubah file sistem tamu.\n\nInjeksi tweak memerlukan opsi terpisah yang diaktifkan secara manual dan injektor yang terinstal. Paket dan ikon yang sudah terinstal tetap ada saat Sileo dinonaktifkan.</string>
     <string name="settings_sileo_downloading">Mengunduh Sileo dan bootstrap Procursus… %1$d%%</string>
     <string name="settings_sileo_download_failed">Tidak dapat mengunduh Sileo dan bootstrap Procursus. Sileo tetap nonaktif.\n\n%1$s</string>
     <string name="settings_tweaks">Aktifkan injeksi tweak</string>
-    <string name="settings_tweaks_detail">Muat tweak yang terinstal ke SpringBoard dan aplikasi sistem tamu saat dimulai berikutnya</string>
+    <string name="settings_tweaks_detail">Muat tweak yang terinstal ke SpringBoard, aplikasi sistem tamu, dan daemon sistem yang ditentukannya saat dimulai lagi</string>
     <string name="settings_tweaks_confirm">Aktifkan injeksi tweak?</string>
     <string name="settings_tweaks_enable">Aktifkan injeksi</string>
-    <string name="settings_tweaks_warning">Nonaktif secara bawaan. Pengaturan ini berlaku saat dimulai berikutnya dan hanya memuat tweak jika injektor dan tweak yang kompatibel telah terinstal. Tweak berjalan di dalam SpringBoard dan aplikasi sistem tamu. Tweak dapat membaca atau mengubah data sistem tamu, menyebabkan crash, atau mencegah sistem tamu dimulai. Hanya instal tweak yang Anda percayai dan yang mendukung versi iOS ini.\n\nSetelah SpringBoard mengalami crash berulang kali, iDroid akan mencoba memulainya tanpa tweak dan menampilkan pemberitahuan mode aman; hal ini mungkin tidak memulihkan semua kegagalan. Untuk memulihkan, nonaktifkan opsi ini lalu mulai ulang sistem tamu, kemudian hapus tweak bermasalah di Sileo. Paket tidak diuninstal dan perubahannya tidak dibatalkan saat opsi ini dinonaktifkan.</string>
+    <string name="settings_tweaks_warning">Nonaktif secara bawaan. Pengaturan ini berlaku saat dimulai lagi dan hanya memuat tweak jika injektor dan tweak yang kompatibel telah terinstal. Tweak berjalan di dalam SpringBoard, aplikasi sistem tamu, dan daemon sistem yang ditentukannya. Tweak dapat membaca atau mengubah data sistem tamu, menyebabkan crash, atau mencegah sistem tamu dimulai. Hanya instal tweak yang Anda percayai dan yang mendukung versi iOS ini.\n\nSetelah SpringBoard mengalami crash berulang kali, iDroid akan mencoba memulainya tanpa tweak dan menampilkan pemberitahuan mode aman; hal ini mungkin tidak memulihkan semua kegagalan. Untuk memulihkan, nonaktifkan opsi ini lalu mulai ulang sistem tamu, kemudian hapus tweak bermasalah di Sileo. Paket tidak diuninstal dan perubahannya tidak dibatalkan saat opsi ini dinonaktifkan.</string>
     <string name="safemode_channel">Peringatan mode aman</string>
     <string name="safemode_title">Dimulai dalam mode aman</string>
     <string name="safemode_body_culprit">SpringBoard mengalami crash berulang kali saat tweak aktif, sehingga tweak dinonaktifkan sementara.\n\nTweak yang diduga menyebabkan masalah: %1$s\n\nBuka Sileo untuk menghapus tweak ini.</string>
     <string name="safemode_body_loaded">SpringBoard mengalami crash berulang kali saat tweak aktif, sehingga tweak dinonaktifkan sementara.\n\nTweak yang dimuat: %1$s\n\nBuka Sileo untuk menghapus tweak yang tidak kompatibel.</string>
     <string name="safemode_body_unknown">SpringBoard mengalami crash berulang kali saat tweak aktif, sehingga tweak dinonaktifkan sementara.\n\nBuka Sileo untuk menghapus tweak yang baru diinstal.</string>
-    <string name="settings_privilege">Jembatan hak istimewa (Shizuku / Root)</string>
-    <string name="settings_privilege_help">Backend opsional untuk pemindaian Wi-Fi tanpa batas frekuensi dan kueri status Wi-Fi dengan hak istimewa melalui Shizuku atau Direct Root. API SDK Android standar tetap dipakai jika opsi ini nonaktif atau tidak tersedia.</string>
+    <string name="settings_privilege">Bridge akses khusus (Shizuku / Root)</string>
+    <string name="settings_privilege_help">Backend opsional untuk pemindaian Wi-Fi tanpa pembatasan dan kueri status Wi-Fi dengan akses khusus lewat Shizuku atau Direct Root. API SDK Android standar tetap dipakai jika opsi ini nonaktif atau tidak tersedia.</string>
     <string name="settings_priv_mode_off">Nonaktif (SDK Android standar)</string>
     <string name="settings_priv_mode_auto">Otomatis (Shizuku atau Direct Root)</string>
     <string name="settings_priv_mode_shizuku">Hanya Shizuku</string>

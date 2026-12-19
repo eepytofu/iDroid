@@ -2,6 +2,22 @@
 <!-- iOS's files in Android's Files app (IosFiles), and files sent each way (SendActivity, SendToAndroid). -->
 <resources>
     <string name="files_root_files">Di iPhone Saya</string>
+    <string name="files_mac_downloads">Unduhan Mac</string>
+    <string name="files_mac_downloads_summary">Folder Unduhan di Finder</string>
+    <string name="mac_downloads_detail">Buka Unduhan di aplikasi File Android untuk memindahkan file antara Android dan Finder</string>
+    <string name="mac_downloads_help">Setelah menyiapkan macOS, buka daftar lokasi di aplikasi File Android lalu pilih Unduhan Mac.</string>
+    <string name="mac_dmg">Ekstrak aplikasi dari DMG</string>
+    <string name="mac_dmg_detail">Pilih disk image di Unduhan Mac. Aplikasi akan masuk ke folder baru di sebelah file tersebut.</string>
+    <string name="mac_dmg_pick">Pilih disk image yang akan diekstrak. Aplikasi tetap berada di Unduhan sampai Anda memindahkan atau membukanya di Finder.</string>
+    <string name="mac_dmg_none">Simpan file .dmg di Unduhan pada Mac, atau salin ke Unduhan Mac di aplikasi File Android.</string>
+    <string name="mac_dmg_busy">Disk image sedang diekstrak. Coba lagi setelah selesai.</string>
+    <string name="mac_dmg_working">Mengekstrak aplikasi dari %1$s…</string>
+    <string name="mac_dmg_done">Buka Unduhan › %1$s di Finder lalu klik dua kali aplikasi untuk membukanya.</string>
+    <string name="mac_dmg_exists">Unduhan sudah berisi “%1$s”. Ganti nama disk image atau pindahkan item yang ada, lalu coba lagi.</string>
+    <string name="mac_dmg_no_apps">Tidak ada folder .app di bagian paling atas disk image ini. Installer paket tidak didukung.</string>
+    <string name="mac_dmg_unsupported">Disk image ini atau salah satu filenya tidak didukung. Pilih disk image HFS+ atau APFS tanpa enkripsi yang berisi bundel aplikasi di bagian paling atas.</string>
+    <string name="mac_dmg_space">Penyimpanan tidak cukup untuk mengekstrak aplikasi. Kosongkan ruang di Android lalu coba lagi.</string>
+    <string name="mac_dmg_failed">Tidak dapat mengekstrak aplikasi. Pastikan unduhan sudah selesai dan disk image tidak rusak.</string>
     <string name="files_root_files_summary">Penyimpanan aplikasi File iOS</string>
     <string name="files_root_mobile">Folder pengguna iOS</string>
     <string name="files_root_mobile_summary">Semua data pengguna iOS: ubah dengan hati-hati</string>
