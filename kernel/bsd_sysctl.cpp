@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <vector>
 
 #include "bluetooth.h"
 #include "commpage.h"
@@ -518,9 +519,30 @@ namespace {
 // as used by the Darwin 27.2 (xnu-13432.42.3) guest. Fill the fields programs read:
 // the pid, the name (powerlogd runs only if its parent's is launchd's), the parent, the ids.
 // A pid not in the table reads as no process: length 0.
+constexpr size_t kKinfoProcSize = 648;
+// One process's struct kinfo_proc into b (kKinfoProcSize bytes, zeroed by the caller).
+void fill_kinfo_proc(const proc::Info& info, uint8_t* b) {
+  auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
+  put(32, 0x4);                   // p_flag: P_LP64
+  b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
+  put(40, static_cast<uint32_t>(info.pid));
+  memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
+  const proc::Cred& cr = info.cred;
+  put(392, cr.ruid);  // e_pcred
+  put(396, cr.svuid);
+  put(400, cr.rgid);
+  put(404, cr.svgid);
+  put(420, cr.euid);  // e_ucred.cr_uid
+  const uint16_t group_count = 1;
+  memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
+  put(428, cr.egid);  // e_ucred.cr_groups[0]
+  put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
+  put(564, static_cast<uint32_t>(info.pgid));  // e_pgid
+}
+
 Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
   if (!oldlenp) return oldp ? Sys::fail(d::EFAULT_) : Sys::ok();
-  constexpr size_t kSize = 648;
+  constexpr size_t kSize = kKinfoProcSize;
   proc::Info info;
   uint64_t len = proc::info_of_pid(pid, &info) ? kSize : 0;
   if (oldp && len) {
@@ -532,22 +554,7 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
       return Sys::fail(d::ENOMEM_);
     }
     uint8_t b[kSize] = {};
-    auto put = [&](size_t off, uint32_t v) { memcpy(b + off, &v, 4); };
-    put(32, 0x4);                   // p_flag: P_LP64
-    b[36] = info.exited ? 5 : 2;    // p_stat: SZOMB until its parent reaps it, else SRUN
-    put(40, static_cast<uint32_t>(pid));
-    memcpy(b + 243, info.comm, sizeof info.comm);  // p_comm
-    const proc::Cred& cr = info.cred;
-    put(392, cr.ruid);  // e_pcred
-    put(396, cr.svuid);
-    put(400, cr.rgid);
-    put(404, cr.svgid);
-    put(420, cr.euid);  // e_ucred.cr_uid
-    const uint16_t group_count = 1;
-    memcpy(b + 424, &group_count, sizeof group_count);  // e_ucred.cr_ngroups
-    put(428, cr.egid);  // e_ucred.cr_groups[0]
-    put(560, static_cast<uint32_t>(info.ppid));  // e_ppid
-    put(564, proc::pgid_of(pid));               // e_pgid
+    fill_kinfo_proc(info, b);
     if (!copy_out(oldp, b, kSize)) return Sys::fail(d::EFAULT_);
   }
   if (!copy_out(oldlenp, &len, sizeof len)) return Sys::fail(d::EFAULT_);
@@ -586,6 +593,53 @@ Sys oid_meta(int which, const int* oid, unsigned n, uint64_t oldp, uint64_t oldl
   }
   int err = sysctl_detail::write_pieces(oldp, oldlenp, pieces, count, copy_in, copy_out);
   return err ? Sys::fail(err) : Sys::ok();
+}
+
+// KERN_PROC_ALL, _PGRP, _UID and _RUID: a kinfo_proc for each process that matches, as
+// XNU's sysctl_prochandle gives them (ps, pgrep, killall, top read the list so), unreaped
+// ones included (SZOMB). Without a buffer the length asked is the list's with room for five
+// more processes (KERN_PROCSLOP); a buffer too small for all of them is ENOMEM with a
+// length of 0, as XNU answers. The session and terminal selections match none here
+// (ikernel keeps neither of a process). A non-root iOS process sees itself alone, as
+// proc_listpids keeps it (bsd_proc.cpp, tests/guest/fork.c).
+Sys kern_proc_list(int op, uint32_t arg, uint64_t oldp, uint64_t oldlenp) {
+  if (!oldlenp) return Sys::fail(d::EFAULT_);
+  int type = 0;  // proc::procs_matching's selection
+  switch (op) {
+    case 0: type = 1; break;  // KERN_PROC_ALL
+    case 2: type = 2; break;  // KERN_PROC_PGRP
+    case 5: type = 4; break;  // KERN_PROC_UID
+    case 6: type = 5; break;  // KERN_PROC_RUID
+    default: break;           // KERN_PROC_SESSION, KERN_PROC_TTY, ...: none
+  }
+  std::vector<proc::Info> procs(type ? proc::kMaxProcs : 0);
+  int count = type ? proc::procs_matching(type, arg, procs.data(), proc::kMaxProcs) : 0;
+  if (identity::ios() && proc::cred().euid != 0) {
+    const int32_t self = proc::self_pid();
+    int kept = 0;
+    for (int i = 0; i < count; i++)
+      if (procs[i].pid == self) procs[kept++] = procs[i];
+    count = kept;
+  }
+  if (!oldp) {
+    const uint64_t needed = static_cast<uint64_t>(count + 5) * kKinfoProcSize;
+    if (!copy_out(oldlenp, &needed, sizeof needed)) return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
+  uint64_t cap;
+  if (!copy_in(&cap, oldlenp, sizeof cap)) return Sys::fail(d::EFAULT_);
+  uint64_t done = 0;
+  bool short_of_room = false;
+  for (int i = 0; i < count; i++) {
+    if (cap - done < kKinfoProcSize) { short_of_room = true; break; }
+    uint8_t b[kKinfoProcSize] = {};
+    fill_kinfo_proc(procs[i], b);
+    if (!copy_out(oldp + done, b, kKinfoProcSize)) return Sys::fail(d::EFAULT_);
+    done += kKinfoProcSize;
+  }
+  if (short_of_room) done = 0;
+  if (!copy_out(oldlenp, &done, sizeof done)) return Sys::fail(d::EFAULT_);
+  return short_of_room ? Sys::fail(d::ENOMEM_) : Sys::ok();
 }
 
 // KERN_PROCARGS2: int argc, executable path, NUL, argv[0], NUL, trailing NUL.
@@ -712,8 +766,10 @@ Sys sysctl(Ctx& c, const uint64_t* a) {
       return net_mib(name, n, a[2], a[3]);
     if (n == 4 && name[0] == 1 && name[1] == 14 && name[2] == 1)  // KERN_PROC, KERN_PROC_PID
       return kern_proc_pid(name[3], a[2], a[3]);
-    if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
-      ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
+    if (n >= 3 && name[0] == 1 && name[1] == 14)  // KERN_PROC: the list of a selection
+      return kern_proc_list(name[2], n > 3 ? static_cast<uint32_t>(name[3]) : 0, a[2], a[3]);
+    if (n == 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC with no selection
+      ILOG(kMissing, "sysctl kern.proc %d", -1);
       if (a[3]) { uint64_t z = 0; memcpy(reinterpret_cast<void*>(a[3]), &z, 8); }
       return Sys::ok();
     }

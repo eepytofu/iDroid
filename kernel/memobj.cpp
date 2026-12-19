@@ -587,7 +587,10 @@ bool retain(int i, bool* is_immutable = nullptr) {
   return true;
 }
 
-uint32_t port_for(int i) { return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i)); }
+uint32_t port_for(int i, int prot = 7) {
+  return ipc::kobject_port(mig::Kobj::kMemEntry,
+                           static_cast<uint64_t>(i) | static_cast<uint64_t>(~prot & 7) << 32);
+}
 
 void reclaim_dead_remote() {
   if (!g) return;
@@ -1683,7 +1686,8 @@ bool region(uint64_t at, Region* out) {
 
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
-void port_gone(uint64_t index) {
+void port_gone(uint64_t data) {
+  const uint64_t index = entry_index(data);
   if (!g || index == 0 || index >= kEntries) return;
   drop_ref(static_cast<int>(index));
 }
@@ -2088,13 +2092,18 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   ensure_table();
   uint64_t len = vm::round_up(*size);
   if (!len) return 4;
+  int prot = static_cast<int>(permission & 7);
   if (parent) {
-    uint64_t pidx = 0;
-    if (ipc::kobject_of(parent, &pidx) != mig::Kobj::kMemEntry) return 4;
-    int idx = new_view(static_cast<int>(pidx), vm::round_down(offset), len, /*imm_filter=*/-1);
+    uint64_t pdata = 0;
+    if (ipc::kobject_of(parent, &pdata) != mig::Kobj::kMemEntry) return 4;
+    // VM_PROT_IS_MASK: as much of what is asked as the parent gives (XNU's
+    // mach_make_memory_entry); otherwise more than the parent gives is refused.
+    if (permission & 0x40 /*VM_PROT_IS_MASK*/) prot &= entry_prot(pdata);
+    if (prot & ~entry_prot(pdata)) return 2;  // KERN_PROTECTION_FAILURE
+    int idx = new_view(static_cast<int>(entry_index(pdata)), vm::round_down(offset), len, /*imm_filter=*/-1);
     if (idx < 0) return 4;
     *size = len;
-    *name = port_for(idx);
+    *name = port_for(idx, prot);
     return 0;
   }
 
@@ -2123,7 +2132,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         int idx = new_view(lm.entry_id, lm.file_off, len, /*imm_filter=*/1);
         if (idx > 0) {
           *size = len;
-          *name = port_for(idx);
+          *name = port_for(idx, prot);
           ILOG(kVm, "memory entry from %#llx: zero-copy shares immutable entry %d (+%#llx) as %d",
                (unsigned long long)offset, lm.entry_id, (unsigned long long)lm.file_off, idx);
           return 0;
@@ -2136,7 +2145,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         int idx = new_view(lm.entry_id, sub_off, len, /*imm_filter=*/0);
         if (idx > 0) {
           *size = len;
-          *name = port_for(idx);
+          *name = port_for(idx, prot);
           ILOG(kVm, "memory entry from %#llx: shares entry %d (+%#llx) as %d",
                (unsigned long long)offset, lm.entry_id, (unsigned long long)sub_off, idx);
           return 0;
@@ -2209,7 +2218,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
         int idx = new_view(shared_id, base_off, len, /*imm_filter=*/0);
         if (idx > 0) {
           *size = len;
-          *name = port_for(idx);
+          *name = port_for(idx, prot);
           ILOG(kVm, "memory entry from %#llx: shares mapped entry %d (+%#llx) as %d",
                (unsigned long long)offset, shared_id, (unsigned long long)base_off, idx);
           return 0;
@@ -2336,13 +2345,14 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
 
   close(fd);
   *size = len;
-  *name = port_for(idx);  // takes over the reference the entry was made with
+  *name = port_for(idx, prot);  // takes over the reference the entry was made with
   ILOG(kVm, "memory entry %d: %#llx bytes (flags %#x) from %#llx", idx, (unsigned long long)len, permission,
        (unsigned long long)offset);
   return 0;
 }
 
-Ledger ledger_of(uint64_t index) {
+Ledger ledger_of(uint64_t data) {
+  const uint64_t index = entry_index(data);
   ensure_table();
   shm::Hold h(g->lock);
   if (index == 0 || index >= kEntries || !g->entries[index].used) return Ledger::kNone;
@@ -2404,7 +2414,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) { close(fd); return kr; }
-  int prot = cur_prot ? cur_prot : PROT_READ;
+  int prot = (cur_prot & kExactProt) ? (cur_prot & 7) : (cur_prot ? cur_prot : PROT_READ);
   // A copy=true mapping of a mutable (!e.immutable) entry must not share page-cache pages
   // with MAP_SHARED writers (Linux MAP_PRIVATE on a file observes MAP_SHARED writes to
   // clean RX pages); materialize copy=true executable snapshots into anonymous pages up front,
@@ -2503,58 +2513,149 @@ bool share_range(uint64_t start, uint64_t len, uint64_t dst, const MapInfo* firs
   return true;
 }
 
-}  // namespace
-
-int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
-          int* cur, int* max) {
+int validate_remap_range_and_prot(uint64_t size, uint64_t src, bool copy, bool prot_inout,
+                                  const int* cur, const int* max, uint64_t* start_out,
+                                  uint64_t* len_out, uint64_t* off_out, int* req_cur_out,
+                                  int* req_max_out) {
   uint64_t off_in_page = src & (vm::kPage - 1);
+  if (size == 0) return 4;  // KERN_INVALID_ARGUMENT
+  if (size > UINT64_MAX - off_in_page - (vm::kPage - 1)) return 1;  // KERN_INVALID_ADDRESS
   uint64_t start = vm::round_down(src);
   uint64_t len = vm::round_up(size + off_in_page);
   if (!vm::range_in_guest(start, len)) return 1;
+  int req_cur = 0, req_max = 0;
+  if (prot_inout) {
+    req_cur = *cur;
+    req_max = *max;
+    if ((req_cur & ~7) || (req_max & ~7) || (req_cur & ~req_max)) return 4;
+    if ((req_max & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) return 2;
+    const uint64_t end = start + len;
+    for (uint64_t p = start; p < end;) {
+      MapInfo seg;
+      if (!map_info(p, &seg)) return 1;
+      const uint64_t seg_end = std::min(seg.hi, end);
+      if (seg.prot == PROT_NONE) {
+        // Free guest addresses appear as PROT_NONE inside the host reservation: reject holes
+        // with KERN_INVALID_ADDRESS before checking requested protections.
+        for (uint64_t pg = p; pg < seg_end; pg += vm::kPage) {
+          if (vm::is_free(pg, vm::kPage)) return 1;
+        }
+      }
+      int uprot = 0;
+      if (uniform_logical_prot(p, seg_end, seg.prot, &uprot)) {
+        if (copy ? !(uprot & PROT_READ) : (uprot & req_cur) != req_cur) return 2;
+      } else {
+        for (uint64_t pg = p; pg < seg_end; pg += vm::kPage) {
+          const int pprot = logical_prot(pg, seg.prot);
+          if (copy ? !(pprot & PROT_READ) : (pprot & req_cur) != req_cur) return 2;
+        }
+      }
+      p = seg_end;
+    }
+  }
+  *start_out = start;
+  *len_out = len;
+  *off_out = off_in_page;
+  *req_cur_out = req_cur;
+  *req_max_out = req_max;
+  return 0;
+}
+
+}  // namespace
+
+int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
+          int* cur, int* max, bool prot_inout) {
+  uint64_t start = 0, len = 0, off_in_page = 0;
+  int req_cur = 0, req_max = 0;
+  if (int kr = validate_remap_range_and_prot(size, src, copy, prot_inout, cur, max, &start, &len,
+                                             &off_in_page, &req_cur, &req_max))
+    return kr;
   // Unprotect CoW src before shared remap so share_range sees the real private/shared state,
   // and preserve logical guest protection for both copy and shared paths.
   if (!copy) prepare_write(start, len);
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
+  const int dst_prot = prot_inout ? req_cur : mi.prot;
   uint64_t addr = *addr_io;
+  // Stage source bytes before vm::map_anon(..., VM_FLAGS_OVERWRITE) unmaps an overlapping range.
+  void* staged = MAP_FAILED;
+  if (copy && !(flags & 1 /*VM_FLAGS_ANYWHERE*/) && (flags & 0x4000 /*VM_FLAGS_OVERWRITE*/) &&
+      vm::range_in_guest(addr, len) && !(addr & (vm::kPage - 1)) && !(addr & mask) &&
+      addr < start + len && addr + len > start) {
+    staged = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (staged == MAP_FAILED) return 3;  // KERN_NO_SPACE
+    safe_copy_from_guest(staged, start, len, -1);
+  }
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
-  if (kr) return kr;
+  if (kr) {
+    if (staged != MAP_FAILED) munmap(staged, len);
+    return kr;
+  }
   bool whole = start + len <= mi.hi;
   bool done = false;
   const bool shared = !copy && share_range(start, len, addr, &mi);
   if (shared) {
+    if (prot_inout) {
+      if (mprotect(reinterpret_cast<void*>(addr), len, dst_prot) != 0) {
+        vm::release(addr, len);
+        return 2;  // KERN_PROTECTION_FAILURE
+      }
+      bump_maps_gen(addr, addr + len);
+    }
     done = true;
-  } else if (whole && mi.path[0] == '/') {
+  } else if (staged == MAP_FAILED && whole && mi.path[0] == '/' && !(copy && mi.shared)) {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
     // memory entry without copy, private otherwise; code stays executable.
-    int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
+    // Note: on Linux, MAP_PRIVATE shares clean page-cache pages with MAP_SHARED writers, so
+    // copy=true from a MAP_SHARED source must take the anonymous snapshot path below instead.
+    int fd = open(mi.path, (dst_prot & PROT_WRITE) && mi.shared && !copy ? O_RDWR | O_CLOEXEC
+                                                                       : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;
-      int prot = mi.prot;
-      if (!mi.shared) prot |= mi.prot & PROT_WRITE;
+      int prot = dst_prot;
+      const bool need_write_copy = !mi.shared && (mi.prot & PROT_WRITE);
+      if (need_write_copy) prot |= PROT_WRITE;
       void* r = mmap(reinterpret_cast<void*>(addr), len, prot, mf, fd,
                      static_cast<off_t>(mi.offset + (start - mi.lo)));
       close(fd);
       done = r != MAP_FAILED;
       // Private writable data may differ from the file: copy the current bytes.
-      if (done && !mi.shared && (mi.prot & PROT_WRITE)) {
+      if (done && need_write_copy) {
         safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
+        if ((prot & ~dst_prot) != 0 && mprotect(reinterpret_cast<void*>(addr), len, dst_prot) != 0)
+          done = false;
       }
     }
   }
   if (!done) {
-    // Anonymous memory: a copy (sharing would need the source moved into a file).
+    // Anonymous memory (or snapshot copy of a shared mapping): allocate private anonymous pages.
     if (!copy) ILOG(kMissing, "mach_vm_remap %#llx: shared remap of anonymous memory done as a copy",
                     (unsigned long long)src);
-    mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-    safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
-    mprotect(reinterpret_cast<void*>(addr), len, mi.prot);
+    if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+      if (staged != MAP_FAILED) munmap(staged, len);
+      vm::release(addr, len);
+      return 3;  // KERN_NO_SPACE
+    }
+    if (staged != MAP_FAILED) {
+      memcpy(reinterpret_cast<void*>(addr), staged, len);
+      munmap(staged, len);
+      staged = MAP_FAILED;
+    } else {
+      safe_copy_from_guest(reinterpret_cast<void*>(addr), start, len, -1);
+    }
+    if (mprotect(reinterpret_cast<void*>(addr), len, dst_prot) != 0) {
+      vm::release(addr, len);
+      return 2;  // KERN_PROTECTION_FAILURE
+    }
   }
+  if (dst_prot & PROT_EXEC)
+    __builtin___clear_cache(reinterpret_cast<char*>(addr), reinterpret_cast<char*>(addr + len));
   if (!shared) bump_maps_gen();
   *addr_io = addr + off_in_page;
-  *cur = mi.prot;
-  *max = 7;
+  *cur = dst_prot;
+  *max = prot_inout ? req_max : 7;
   ILOG(kVm, "remap %#llx+%#llx -> %#llx (%s)", (unsigned long long)src, (unsigned long long)size,
        (unsigned long long)*addr_io, shared ? "the same pages" : done ? mi.path : "copy");
   return 0;
@@ -2608,7 +2709,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     port_gone(static_cast<uint64_t>(file_id));
     return 4;
   }
-  const int eff_prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+  const int eff_prot = (cur_prot & kExactProt) ? (cur_prot & 7) : cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
   if (!copy && !imm && (eff_prot & PROT_EXEC)) {
     int pfd = fd_for(file_id, /*rdonly=*/!(eff_prot & PROT_WRITE));
     if (pfd < 0) {
@@ -2687,15 +2788,17 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
 }
 
 int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags,
-                 uint64_t src, bool copy, int* cur, int* max) {
-  uint64_t off_in_page = src & (vm::kPage - 1);
-  uint64_t start = vm::round_down(src);
-  uint64_t len = vm::round_up(size + off_in_page);
-  if (!vm::range_in_guest(start, len)) return 1;
+                 uint64_t src, bool copy, int* cur, int* max, bool prot_inout) {
+  uint64_t start = 0, len = 0, off_in_page = 0;
+  int req_cur = 0, req_max = 0;
+  if (int kr = validate_remap_range_and_prot(size, src, copy, prot_inout, cur, max, &start, &len,
+                                             &off_in_page, &req_cur, &req_max))
+    return kr;
   if (!copy) prepare_write(start, len);
   MapInfo mi;
   if (!map_info(start, &mi)) return 1;
   int prot = logical_prot(start, mi.prot);
+  int dst_prot = prot_inout ? req_cur : prot;
   // Promote source range to a shared/copy memobj backing entry, then publish into target_task.
   uint64_t msz = len;
   uint32_t perm = static_cast<uint32_t>(prot & 7) | (copy ? 0x200000u /*VM_COPY*/ : 0u);
@@ -2707,14 +2810,16 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
     ipc::port_deallocate(mport);
     return 4;
   }
+  idx = entry_index(idx);
   uint64_t addr = *addr_io;
-  kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, prot);
+  kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy,
+                        prot_inout ? (dst_prot | kExactProt) : dst_prot);
   // Release our temporary port (map_entry_remote retained idx for the pending slot).
   ipc::port_deallocate(mport);
   if (kr) return kr;
   *addr_io = addr + off_in_page;
-  *cur = prot;
-  *max = 7;
+  *cur = dst_prot;
+  *max = prot_inout ? req_max : 7;
   return 0;
 }
 
@@ -2759,11 +2864,11 @@ bool on_remote_fault(uint64_t fault_addr) {
       uint64_t offset = rm.offset;
       int prot = rm.prot;
       bool ok = realize_remote_map(eid, m0, len, offset, prot, rm.copy, rm.immutable);
-      if (ok) record_completed_mapping(m0, m1, PROT_READ);
+      if (ok && prot != PROT_NONE) record_completed_mapping(m0, m1, PROT_READ);
       // Release the pending slot's reference now that the live VMA (or failure) owns the outcome.
       rm.state.store(0, std::memory_order_release);
       port_gone(static_cast<uint64_t>(eid));
-      return ok;
+      return ok && prot != PROT_NONE;
     }
     if (!waited) break;
   }

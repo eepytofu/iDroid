@@ -80,16 +80,37 @@ final class PhoneDisplay {
     }
 
     PhoneDisplay effective(java.util.List<String> args) {
-        int i = args.lastIndexOf("--phone-display");
-        if (i < 0 && args.contains("--panel")) return null;
-        if (i < 0) return standard() ? null : this;
-        if (i + 1 < args.size()) {
-            for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
-                PhoneDisplay candidate = new PhoneDisplay(w, s);
-                if (candidate.spec().equals(args.get(i + 1))) return candidate;
-                candidate = new PhoneDisplay(w, s, false, shortSide, longSide);
-                if (candidate.spec().equals(args.get(i + 1))) return candidate;
+        boolean panel = false;
+        boolean seen = false;
+        String spec = null;
+        // Read options as kernel/main.cpp does: up to the guest executable, each with its
+        // values. A value that looks like an option (--only --panel) is not one.
+        for (int i = 0; i < args.size(); ) {
+            String option = args.get(i++);
+            if (option == null || !option.startsWith("-")) break;
+            int width = BootStats.optionWidth(option);
+            if (width == 1) continue;
+            if (i + width - 1 > args.size()) {
+                if ("--phone-display".equals(option)) throw new IllegalArgumentException("Invalid --phone-display");
+                break;
             }
+            if (width > 2) {
+                i += width - 1;
+                continue;
+            }
+            String value = args.get(i++);
+            if ("--panel".equals(option)) panel = true;
+            else if ("--phone-display".equals(option)) {
+                seen = true;
+                spec = value;
+            }
+        }
+        if (!seen) return panel ? null : standard() ? null : this;
+        for (int w : WIDTHS) for (int s = 2; s <= 3; s++) {
+            PhoneDisplay candidate = new PhoneDisplay(w, s);
+            if (candidate.spec().equals(spec)) return candidate;
+            candidate = new PhoneDisplay(w, s, false, shortSide, longSide);
+            if (candidate.spec().equals(spec)) return candidate;
         }
         throw new IllegalArgumentException("Invalid --phone-display");
     }

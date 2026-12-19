@@ -93,7 +93,8 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t
 // Returns 0 or a Darwin errno.
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out = nullptr);
+                       std::vector<uint8_t>* actions_out = nullptr,
+                       char* base_out = nullptr);
 
 // Replaces this process's guest image with `path` and enters it (dyld). The strings are
 // copied before the old image goes. Used by the first process, posix_spawn's child and
@@ -348,15 +349,22 @@ bool cred_of_pid(int32_t pid, Cred* out);
 // RUSAGE_CHILDREN: the usage of the guest children this process's wait4 collected (Linux
 // layout). ikernel's own helper processes are not among them.
 void children_usage(struct rusage* out);
-// What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).
+// What sysctl's KERN_PROC reports of a process, read at once (false: no such process).
 // An exited one stays in the table until its parent reaps it.
 struct Info {
+  int32_t pid;
   char comm[17];  // the executable's name (p_comm)
   int32_t ppid;
+  int32_t pgid;
   Cred cred;
   bool exited;
 };
 bool info_of_pid(int32_t pid, Info* out);
+// KERN_PROC's list: each process that matches a selection (filter_pids' types: 1 all, 2 a
+// process group, 4 an effective uid, 5 a real uid), unreaped ones included, selected and read
+// under one hold of the table lock, so what is given is what was selected. Returns how many
+// (at most cap).
+int procs_matching(int type, uint32_t arg, Info* out, int cap);
 // A process's task role, set by RunningBoard (PRIO_DARWIN_ROLE) and read by task_policy_get.
 trap::Sys set_darwin_role(int32_t pid, int32_t darwin_role);
 trap::Sys get_darwin_role(int32_t pid);

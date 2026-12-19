@@ -145,6 +145,7 @@ struct Proc {
   bool defer_release;            // teardown began before host death was confirmed
   bool exit_ready;               // on_exit can hand off to a surviving process
   bool exit_reported;             // on_exit ran; host death is confirmed separately by the parent
+  int32_t killed_by;              // who sent the SIGKILL ending it: a guest pid, kKilledByJetsam, 0 none
   int32_t pid;
   int32_t ppid;
   int parent_slot;  // verify ppid under the process lock in case the slot was reused
@@ -458,6 +459,32 @@ Proc* by_pid(int32_t pid) {
   for (auto& p : g->procs)
     if (p.used && p.pid == pid) return &p;
   return nullptr;
+}
+
+// Proc::killed_by for a process this kernel's jetsam shed: it says so as it sheds it.
+constexpr int32_t kKilledByJetsam = -1;
+
+// Sends SIGKILL to guest `gpid` (host `hpid`) for `sender`, a guest pid or kKilledByJetsam,
+// and records the sender first, so the parent that finds the process dead (poll_children)
+// names who ended it instead of an unknown host signal: launchd's proc_terminate and
+// RunningBoard's terminate_with_payload end processes this way, as Android's own kills
+// (its low memory killer, a vendor's process manager) cannot be told apart from without it.
+// A refused kill takes the record back. Returns ::kill's result, errno kept. g->lock not held.
+static int sigkill_from(int32_t gpid, pid_t hpid, int32_t sender) {
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (p && p->host_pid == hpid && !p->exited) p->killed_by = sender;
+  }
+  if (::kill(hpid, SIGKILL) == 0) return 0;
+  const int err = errno;
+  {
+    shm::Hold h(g->lock);
+    Proc* p = by_pid(gpid);
+    if (p && p->host_pid == hpid && p->killed_by == sender) p->killed_by = 0;
+  }
+  errno = err;
+  return -1;
 }
 
 // posix_spawn's persona attributes (_posix_spawn_persona_info: id, flags, uid, gid): the
@@ -861,19 +888,9 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
 namespace {
 constexpr size_t kShebangRead = 512;
 
-// XNU shell image activation: read the first line of the script at guest_path
-// and split it on spaces and tabs. A '#' or newline ends the line; without
-// either within the bounded read it is not a shell image. The first word is
-// the interpreter and the rest are its arguments. XNU permits one such
-// interpreter activation, not recursive ones.
-bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
-  char host[path::kMax];
-  if (path::resolve(guest_path, true, host)) return false;
-  int fd = open(host, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
-  char buf[kShebangRead];
-  ssize_t n = pread(fd, buf, sizeof buf, 0);
-  close(fd);
+// Parses the first line of a script, split on spaces and tabs. A '#' or newline ends
+// the line; without either within the bounded read it is not a shell image.
+bool parse_shebang(const char* buf, ssize_t n, std::vector<std::string>* words) {
   if (n < 3 || buf[0] != '#' || buf[1] != '!') return false;
 
   ssize_t line_end = 2;
@@ -890,7 +907,114 @@ bool read_shebang(const char* guest_path, std::vector<std::string>* words) {
   }
   return !words->empty();
 }
+
+// XNU shell image activation: read the first line of the script at guest_path
+// and split it on spaces and tabs. The first word is the interpreter and the rest
+// are its arguments. XNU permits one such interpreter activation, not recursive ones.
+bool read_shebang(const char* guest_path, std::vector<std::string>* words,
+                  const char* base = nullptr) {
+  char host[path::kMax];
+  if (path::resolve(guest_path, true, host, nullptr, base)) return false;
+  int fd = open(host, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[kShebangRead];
+  ssize_t n = pread(fd, buf, sizeof buf, 0);
+  close(fd);
+  return parse_shebang(buf, n, words);
+}
 }  // namespace
+
+// Checks an exec target and the one #! interpreter it may name can be executed, before
+// the old image is replaced. Returns 0 or the errno execve would fail with. XNU allows a
+// single shebang layer: an interpreter that is itself a script fails with ENOEXEC. Runs in
+// a private file table so closing the inspected files cannot release the caller's record
+// locks; non-blocking open plus fstat refuse FIFOs before reading them.
+static int validate_exec_image_impl(const char* path_in, const char* base) {
+  char path_buf[path::kMax];
+  snprintf(path_buf, sizeof path_buf, "%s", path_in);
+  for (int depth = 0; depth < 2; ++depth) {
+    char host_path[path::kMax];
+    int e = path::resolve(path_buf, true, host_path, nullptr, base);
+    if (e) return e;
+    if (access(host_path, X_OK) != 0) return d::err(errno);
+    int sfd = open(host_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (sfd < 0) {
+      if (errno == EMFILE || errno == ENFILE) return 0;
+      return d::err(errno);
+    }
+    struct stat st;
+    if (fstat(sfd, &st) != 0) {
+      int error = d::err(errno);
+      close(sfd);
+      return error;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      close(sfd);
+      return d::EACCES_;
+    }
+    char hdr[kShebangRead];
+    ssize_t n = pread(sfd, hdr, sizeof hdr, 0);
+    int read_error = n < 0 ? d::err(errno) : 0;
+    close(sfd);
+    if (n < 0) return read_error;
+    std::vector<std::string> words;
+    if (!parse_shebang(hdr, n, &words)) return 0;
+    if (depth == 1) return d::err(ENOEXEC);
+    std::string interpreter = words[0];
+    char resolved_host[path::kMax];
+    int resolve_error = path::resolve(interpreter.c_str(), true, resolved_host, nullptr, base);
+    int exec_error = resolve_error == 0 && access(resolved_host, X_OK) != 0 ? errno : 0;
+    if ((resolve_error != 0 || exec_error != 0) && g_sileo_enabled) {
+      const char* fallback = nullptr;
+      if (interpreter == "/bin/sh") fallback = "/var/jb/bin/sh";
+      else if (interpreter == "/bin/bash") fallback = "/var/jb/bin/bash";
+      else if (interpreter == "/usr/bin/env") fallback = "/var/jb/usr/bin/env";
+      if (fallback) {
+        char fallback_host[path::kMax];
+        if (path::resolve(fallback, true, fallback_host, nullptr, base) == 0 &&
+            access(fallback_host, X_OK) == 0) {
+          interpreter = fallback;
+          resolve_error = 0;
+          exec_error = 0;
+        }
+      }
+    }
+    if (resolve_error != 0) return resolve_error;
+    if (exec_error != 0) return d::err(exec_error);
+    snprintf(path_buf, sizeof path_buf, "%s", interpreter.c_str());
+  }
+  return 0;
+}
+
+static int validate_exec_image(const char* path_in, const char* base = nullptr) {
+  struct Request {
+    const char* path;
+    const char* base;
+    int error;
+  } request{path_in, base, 0};
+  auto run = [](void* arg) -> int {
+    auto& r = *static_cast<Request*>(arg);
+    close(0);  // private table: free one slot without touching the caller's stdin
+    r.error = validate_exec_image_impl(r.path, r.base);
+    return 0;
+  };
+  constexpr size_t kStack = 128 * 1024;
+  void* stack = mmap(nullptr, kStack, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (stack == MAP_FAILED) return d::err(errno);
+  int pid = clone(run, static_cast<char*>(stack) + kStack, CLONE_VM | CLONE_VFORK, &request);
+  int error = errno;
+  if (pid < 0) {
+    munmap(stack, kStack);
+    return d::err(error);
+  }
+  int status = 0, result;
+  do result = waitpid(pid, &status, __WCLONE); while (result < 0 && errno == EINTR);
+  int wait_error = result < 0 ? errno : 0;
+  munmap(stack, kStack);
+  shm::clear_tid_cache();
+  if (result < 0) return d::err(wait_error);
+  return request.error;
+}
 
 static void publish_dyld(const loader::Image& dyld, bool notify_exec) {
   // Single publication point: make standalone dyld's __all_image_info (and NOTE_EXEC for
@@ -1686,7 +1810,7 @@ void shed_under_pressure() {
           free_slot = j;
       }
       if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      if (sigkill_from(victims[i].pid, victims[i].host, kKilledByJetsam) != 0) continue;
       ++killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
@@ -1760,7 +1884,7 @@ int read_spawn_attr(uint64_t attr, uint64_t attr_size, uint8_t out[16], uint32_t
 
 int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
                        char* host_out, char* canonical_out,
-                       std::vector<uint8_t>* actions_out) {
+                       std::vector<uint8_t>* actions_out, char* base_out) {
   if (!gpath) return d::EFAULT_;
   std::vector<uint8_t> local_actions;
   std::vector<uint8_t>& actions = actions_out ? *actions_out : local_actions;
@@ -1797,6 +1921,10 @@ int resolve_spawn_path(const char* gpath, uint64_t fa, uint64_t fa_size,
     if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
     memcpy(chdir_cwd, next_cwd, strlen(next_cwd) + 1);
     base = chdir_cwd;
+  }
+  if (base_out) {
+    const char* cwd = base ? base : path::cwd();
+    snprintf(base_out, path::kMax, "%s", (cwd && cwd[0]) ? cwd : "/");
   }
   return path::resolve(gpath, true, host_out, canonical_out, base);
 }
@@ -1971,10 +2099,19 @@ static bool poll_children(bool* exiting = nullptr) {
       p.readers_stopped = true;
       if (!p.exited) {
         // It ended without saying so: by a signal of the host's (the guest's own faults and
-        // exits are reported by the process itself).
-        if (!p.exit_reported && !p.auto_collect)
-          logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
-               si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+        // exits are reported by the process itself). One a guest sent (sigkill_from) names its
+        // sender; jetsam's said so as it shed it; any other is Android's or unknown.
+        const bool signaled = si.si_code != CLD_EXITED;
+        if (!p.exit_reported && !p.auto_collect) {
+          if (signaled && p.killed_by > 0) {
+            const Proc* sender = by_pid(p.killed_by);
+            logf("ikernel: pid %d (%s, host %d) ended by pid %d (%s): signal %d", p.pid, p.path,
+                 kids[i].host, p.killed_by, sender ? sender->comm : "gone", si.si_status);
+          } else if (!(signaled && p.killed_by == kKilledByJetsam)) {
+            logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
+                 signaled ? "host signal" : "exit status", si.si_status);
+          }
+        }
         // A guest abort reports SIGABRT before the host calls _exit(134).
         // Only a real host signal supersedes an already reported guest status.
         if (!gone && si.si_code != CLD_EXITED)
@@ -2096,7 +2233,7 @@ int await_suspended_image(Proc& child, pid_t host, std::chrono::nanoseconds time
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   char gpath[1024];
   if (int e = copy_in_spawn_path(a[1], gpath)) return trap::Sys::fail(e);
-  char hpath[path::kMax], canonical[path::kMax];
+  char hpath[path::kMax], canonical[path::kMax], effective_cwd[path::kMax] = {};
   uint64_t desc[12] = {};
   uint64_t attr = 0, fa_size = 0, fa = 0, pa = 0;
   short flags = 0;
@@ -2134,7 +2271,8 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       // that failure.
       bool jb_spawn = false;
       if (g_sileo_enabled) {
-        const int spawn_err = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions);
+        const int spawn_err =
+            resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions, effective_cwd);
         if (spawn_err == 0) {
           resolved = true;
           jb_spawn = !strncmp(canonical, "/var/jb/", 8) ||
@@ -2151,10 +2289,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   if (!resolved) {
-    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions))
+    if (int e = resolve_spawn_path(gpath, fa, fa_size, hpath, canonical, &fa_actions, effective_cwd))
       return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (int e = validate_exec_image(canonical, effective_cwd[0] ? effective_cwd : nullptr))
+    return trap::Sys::fail(e);
 
   uint32_t persona[4] = {};
   bool have_persona = false;
@@ -2656,6 +2796,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   snprintf(invoked, sizeof invoked, "%s", gpath);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
   const char* added[18];
@@ -3493,7 +3634,7 @@ int terminate_process(int32_t gpid) {
     if (!p || p->exited || p->host_pid <= 0) return d::ESRCH_;
     hpid = p->host_pid;
   }
-  if (::kill(hpid, SIGKILL) != 0) return d::err(errno);
+  if (sigkill_from(gpid, hpid, self().pid) != 0) return d::err(errno);
   wake_after_kill(gpid, hpid);
   return 0;
 }
@@ -3546,7 +3687,9 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int sent = 0;
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
-      if (::kill(targets[i], sig) == 0) {
+      const int r = sig == SIGKILL ? sigkill_from(target_gpids[i], targets[i], self().pid)
+                                   : ::kill(targets[i], sig);
+      if (r == 0) {
         ++sent;
         // As wake_after_kill, without waiting for each one: the observer looks again soon.
         if (sig == SIGKILL) mark_killed(target_gpids[i], targets[i], true);
@@ -3581,7 +3724,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
-  if (::kill(hpid, sig) != 0) return trap::Sys::fail(d::err(errno));
+  if ((sig == SIGKILL ? sigkill_from(gpid, hpid, self().pid) : ::kill(hpid, sig)) != 0)
+    return trap::Sys::fail(d::err(errno));
   if (sig == SIGKILL) wake_after_kill(gpid, hpid);
   return trap::Sys::ok();
 }
@@ -3630,15 +3774,46 @@ int32_t ppid_of(int32_t pid) {
   return p ? p->ppid : -1;
 }
 
+namespace {
+// One process's Info (the table lock held).
+void info_of(const Proc& p, Info* out) {
+  out->pid = p.pid;
+  memcpy(out->comm, p.comm, sizeof out->comm);
+  out->ppid = p.ppid;
+  out->pgid = p.pgid ? p.pgid : kProcessGroup;  // as pgid_of
+  out->cred = p.cred;
+  out->exited = p.exited;
+}
+}  // namespace
+
 bool info_of_pid(int32_t pid, Info* out) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) return false;
-  memcpy(out->comm, p->comm, sizeof out->comm);
-  out->ppid = p->ppid;
-  out->cred = p->cred;
-  out->exited = p->exited;
+  info_of(*p, out);
   return true;
+}
+
+int procs_matching(int type, uint32_t arg, Info* out, int cap) {
+  shm::Hold h(g->lock);
+  int n = 0;
+  for (const auto& p : g->procs) {
+    // A process not yet started has no host process; one that exited is listed (SZOMB)
+    // until its parent reaps it, as on XNU, and gone from the table then.
+    if (!p.used || p.host_pid <= 0 || n == cap) continue;
+    Info i;
+    info_of(p, &i);
+    bool ok = false;
+    switch (type) {
+      case 1: ok = true; break;                                   // all
+      case 2: ok = static_cast<uint32_t>(i.pgid) == arg; break;   // a process group
+      case 4: ok = i.cred.euid == arg; break;                     // an effective uid
+      case 5: ok = i.cred.ruid == arg; break;                     // a real uid
+      default: break;
+    }
+    if (ok) out[n++] = i;
+  }
+  return n;
 }
 
 // Task role of each PRIO_DARWIN_ROLE_* value, as XNU maps them.

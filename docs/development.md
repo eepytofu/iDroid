@@ -156,7 +156,8 @@ tools/panel.py swipe 0.5 0.995 0.5 0.3 shot home.png
 Use `scripts/panel.sh` when targeting a second device via `ANDROID_SERIAL` on a separate
 local port (`PANEL_PORT`, default `27142`).
 
-**Audio link (port `27043`):** streams 16-bit stereo 48 kHz PCM from `/dev/idroid-audio`
+**Audio link (port `27043`):** streams stereo 48 kHz PCM (Float32 on iPhone, signed 16-bit on
+iPad and Mac) from `/dev/idroid-audio`
 whenever iOS plays sound, on the port after the panel link's (the app's system: on
 `files/audio.sock`, and on TCP with `--panel-port` as above):
 

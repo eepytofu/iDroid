@@ -1028,24 +1028,85 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     }
     case gen::MIG_host_get_exception_ports:
     case gen::MIG_task_get_exception_ports_from_user:
-    case gen::MIG_thread_get_exception_ports_from_user: {
-      // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
-      // share that count and take no space).
-      uint32_t names[32] = {}, disp[32];
+    case gen::MIG_thread_get_exception_ports_from_user:
+    case gen::MIG_host_set_exception_ports:
+    case gen::MIG_task_set_exception_ports:
+    case gen::MIG_thread_set_exception_ports:
+    case gen::MIG_host_swap_exception_ports:
+    case gen::MIG_task_swap_exception_ports:
+    case gen::MIG_thread_swap_exception_ports: {
+      const bool is_get = rq.id == gen::MIG_host_get_exception_ports ||
+                          rq.id == gen::MIG_task_get_exception_ports_from_user ||
+                          rq.id == gen::MIG_thread_get_exception_ports_from_user;
+      const bool is_swap = rq.id == gen::MIG_host_swap_exception_ports ||
+                           rq.id == gen::MIG_task_swap_exception_ports ||
+                           rq.id == gen::MIG_thread_swap_exception_ports;
+      const bool is_host = rq.id == gen::MIG_host_get_exception_ports ||
+                           rq.id == gen::MIG_host_set_exception_ports ||
+                           rq.id == gen::MIG_host_swap_exception_ports;
+      const bool is_task = rq.id == gen::MIG_task_get_exception_ports_from_user ||
+                           rq.id == gen::MIG_task_set_exception_ports ||
+                           rq.id == gen::MIG_task_swap_exception_ports;
+      if (is_get) {
+        if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36 || rq.data_size != 4) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+      } else {
+        uint32_t dcnt = 0;
+        if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+        if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 60 || dcnt != 1 || rq.nports != 1 ||
+            rq.data_size != 12) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+      }
+      if (is_host) {
+        if ((kind != Kobj::kHost && kind != Kobj::kHostPriv) || proc::cred().euid != 0) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+      } else if (is_task) {
+        if (kind != Kobj::kTask) {
+          n = r.simple(16 /*KERN_INVALID_TASK*/);
+          return 0;
+        }
+      } else if (kind != Kobj::kThread) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const ipc::ExcTarget target =
+          is_host ? ipc::ExcTarget::kHost : (is_task ? ipc::ExcTarget::kTask : ipc::ExcTarget::kThread);
+      const uint64_t tid = is_host ? 0 : (is_task ? rq.kobj_data : rq.remote);
+      const uint32_t mask = arg<uint32_t>(rq, 0);
+      if (!is_get && !is_swap) {
+        n = r.simple(ipc::exception_ports_set(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                              arg<int32_t>(rq, 4), arg<int32_t>(rq, 8)));
+        return 0;
+      }
+      ipc::ExceptionPorts ep{};
+      int kr = is_get ? ipc::exception_ports_get(target, tid, rq.kobj_pid, mask, &ep)
+                      : ipc::exception_ports_swap(target, tid, rq.kobj_pid, mask, rq.ports[0],
+                                                  arg<int32_t>(rq, 4), arg<int32_t>(rq, 8), &ep);
+      if (kr) {
+        n = r.simple(kr);
+        return 0;
+      }
+      uint32_t disp[ipc::kMaxExceptionPorts];
       for (auto& x : disp) x = MACH_MSG_TYPE_MOVE_SEND;
-      uint32_t zero = 0;
-      n = r.ports(names, disp, 32, &zero, 4);
+      uint32_t payload[1 + 3 * ipc::kMaxExceptionPorts] = {};
+      payload[0] = ep.count;
+      if (ep.count) {
+        memcpy(payload + 1, ep.masks, 4 * ep.count);
+        memcpy(payload + 1 + ep.count, ep.behaviors, 4 * ep.count);
+        memcpy(payload + 1 + 2 * ep.count, ep.flavors, 4 * ep.count);
+      }
+      n = r.ports(ep.ports, disp, ipc::kMaxExceptionPorts, payload, 4 * (1 + 3 * ep.count));
       return 0;
     }
     case gen::MIG_host_set_special_port_from_user:
       // (which, port descriptor)
       n = r.simple(ipc::host_special_set(arg<int32_t>(rq, 0), rq.nports ? rq.ports[0] : 0));
-      return 0;
-    case gen::MIG_host_set_exception_ports:
-    case gen::MIG_task_set_exception_ports:
-    case gen::MIG_thread_set_exception_ports:
-      // Exceptions become signals here (no exception messages are sent): accepted.
-      n = r.simple(KERN_SUCCESS);
       return 0;
     case gen::MIG_mach_ports_register:  // _kernelrpc_mach_ports_register3: three ports
       for (uint32_t k = 0; k < 3 && k < rq.nports; ++k)
@@ -1226,11 +1287,32 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           n = r.simple(KERN_INVALID_ARGUMENT);
           return 0;
         }
+        // More than the entry gives, now or at most, is refused (tests/abi/memory_entry_prot).
+        // Chromium maps a read-only entry writable and CHECKs that this fails. The
+        // protections are worked out in XNU's order (vm_sanitize_cur_and_max_prots, then
+        // vm_map_enter_mem_object): a current one beyond the maximum is cut to it (the
+        // sanitizer's compatibility rewrite); an executable one is readable too (arm64);
+        // each marked VM_PROT_IS_MASK is cut to what the entry gives; then both are checked.
+        // What is left is mapped as it is, no access included (kExactProt): a mask can
+        // leave nothing, and nothing must not become the mapping helpers' default.
+        const int given = memobj::entry_prot(idx);
+        const int32_t max = arg<int32_t>(rq, 44);
+        int want_max = max & 7;
+        int want_cur = cur & 7 & want_max;
+        if (want_cur & 4 /*VM_PROT_EXECUTE*/) want_cur |= 1 /*VM_PROT_READ*/;
+        if (max & 0x40 /*VM_PROT_IS_MASK*/) want_max &= given;
+        if (cur & 0x40 /*VM_PROT_IS_MASK*/) want_cur &= given;
+        if ((want_cur | want_max) & ~given) {
+          n = r.simple(17 /*KERN_INVALID_RIGHT*/);
+          return 0;
+        }
+        want_cur |= memobj::kExactProt;
+        idx = memobj::entry_index(idx);
         int kr = (target_task != ipc::current_task())
                      ? memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags,
-                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
+                                                arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, want_cur)
                      : memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
-                                         arg<int32_t>(rq, 36) != 0, cur & 7);
+                                         arg<int32_t>(rq, 36) != 0, want_cur);
         n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &addr, 8);
         return 0;
       }
@@ -1241,7 +1323,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         if (!kr) {
           uint64_t idx = 0;
           if (ipc::kobject_of(mport, &idx) == Kobj::kMemEntry)
-            kr = memobj::map_entry_remote(target_task, idx, &addr, size, mask, flags, 0, false, cur & 7);
+            kr = memobj::map_entry_remote(target_task, memobj::entry_index(idx), &addr, size, mask, flags,
+                                          0, false, cur & 7);
           else
             kr = KERN_INVALID_ARGUMENT;
           ipc::port_deallocate(mport);
@@ -1254,18 +1337,76 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_vm_remap:
-    case gen::MIG_mach_vm_remap: {
-      // [src_task port] target_address, size, mask, flags, src_address, copy, inheritance
+    case gen::MIG_mach_vm_remap:
+    case gen::MIG_vm_remap_new:
+    case gen::MIG_mach_vm_remap_new: {
+      // XNU MIG interface: osfmk/mach/vm_map.defs (3832) / osfmk/mach/mach_vm.defs (4821),
+      // flags mask VM_FLAGS_USER_REMAP from osfmk/mach/vm_statistics.h.
+      // [src_task port] target_address, size, mask, flags, src_address, copy,
+      // [cur_protection, max_protection,] inheritance
       // -> target_address, cur_protection, max_protection
+      const bool is_new = rq.id == gen::MIG_mach_vm_remap_new || rq.id == gen::MIG_vm_remap_new;
+      if (is_new) {
+        uint32_t dcnt = 0;
+        if (rq.size >= 28) memcpy(&dcnt, rq.body, 4);
+        if (!(rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 100 || dcnt != 1 || rq.nports != 1 ||
+            rq.data_size != 52) {
+          n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+          return 0;
+        }
+        if (kind != Kobj::kTask) {
+          n = r.simple(16 /*KERN_INVALID_TASK*/);
+          return 0;
+        }
+      }
       uint64_t addr = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), mask = arg<uint64_t>(rq, 16);
       uint32_t flags = arg<uint32_t>(rq, 24);
       uint64_t src = arg<uint64_t>(rq, 28);
       bool copy = arg<int32_t>(rq, 36) != 0;
       int cur = 0, max = 0;
       int target_task = static_cast<int>(rq.kobj_data);
+      if (is_new) {
+        // VM_FLAGS_USER_REMAP: FIXED(0) | ANYWHERE(1) | RANDOM_ADDR(8) | RESILIENT_CODESIGN(0x20) |
+        // RESILIENT_MEDIA(0x40) | OVERWRITE(0x4000) | RETURN_DATA_ADDR(0x100000).
+        constexpr uint32_t kVmFlagsUserRemap = 0x00104069u;
+        if (flags & ~kVmFlagsUserRemap) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        cur = arg<int32_t>(rq, 40);
+        max = arg<int32_t>(rq, 44);
+        uint32_t inherit = arg<uint32_t>(rq, 48);
+        if ((cur & ~7) || (max & ~7) || (cur & ~max) || inherit > 2) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        if ((max & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+          n = r.simple(2 /*KERN_PROTECTION_FAILURE*/);
+          return 0;
+        }
+        uint64_t src_kdata = 0;
+        Kobj src_kind = rq.ports[0] ? ipc::kobject_of(rq.ports[0], &src_kdata) : Kobj::kNone;
+        const bool src_read_ok = copy || max == PROT_READ || max == PROT_NONE;
+        const int self_task = ipc::current_task();
+        const int32_t self_pid = ipc::pid_of_task(self_task);
+        const bool src_is_self =
+            (src_kind == Kobj::kTask && static_cast<int>(src_kdata) == self_task) ||
+            (src_read_ok && src_kind == Kobj::kTaskInfo &&
+             static_cast<int>(static_cast<uint32_t>(src_kdata)) == self_task &&
+             static_cast<int32_t>(src_kdata >> 32) == self_pid);
+        if (!src_is_self) {
+          n = r.simple(KERN_INVALID_ARGUMENT);
+          return 0;
+        }
+        if (target_task < 0 || rq.kobj_pid <= 0 || ipc::pid_of_task(target_task) != rq.kobj_pid) {
+          n = r.simple(16 /*KERN_INVALID_TASK*/);
+          return 0;
+        }
+      }
       int kr = (target_task != ipc::current_task())
-                   ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur, &max)
-                   : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max);
+                   ? memobj::remap_remote(target_task, &addr, size, mask, flags, src, copy, &cur,
+                                          &max, is_new)
+                   : memobj::remap(&addr, size, mask, flags, src, copy, &cur, &max, is_new);
       if (!kr && cur == 5 /* read + execute */ && target_task == ipc::current_task())
         isa_compat::note_copy(src, addr, size);
       if (kr) {
@@ -1536,6 +1677,26 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
+    case gen::MIG_mach_port_set_attributes: {
+      // (name: u32, flavor: i32, port_infoCnt: u32, port_info[cnt]: i32[])
+      uint32_t cnt = rq.data_size >= 12 ? arg<uint32_t>(rq, 8) : 0;
+      if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.data_size < 12 || cnt > 10 || rq.data_size != 12 + 4 * cnt) {
+        n = r.simple(-304 /*MIG_BAD_ARGUMENTS*/);
+        return 0;
+      }
+      if (kind != Kobj::kTask) {
+        n = r.simple(16 /*KERN_INVALID_TASK*/);
+        return 0;
+      }
+      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      int32_t info[10] = {};
+      if (cnt) memcpy(info, rq.data + 12, 4 * cnt);
+      n = r.simple(ipc::port_set_attributes(arg<uint32_t>(rq, 0), arg<int32_t>(rq, 4), info, cnt));
+      return 0;
+    }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here
       n = r.simple(KERN_SUCCESS);
       return 0;
@@ -1688,7 +1849,6 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_thread_policy:
     case gen::MIG_thread_wire:
     case gen::MIG_thread_depress_abort_from_user:
-    case gen::MIG_mach_port_set_attributes:
       n = r.simple(KERN_SUCCESS);
       return 0;
     default:

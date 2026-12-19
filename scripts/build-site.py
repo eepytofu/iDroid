@@ -531,7 +531,8 @@ def main():
                    "modified": max(latest["date"], git_date(Path(__file__), *shared))},
                   {lang: index for lang in LANGS}))
     for r in rels:
-        langs = tuple(lang for lang in LANGS if r["notes"][lang])
+        # The download and release index link here even when the release has no notes.
+        langs = tuple(lang for lang in LANGS if lang == "en" or r["notes"][lang])
         name = {lang: f"iDroid {r['version']}" for lang in LANGS}
         pages.append(({"path": f"/releases/{r['version']}/", "langs": langs, "modified": r["date"],
                        "crumbs": [(HOME, "/"), (RELEASES, "/releases/"), (name, f"/releases/{r['version']}/")]},

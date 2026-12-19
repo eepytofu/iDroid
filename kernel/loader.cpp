@@ -850,6 +850,13 @@ void map_shared_cache(const char* guest_dir) {
   std::vector<vm::Range> tsd_text;
   patch_shared_cache_fast_svc(tsd_text);
   make_dynamic_region(guest_dir);
+  {
+    char soft_stamp[path::kMax];
+    if (path::resolve("/System/Library/Caches/idroid/soft-pacga.version", true, soft_stamp) == 0 &&
+        access(soft_stamp, R_OK) == 0) {
+      isa_compat::set_soft_pacga(true);
+    }
+  }
   reserve_pacga_regions();
   if (g_cache.dynamic_offset && g_cache.dynamic_size) {
     uint64_t daddr = g_cache.base + g_cache.dynamic_offset;
@@ -910,7 +917,8 @@ void patch_pacga(uint64_t site, uint32_t insn) {
     if (!pacga::region_has_room(r, pacga::kStubBytes, &used)) continue;
     uint32_t stub[pacga::kStubBytes / 4], branch;
     const uint64_t at = r.lo + used;
-    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, insn);
+    const uint32_t stub_insn = pacga::decode_soft_pacga(insn);
+    const size_t size = pacga::emit_stub(stub, at, r.lo + pacga::kRoutineEntry, site, stub_insn);
     if (!size || !pacga::region_has_room(r, size) || !pacga::encode_b(site, at, &branch)) continue;
     // The stub first, then publish `used`, then the site word: a thread that sees
     // `branch` at `site` also sees the stub in `[r.lo + kRoutineBytes, r.lo + used)`.

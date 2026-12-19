@@ -87,12 +87,17 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
+// Atomically checks that page-aligned [addr, addr+round_up(len)) is free in the guest
+// range and marks it used under the allocator lock; false if invalid or any page is used.
+bool claim_if_free(uint64_t addr, uint64_t len);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).
 uint64_t mapped_bytes();
 
 // Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
-// used and returns it; 0 if none. align is a power of two >= kPage.
-uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage);
+// used and returns it; 0 if none. align is a power of two >= kPage. heap: a heap-tagged
+// request (malloc's, CoreServices'), whose range [kHeapRangeLo, kHeapRangeHi) is; anything
+// else is placed there only when no other free range will do, whatever its hint.
+uint64_t allocate(uint64_t len, uint64_t hint = kAllocHint, uint64_t align = kPage, bool heap = false);
 
 // Returns a range to PROT_NONE reservation and marks it free.
 void release(uint64_t addr, uint64_t len);

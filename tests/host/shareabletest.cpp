@@ -46,7 +46,8 @@ void logf(const char* fmt, ...) {
 }
 
 namespace identity {
-bool mac() { return false; }
+static bool g_mac = false;
+bool mac() { return g_mac; }
 }  // namespace identity
 
 namespace memobj {
@@ -313,6 +314,105 @@ int main() {
           "default-range allocate wraps into [kGuestLo, kAllocHint) before kDefaultRangeEnd+");
     if (wrapped) vm::mark(wrapped, vm::kPage, false);
     vm::mark(vm::kAllocHint, vm::kDefaultRangeEnd - vm::kAllocHint, false);
+
+    // A large reservation without a heap tag, asked for at an address beyond the guest range
+    // (Electron's V8: 16 GiB at 1 TiB), stays out of the heap range, which malloc's next
+    // heap-tagged vm_allocate still finds room in.
+    // Below the heap range, the app's own mappings leave no 16 GiB free: take every free GiB.
+    constexpr uint64_t kGiB = 1ull << 30, kCage = 16 * kGiB;
+    std::vector<uint64_t> taken;
+    for (uint64_t a = vm::kGuestLo; a < vm::kHeapRangeLo; a += kGiB)
+      if (vm::is_free(a, kGiB)) {
+        vm::mark(a, kGiB, true);
+        taken.push_back(a);
+      }
+    const uint64_t cage = vm::allocate(kCage, 0x10000000000ull, vm::kPage);
+    for (uint64_t a : taken) vm::mark(a, kGiB, false);
+    check(cage != 0 && (cage + kCage <= vm::kHeapRangeLo || cage >= vm::kHeapRangeHi),
+          "a large untagged reservation is placed outside the heap range");
+    uint64_t heap_addr = 0;
+    check(vm::map_anon(&heap_addr, 0x970000, 0, 1 | (43u << 24) /* ANYWHERE, VM_MEMORY_... heap */,
+                       PROT_READ | PROT_WRITE) == 0 &&
+              heap_addr >= vm::kHeapRangeLo && heap_addr + 0x970000 <= vm::kHeapRangeHi,
+          "a heap-tagged allocation after it lands in the heap range");
+    if (heap_addr) vm::deallocate(heap_addr, 0x970000);
+    // A heap-tagged request with its own hint inside the heap range (not its base) is a heap
+    // request all the same: it is placed there, not refused for having spilled out.
+    uint64_t hinted = vm::kHeapRangeLo + 64 * vm::kPage;
+    while (!vm::is_free(hinted, 0x970000) && hinted + 0x970000 < vm::kHeapRangeHi) hinted += 0x1000000;
+    const uint64_t hint = hinted;
+    check(vm::map_anon(&hinted, 0x970000, 0, 1 | (43u << 24), PROT_READ | PROT_WRITE) == 0 &&
+              hinted >= vm::kHeapRangeLo && hinted + 0x970000 <= vm::kHeapRangeHi,
+          "a heap-tagged allocation hinted inside the heap range lands there");
+    if (hinted != hint && hinted) printf("  (hinted %#llx, placed %#llx)\n", (unsigned long long)hint, (unsigned long long)hinted);
+    if (hinted) vm::deallocate(hinted, 0x970000);
+    if (cage) vm::mark(cage, kCage, false);
+
+    // Non-heap iOS map_anon keeps the kDefaultRangeEnd cap and rejects 16 GiB.
+    {
+      uint64_t ios_cage = 0;
+      check(vm::map_anon(&ios_cage, 16ull << 30, 0, 1 /*ANYWHERE*/, PROT_NONE) == 3,
+            "iOS non-heap map_anon keeps 16 GiB cap (KERN_NO_SPACE)");
+    }
+
+    // On macOS (192 GiB guest VA), non-heap map_anon uses [kHeapRangeHi, kGuestHiMac) for large
+    // or overflow allocations while never invading [kDefaultRangeEnd, kHeapRangeHi).
+    bool mac_ok = false;
+    pid_t mac_pid = fork();
+    if (mac_pid == 0) {
+      identity::g_mac = true;
+      vm::reserve_all();
+      bool ok = vm::guest_hi() == vm::kGuestHiMac;
+
+      uint64_t mac_cage = 0x10000000000ull;  // hint above guest_hi
+      const int kr1 = vm::map_anon(&mac_cage, 16 * kGiB, 0, 1 /*ANYWHERE*/, PROT_NONE);
+      ok = ok && kr1 == 0 && mac_cage >= vm::kHeapRangeHi && mac_cage + 16 * kGiB <= vm::kGuestHiMac &&
+           !(mac_cage < vm::kNestingEnd && mac_cage + 16 * kGiB > vm::kNestingStart);
+      if (kr1 == 0) vm::deallocate(mac_cage, 16 * kGiB);
+
+      uint64_t aligned4g = 0;
+      const uint64_t mask4g = (4 * kGiB) - 1;
+      const int kr2 = vm::map_anon(&aligned4g, 4 * kGiB, mask4g, 1 /*ANYWHERE*/, PROT_NONE);
+      const bool aligned4g_in_default =
+          aligned4g >= vm::kGuestLo && aligned4g + 4 * kGiB <= vm::kDefaultRangeEnd;
+      const bool aligned4g_in_mac_hi =
+          aligned4g >= vm::kHeapRangeHi && aligned4g + 4 * kGiB <= vm::kGuestHiMac;
+      ok = ok && kr2 == 0 && (aligned4g & mask4g) == 0 && (aligned4g_in_default || aligned4g_in_mac_hi);
+      uint64_t aligned4g_hi = vm::kHeapRangeHi;
+      const int kr2b = vm::map_anon(&aligned4g_hi, 4 * kGiB, mask4g, 1 /*ANYWHERE*/, PROT_NONE);
+      ok = ok && kr2b == 0 && (aligned4g_hi & mask4g) == 0 && aligned4g_hi >= vm::kHeapRangeHi &&
+           aligned4g_hi + 4 * kGiB <= vm::kGuestHiMac;
+      if (kr2b == 0) vm::deallocate(aligned4g_hi, 4 * kGiB);
+      if (kr2 == 0) vm::deallocate(aligned4g, 4 * kGiB);
+
+      // Fill [kGuestLo, kDefaultRangeEnd): small non-heap spills above kHeapRangeHi (skipping
+      // [kDefaultRangeEnd, kHeapRangeHi)), while heap-tagged stays in [kHeapRangeLo, kHeapRangeHi).
+      vm::mark(vm::kGuestLo, vm::kDefaultRangeEnd - vm::kGuestLo, true);
+      uint64_t spill = 0;
+      const int kr3 = vm::map_anon(&spill, vm::kPage, 0, 1 /*ANYWHERE*/, PROT_READ | PROT_WRITE);
+      ok = ok && kr3 == 0 && spill >= vm::kHeapRangeHi && spill + vm::kPage <= vm::kGuestHiMac;
+      if (kr3 == 0) vm::deallocate(spill, vm::kPage);
+
+      uint64_t heap_a = 0;
+      const int kr4 = vm::map_anon(&heap_a, vm::kPage, 0, 1 | (43u << 24), PROT_READ | PROT_WRITE);
+      ok = ok && kr4 == 0 && heap_a >= vm::kHeapRangeLo && heap_a + vm::kPage <= vm::kHeapRangeHi;
+      if (kr4 == 0) vm::deallocate(heap_a, vm::kPage);
+      vm::mark(vm::kGuestLo, vm::kDefaultRangeEnd - vm::kGuestLo, false);
+      if (!ok) {
+        fprintf(stderr,
+                "mac_child: guest_hi=%#llx kr1=%d cage=%#llx kr2=%d aligned4g=%#llx kr3=%d spill=%#llx kr4=%d heap_a=%#llx\n",
+                (unsigned long long)vm::guest_hi(), kr1, (unsigned long long)mac_cage, kr2,
+                (unsigned long long)aligned4g, kr3, (unsigned long long)spill, kr4,
+                (unsigned long long)heap_a);
+      }
+
+      _exit(ok ? 0 : 1);
+    } else if (mac_pid > 0) {
+      int st = 0;
+      if (waitpid(mac_pid, &st, 0) == mac_pid && WIFEXITED(st) && WEXITSTATUS(st) == 0)
+        mac_ok = true;
+    }
+    check(mac_ok, "macOS non-heap map_anon uses [kHeapRangeHi, kGuestHiMac) and skips heap/remote range");
   }
 
   printf("shareabletest: %s\n", g_fails ? "FAILED" : "all ok");

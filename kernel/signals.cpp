@@ -1594,7 +1594,18 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // the suspender sends again. thread_terminate_port's ends the thread here, and in a call
     // it returns to the call, whose blocked wait it has interrupted (no SA_RESTART).
     ThreadHost* th = current_thread();
-    if (th && vm::in_guest(pc)) stop_if_suspended(th, uc);
+    if (th) {
+      if (vm::in_guest(pc)) {
+        stop_if_suspended(th, uc);
+      } else if (sig == kTerminateSignal) {
+        if (auto* word = __atomic_load_n(&th->location_wait, __ATOMIC_ACQUIRE)) {
+          const int saved = errno;
+          word->fetch_add(1, std::memory_order_release);
+          syscall(SYS_futex, word, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+          errno = saved;
+        }
+      }
+    }
     return;
   }
   if (int dsig = deliverable_linux_to_darwin(sig)) {

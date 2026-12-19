@@ -673,7 +673,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
       return false;
     }
   }
-  uint64_t addr = vm::allocate(len, vm::kHeapRangeLo);
+  uint64_t addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage, /*heap=*/true);
   void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
                         static_cast<off_t>(in_ram ? ram_at : 0))
                  : MAP_FAILED;

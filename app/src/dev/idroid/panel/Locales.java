@@ -2,6 +2,7 @@
 
 package dev.idroid.panel;
 
+import android.app.UiModeManager;
 import android.content.Context;
 import android.content.res.Configuration;
 import android.os.LocaleList;
@@ -68,10 +69,14 @@ final class Locales {
         }
         cmd.add("-hour24");
         cmd.add(DateFormat.is24HourFormat(host) ? "yes" : "no");
-        int night = host.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
-        if (night != Configuration.UI_MODE_NIGHT_UNDEFINED) {
-            cmd.add("-dark");
-            cmd.add(night == Configuration.UI_MODE_NIGHT_YES ? "yes" : "no");
+        // Android's dark theme setting, not the look it has now: on a schedule that changes at
+        // sunset and sunrise, and written as a fixed light or dark it would turn off iOS's
+        // Automatic (and any appearance chosen in iOS) at the first boot after each change.
+        cmd.add("-dark");
+        switch (host.getSystemService(UiModeManager.class).getNightMode()) {
+            case UiModeManager.MODE_NIGHT_YES: cmd.add("yes"); break;
+            case UiModeManager.MODE_NIGHT_NO: cmd.add("no"); break;
+            default: cmd.add("auto"); break;  // MODE_NIGHT_AUTO, MODE_NIGHT_CUSTOM
         }
         accessibility(host, cmd);
         run(cmd, ProcessBuilder.Redirect.to(new File(root.getParentFile(), "fwprep-locale.log")));
