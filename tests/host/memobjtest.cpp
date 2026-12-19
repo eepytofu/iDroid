@@ -19,12 +19,16 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
+#include <utility>
+#include <vector>
 
 #include "../../kernel/ipc.h"
 #include "../../kernel/isa_compat.h"
@@ -113,26 +117,67 @@ int port_deallocate(uint32_t name) {
 }  // namespace ipc
 
 namespace vm {
-bool is_free(uint64_t, uint64_t) { return true; }
+static std::mutex g_vm_mu;
+static std::vector<std::pair<uint64_t, uint64_t>> g_vm_used;
+
+void mark(uint64_t addr, uint64_t len, bool used) {
+  if (!len) return;
+  const uint64_t lo = round_down(addr);
+  const uint64_t hi = round_down(addr) + round_up(len + (addr & (kPage - 1)));
+  std::lock_guard<std::mutex> g(g_vm_mu);
+  std::vector<std::pair<uint64_t, uint64_t>> next;
+  next.reserve(g_vm_used.size() + 2);
+  for (const auto& r : g_vm_used) {
+    if (r.second <= lo || r.first >= hi) {
+      next.push_back(r);
+      continue;
+    }
+    if (r.first < lo) next.emplace_back(r.first, lo);
+    if (r.second > hi) next.emplace_back(hi, r.second);
+  }
+  if (used) next.emplace_back(lo, hi);
+  std::sort(next.begin(), next.end());
+  g_vm_used.swap(next);
+}
+
+bool is_free(uint64_t addr, uint64_t len) {
+  if (!len) return true;
+  const uint64_t lo = round_down(addr);
+  const uint64_t hi = round_down(addr) + round_up(len + (addr & (kPage - 1)));
+  std::lock_guard<std::mutex> g(g_vm_mu);
+  for (const auto& r : g_vm_used) {
+    if (r.first < hi && r.second > lo) return false;
+  }
+  return true;
+}
+
 bool make_shareable(uint64_t, uint64_t, int) { return false; }
 int map_anon(uint64_t* addr, uint64_t len, uint64_t, uint32_t flags, int prot) {
   if (!addr || !*addr || (flags & 1)) return 3;
-  void* r = mmap(reinterpret_cast<void*>(*addr), round_up(len), prot,
+  const uint64_t rlen = round_up(len);
+  void* r = mmap(reinterpret_cast<void*>(*addr), rlen, prot,
                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
   if (r == MAP_FAILED) return 3;
-  memobj::bump_maps_gen(*addr, *addr + round_up(len));
+  mark(*addr, rlen, true);
+  memobj::bump_maps_gen(*addr, *addr + rlen);
   return 0;
 }
-void mark(uint64_t, uint64_t, bool) {}
 void note_ro_cache_write(uint64_t, uint64_t) {}
 void release(uint64_t addr, uint64_t len) {
   len = round_up(len);
   memobj::on_unmap(addr, len);
   mmap(reinterpret_cast<void*>(addr), len, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+  mark(addr, len, false);
   memobj::bump_maps_gen(addr, addr + len);
 }
-bool share_at(uint64_t, uint64_t, uint64_t) { return false; }
+bool share_at(uint64_t src, uint64_t len, uint64_t dst) {
+  memobj::on_unmap(dst, len);
+  bool ok = mremap(reinterpret_cast<void*>(src), 0, len, MREMAP_MAYMOVE | MREMAP_FIXED,
+                   reinterpret_cast<void*>(dst)) != MAP_FAILED;
+  memobj::bump_maps_gen();
+  return ok;
+}
 bool write_held(uint64_t) { return false; }
 }  // namespace vm
 
@@ -182,6 +227,26 @@ static bool maps_snapshot(uint64_t addr, uint64_t id, uint64_t offset) {
   }
   fclose(maps);
   return match;
+}
+
+static bool maps_prot(uint64_t addr, int* prot_out) {
+  FILE* maps = fopen("/proc/self/maps", "r");
+  if (!maps) return false;
+  char line[1024], prot[5];
+  unsigned long long lo, hi;
+  bool found = false;
+  while (fgets(line, sizeof line, maps)) {
+    if (sscanf(line, "%llx-%llx %4s", &lo, &hi, prot) != 3 || addr < lo || addr >= hi) continue;
+    int p = PROT_NONE;
+    if (prot[0] == 'r') p |= PROT_READ;
+    if (prot[1] == 'w') p |= PROT_WRITE;
+    if (prot[2] == 'x') p |= PROT_EXEC;
+    *prot_out = p;
+    found = true;
+    break;
+  }
+  fclose(maps);
+  return found;
 }
 
 static uint32_t make_4page_entry(uint8_t base_tag, uint64_t* entry_id_out) {
@@ -1287,6 +1352,13 @@ int main() {
     // Split src's logical protection so the second copy misses find_local_covering while src stays
     // host PROT_READ across the full range.
     memobj::on_protect(src + len / 2, len / 2, PROT_READ);
+    {
+      uint64_t split_dst = 0x402300000ull;
+      int scur = PROT_READ | PROT_WRITE, smax = PROT_READ | PROT_WRITE;
+      check(memobj::remap(&split_dst, len, 0, 0, src, /*copy=*/false, &scur, &smax,
+                          /*prot_inout=*/true) == 2,
+            "remap_new: shared RW remap across logically split RW+RO VMA fails KERN_PROTECTION_FAILURE");
+    }
     check(memobj::vm_copy(src, len, dst2) == 0, "second CoW vm_copy across mixed protection succeeds");
     entry_size = len;
     uint64_t second_id = 0;
@@ -2327,6 +2399,236 @@ int main() {
     vm::release(none, vm::kPage);
     vm::release(dflt, vm::kPage);
     ipc::port_deallocate(port);
+  }
+
+  // mach_vm_remap_new (prot_inout = true): shared/copy permission checks and destination clamping.
+  {
+    const uint64_t rw_src = 0x400800000ull, ro_src = 0x400810000ull, none_src = 0x400820000ull;
+    uint64_t dst_shared = 0x400840000ull, dst_copy = 0x400850000ull, dst_fail = 0x400860000ull;
+    uint64_t sh_sz = vm::kPage;
+    uint32_t sh_port = 0;
+    uint64_t sh_eid = 0;
+    uint64_t tmp = rw_src;
+    check(memobj::make_entry(&sh_sz, 0, (PROT_READ | PROT_WRITE) | 0x020000u /*NAMED_CREATE*/, 0, &sh_port) == 0 &&
+              sh_port != 0 && entry_of(sh_port, &sh_eid) == mig::Kobj::kMemEntry &&
+              memobj::map_entry(sh_eid, &tmp, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0,
+          "remap_new: map shared RW source page");
+    tmp = ro_src;
+    check(vm::map_anon(&tmp, vm::kPage, 0, 0, PROT_READ) == 0,
+          "remap_new: map RO source page");
+    tmp = none_src;
+    check(vm::map_anon(&tmp, vm::kPage, 0, 0, PROT_NONE) == 0,
+          "remap_new: map PROT_NONE source page");
+    auto* rw_bytes = reinterpret_cast<volatile uint8_t*>(rw_src);
+    rw_bytes[123] = 0x42;
+
+    // 1. Shared remap (copy=false) of RW page clamped to cur=RO, max=RO; unaligned offset preserved.
+    int cur = PROT_READ, max = PROT_READ;
+    uint64_t out = dst_shared;
+    check(memobj::remap(&out, 64, 0, 0, rw_src + 123, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
+              out == dst_shared + 123 && cur == PROT_READ && max == PROT_READ,
+          "remap_new: shared RO remap of RW page succeeds with clamped cur/max and data offset");
+    memobj::Region rreg{};
+    check(memobj::region(dst_shared, &rreg) && rreg.prot == PROT_READ,
+          "remap_new: shared destination region has PROT_READ");
+    rw_bytes[123] = 0x99;
+    check(*reinterpret_cast<volatile uint8_t*>(out) == 0x99,
+          "remap_new: shared destination sees writes to source");
+    vm::release(dst_shared, vm::kPage);
+
+    // 2. Shared remap (copy=false) of RO source asking RW cur fails KERN_PROTECTION_FAILURE (2).
+    cur = PROT_READ | PROT_WRITE;
+    max = PROT_READ | PROT_WRITE;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, ro_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: shared RW request on RO source returns KERN_PROTECTION_FAILURE");
+
+    // 3. Copy remap (copy=true) of RW source with cur=RO, max=RW succeeds and stays isolated.
+    cur = PROT_READ;
+    max = PROT_READ | PROT_WRITE;
+    out = dst_copy;
+    check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 0 &&
+              out == dst_copy && cur == PROT_READ && max == (PROT_READ | PROT_WRITE) &&
+              *reinterpret_cast<volatile uint8_t*>(dst_copy + 123) == 0x99,
+          "remap_new: copy RO/RW remap snapshots source bytes");
+    rw_bytes[123] = 0xAA;
+    check(*reinterpret_cast<volatile uint8_t*>(dst_copy + 123) == 0x99,
+          "remap_new: copy destination is isolated from later source writes");
+    vm::release(dst_copy, vm::kPage);
+
+    // 4. Copy remap of PROT_NONE page fails KERN_PROTECTION_FAILURE (2).
+    cur = PROT_READ;
+    max = PROT_READ;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, none_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: copy remap of PROT_NONE page returns KERN_PROTECTION_FAILURE");
+
+    // 5. W^X and cur > max rejected.
+    cur = PROT_READ;
+    max = PROT_READ | PROT_WRITE | PROT_EXEC;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: W^X max_prot rejected with KERN_PROTECTION_FAILURE");
+    cur = PROT_READ | PROT_WRITE;
+    max = PROT_READ;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, rw_src, /*copy=*/true, &cur, &max, /*prot_inout=*/true) == 4,
+          "remap_new: cur > max rejected with KERN_INVALID_ARGUMENT");
+
+    // 6. Unallocated guest page vs explicitly allocated PROT_NONE page.
+    const uint64_t unalloc_va = 0x400870000ull;
+    if (mmap(reinterpret_cast<void*>(unalloc_va), vm::kPage, PROT_NONE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0) == MAP_FAILED)
+      fatal("mmap unalloc_va failed");
+    cur = PROT_NONE;
+    max = PROT_NONE;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, unalloc_va, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 1,
+          "remap_new: unallocated guest page with cur=PROT_NONE returns KERN_INVALID_ADDRESS");
+    cur = PROT_READ;
+    max = PROT_READ;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, unalloc_va, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 1,
+          "remap_new: unallocated guest page with cur=PROT_READ returns KERN_INVALID_ADDRESS");
+    cur = PROT_NONE;
+    max = PROT_NONE;
+    out = dst_shared;
+    int pnone = -1;
+    check(memobj::remap(&out, vm::kPage, 0, 0, none_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
+              cur == PROT_NONE && max == PROT_NONE &&
+              maps_prot(dst_shared, &pnone) && pnone == PROT_NONE && !vm::is_free(dst_shared, vm::kPage),
+          "remap_new: allocated PROT_NONE page with cur=PROT_NONE succeeds as PROT_NONE");
+    vm::release(dst_shared, vm::kPage);
+    cur = PROT_READ;
+    max = PROT_READ;
+    out = dst_fail;
+    check(memobj::remap(&out, vm::kPage, 0, 0, none_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 2,
+          "remap_new: shared RO remap of allocated PROT_NONE page returns KERN_PROTECTION_FAILURE");
+
+    // 7. Multi-segment shared remap (RO + RW) clamped to RO makes later segments read-only too.
+    const uint64_t mix_src = 0x400880000ull, mix_dst = 0x400890000ull;
+    uint64_t mp0 = mix_src, mp1 = mix_src + vm::kPage;
+    check(memobj::map_entry(sh_eid, &mp0, vm::kPage, 0, 0, 0, /*copy=*/false, PROT_READ) == 0 &&
+              memobj::map_entry(sh_eid, &mp1, vm::kPage, 0, 0, 0, /*copy=*/false,
+                                PROT_READ | PROT_WRITE) == 0,
+          "remap_new: map adjacent RO and RW shared pages");
+    cur = PROT_READ;
+    max = PROT_READ;
+    out = mix_dst;
+    check(memobj::remap(&out, 2 * vm::kPage, 0, 0, mix_src, /*copy=*/false, &cur, &max, /*prot_inout=*/true) == 0 &&
+              cur == PROT_READ && max == PROT_READ,
+          "remap_new: multi-segment RO+RW shared remap with cur=RO succeeds");
+    memobj::Region mr0{}, mr1{};
+    rw_bytes[77] = 0x5E;
+    check(memobj::region(mix_dst, &mr0) && mr0.prot == PROT_READ &&
+              memobj::region(mix_dst + vm::kPage, &mr1) && mr1.prot == PROT_READ &&
+              *reinterpret_cast<const volatile uint8_t*>(mix_dst + vm::kPage + 77) == 0x5E,
+          "remap_new: both segments of shared RO remap are read-only and share backing");
+    g_jmp_armed = 1;
+    bool mix_write_faulted = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      *reinterpret_cast<volatile uint8_t*>(mix_dst + vm::kPage + 77) = 0x11;
+    } else {
+      mix_write_faulted = true;
+    }
+    g_jmp_armed = 0;
+    check(mix_write_faulted && rw_bytes[77] == 0x5E,
+          "remap_new: second segment of shared RO remap rejects writes with SIGSEGV");
+    vm::release(mix_dst, 2 * vm::kPage);
+    vm::release(mix_src, 2 * vm::kPage);
+
+    // 8. Overlapping shared-file copy=true + VM_FLAGS_OVERWRITE stages bytes before overwriting.
+    const uint64_t ov_src = 0x4008a0000ull;
+    uint64_t ov_map = ov_src;
+    check(memobj::map_entry(sh_eid, &ov_map, vm::kPage, 0, 0, 0, /*copy=*/false,
+                            PROT_READ | PROT_WRITE) == 0,
+          "remap_new: map shared RW source for overlapping copy");
+    rw_bytes[123] = 0x5A;
+    cur = PROT_READ;
+    max = PROT_READ | PROT_WRITE;
+    out = ov_src;
+    check(memobj::remap(&out, vm::kPage, 0, 0x4000 /*VM_FLAGS_OVERWRITE*/, ov_src, /*copy=*/true,
+                        &cur, &max, /*prot_inout=*/true) == 0 &&
+              out == ov_src && cur == PROT_READ &&
+              *reinterpret_cast<const volatile uint8_t*>(ov_src + 123) == 0x5A,
+          "remap_new: overlapping shared copy=true overwrite preserves original bytes");
+    rw_bytes[123] = 0xC3;
+    check(*reinterpret_cast<const volatile uint8_t*>(ov_src + 123) == 0x5A,
+          "remap_new: overlapping shared copy=true overwrite stays isolated from peer writes");
+    vm::release(ov_src, vm::kPage);
+
+    ov_map = ov_src;
+    check(memobj::map_entry(sh_eid, &ov_map, vm::kPage, 0, 0, 0, /*copy=*/false,
+                            PROT_READ | PROT_WRITE) == 0,
+          "remap_new: remap legacy overlapping shared source");
+    cur = 0;
+    max = 0;
+    out = ov_src;
+    check(memobj::remap(&out, vm::kPage, 0, 0x4000 /*VM_FLAGS_OVERWRITE*/, ov_src, /*copy=*/true,
+                        &cur, &max, /*prot_inout=*/false) == 0 &&
+              *reinterpret_cast<const volatile uint8_t*>(ov_src + 123) == 0xC3,
+          "remap: legacy overlapping shared copy=true overwrite preserves original bytes");
+    rw_bytes[123] = 0x7E;
+    check(*reinterpret_cast<const volatile uint8_t*>(ov_src + 123) == 0xC3,
+          "remap: legacy overlapping shared copy=true overwrite stays isolated");
+    vm::release(ov_src, vm::kPage);
+
+    // 9. Remote remap with explicit PROT_NONE and PROT_READ realizes with exact protection.
+    uint64_t rem_none = 0;
+    cur = PROT_NONE;
+    max = PROT_NONE;
+    check(memobj::remap_remote(1, &rem_none, vm::kPage, 0, 1 /*ANYWHERE*/, rw_src, /*copy=*/false,
+                               &cur, &max, /*prot_inout=*/true) == 0 &&
+              cur == PROT_NONE && max == PROT_NONE,
+          "remap_new: remote remap with explicit PROT_NONE succeeds");
+    g_jmp_armed = 1;
+    bool rem_none_faulted1 = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      (void)*reinterpret_cast<const volatile uint8_t*>(rem_none);
+    } else {
+      rem_none_faulted1 = true;
+    }
+    g_jmp_armed = 0;
+    g_jmp_armed = 1;
+    bool rem_none_faulted2 = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      (void)*reinterpret_cast<const volatile uint8_t*>(rem_none);
+    } else {
+      rem_none_faulted2 = true;
+    }
+    g_jmp_armed = 0;
+    int rnone_prot = -1;
+    check(rem_none_faulted1 && rem_none_faulted2 && maps_prot(rem_none, &rnone_prot) &&
+              rnone_prot == PROT_NONE && !vm::is_free(rem_none, vm::kPage),
+          "remap_new: remote PROT_NONE realizes as PROT_NONE and faults on access");
+    vm::release(rem_none, vm::kPage);
+
+    uint64_t rem_ro = 0;
+    cur = PROT_READ;
+    max = PROT_READ;
+    check(memobj::remap_remote(1, &rem_ro, vm::kPage, 0, 1 /*ANYWHERE*/, rw_src, /*copy=*/false,
+                               &cur, &max, /*prot_inout=*/true) == 0 &&
+              cur == PROT_READ && max == PROT_READ &&
+              *reinterpret_cast<const volatile uint8_t*>(rem_ro + 123) == 0x7E,
+          "remap_new: remote PROT_READ realizes readable mapping with live shared bytes");
+    g_jmp_armed = 1;
+    bool rem_ro_write_faulted = false;
+    if (sigsetjmp(g_jmp, 1) == 0) {
+      *reinterpret_cast<volatile uint8_t*>(rem_ro + 123) = 0x22;
+    } else {
+      rem_ro_write_faulted = true;
+    }
+    g_jmp_armed = 0;
+    check(rem_ro_write_faulted && memobj::region(rem_ro, &rreg) && rreg.prot == PROT_READ &&
+              rw_bytes[123] == 0x7E,
+          "remap_new: remote PROT_READ rejects writes with SIGSEGV");
+    vm::release(rem_ro, vm::kPage);
+
+    ipc::port_deallocate(sh_port);
+    vm::release(rw_src, vm::kPage);
+    vm::release(ro_src, vm::kPage);
+    vm::release(none_src, vm::kPage);
   }
 
   cleanup_dir(path::g_shm_dir);

@@ -108,4 +108,5 @@ Runtime-keep-linear-attachment-backing-within-its-ro.patch
 air-recognize-half4-mad-from-OpenGL-ES-video-shaders.patch
 link-allow-half-to-float-vertex-to-fragment-varyings.patch
 Runtime-keep-queued-index-releases-ahead-of-views.patch
+Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-request-high-global-queue-priority.patch
